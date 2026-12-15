@@ -1,0 +1,108 @@
+"""Application configuration, loaded from environment variables (and `.env`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings for the harness.
+
+    Environment variable names follow the assignment's sandbox contract where
+    one exists (`PORT`, `SIMHOURS_WORKDIR`, ...). Secrets are kept as
+    ``SecretStr`` and registered with the redaction registry on load.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Front door
+    port: int = Field(default=8000, validation_alias="PORT")
+    host: str = Field(default="0.0.0.0", validation_alias="HOST")
+
+    # Authentication: the secret Sim Hours shows once at harness registration.
+    registration_secret: SecretStr = Field(validation_alias="SIMHOURS_REGISTRATION_SECRET")
+    signature_max_age_seconds: int = Field(default=300, validation_alias="SIGNATURE_MAX_AGE_SECONDS")
+
+    # Identity advertised by `describe`
+    harness_name: str = Field(default="forge", validation_alias="HARNESS_NAME")
+    harness_version: str = Field(default="0.1.0", validation_alias="HARNESS_VERSION")
+    repo_url: str = Field(
+        default="https://github.com/your-org/verified-delivery-harness",
+        validation_alias="HARNESS_REPO_URL",
+    )
+
+    # Writable workspace (sandbox contract: SIMHOURS_WORKDIR)
+    workdir: Path = Field(default=Path("./var"), validation_alias="SIMHOURS_WORKDIR")
+
+    # Runtime tuning
+    delivery_timeout_seconds: float = Field(default=50.0, validation_alias="DELIVERY_TIMEOUT_SECONDS")
+    product_startup_timeout_seconds: float = Field(
+        default=15.0, validation_alias="PRODUCT_STARTUP_TIMEOUT_SECONDS"
+    )
+    product_health_timeout_seconds: float = Field(default=2.0, validation_alias="PRODUCT_HEALTH_TIMEOUT_SECONDS")
+    world_call_timeout_seconds: float = Field(default=15.0, validation_alias="WORLD_CALL_TIMEOUT_SECONDS")
+    world_retries: int = Field(default=3, validation_alias="WORLD_RETRIES")
+    worker_poll_seconds: float = Field(default=0.25, validation_alias="WORKER_POLL_SECONDS")
+    log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
+
+    # Placeholder product deployment
+    product_host: str = Field(default="127.0.0.1", validation_alias="PRODUCT_HOST")
+    product_port_min: int = Field(default=9200, validation_alias="PRODUCT_PORT_MIN")
+    product_port_max: int = Field(default=9800, validation_alias="PRODUCT_PORT_MAX")
+
+    # Model gateway (reserved for later sprints; read now so sandbox env is understood)
+    model_api_key: SecretStr | None = Field(default=None, validation_alias="SIMHOURS_MODEL_API_KEY")
+    model_budget_usd: float | None = Field(default=None, validation_alias="SIMHOURS_BUDGET_USD")
+    git_remote: str | None = Field(default=None, validation_alias="SIMHOURS_GIT_REMOTE")
+
+    @property
+    def data_dir(self) -> Path:
+        return self.workdir.expanduser().resolve()
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "harness.db"
+
+    @property
+    def ledger_dir(self) -> Path:
+        return self.data_dir / "ledger"
+
+    @property
+    def conversations_dir(self) -> Path:
+        return self.data_dir / "conversations"
+
+    @property
+    def deliveries_dir(self) -> Path:
+        return self.data_dir / "deliveries"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.data_dir / "reports"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.data_dir / "logs"
+
+    @property
+    def products_dir(self) -> Path:
+        return self.data_dir / "products"
+
+    def ensure_dirs(self) -> None:
+        for path in (
+            self.data_dir,
+            self.ledger_dir,
+            self.conversations_dir,
+            self.deliveries_dir,
+            self.reports_dir,
+            self.logs_dir,
+            self.products_dir,
+        ):
+            path.mkdir(parents=True, exist_ok=True)
