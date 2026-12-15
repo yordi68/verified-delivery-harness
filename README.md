@@ -2,7 +2,7 @@
 
 Forge is the delivery harness for TRP2 Week 2: a system that receives a client's app request from **Sim Hours** through an MCP front door (Factory contract v1), discovers the client's rules, builds and independently verifies the app, deploys it, and serves live traffic with change orders.
 
-**Current status: Sprint 1 (Foundation) and Sprint 2 (Sim Hours integration) are implemented.** The front door, authentication, durable order state machine, background worker, placeholder product deployment, traffic routing with deduplication, evidence ledger, world client, local Sim Hours simulator, contract-check runner, tests and initial Dockerfile are in place. Discovery intelligence, agent-driven generation, the independent examiner and model routing arrive in later sprints (see [Current limitations](#current-limitations--known-gaps)).
+**Current status: Sprint 1 (Foundation), Sprint 2 (Sim Hours integration) and Phase 3 / Sprint 3 (discovery and mold generation) are implemented.** The front door, authentication, durable order state machine, background worker, deterministic discovery interviewer, coverage-driven mold generation, change-order rule updates, placeholder product deployment, traffic routing with deduplication, evidence ledger, world client, local Sim Hours simulator, contract-check runner, tests and initial Dockerfile are in place. Agent-driven generation, the independent examiner and model routing arrive in later sprints (see [Current limitations](#current-limitations--known-gaps)).
 
 ---
 
@@ -53,7 +53,7 @@ PYTHONPATH=src uv run python -m harness.sim.contract_check \
 uv run pytest
 ```
 
-The suite has 103 passing tests: unit tests (Standard Webhooks authentication and replay protection, redaction, state machine, schemas, SQLite persistence) and integration/simulation tests that launch real harness, world simulator and placeholder product subprocesses.
+The suite has 206 passing tests: unit tests (Standard Webhooks authentication and replay protection, redaction, state machine, schemas, SQLite persistence, discovery coverage/requirements/interviewer/mold, builder mold commits) and integration/simulation tests that launch real harness, world simulator and placeholder product subprocesses, including end-to-end discovery flow checks (mold, SQLite, JSONL and git traceability; exact world-question/`world_ask` correspondence within the 60-question cap; secret redaction) and contract checks in auto and legacy MCP modes.
 
 ---
 
@@ -106,7 +106,18 @@ queued -> discovering -> building -> testing -> deploying -> live
 
 ### Current placeholder behaviour
 
-Until the builder/examiner pipeline exists, each order creates a real local Git product repository under `$SIMHOURS_WORKDIR/products/<product_id>/` with a placeholder mold and a real commit (`feat: placeholder release <version>` naming the issue, run, order, stage and mold). Version `1.0.0` is released for a new product; a change order bumps the major version (`2.0.0`, ...). The release is deployed as a separate placeholder app subprocess (`harness.placeholder_app`) speaking `GET /health` and `POST /deliver`, so the traffic channel and version switching are exercised for real. Placeholder deliveries always answer `handled`.
+Discovery now produces a real traceable mold (stored in the `molds` table and committed by the builder to `mold/v<version>.json`), while the product itself is still a placeholder. Each order creates a real local Git product repository under `$SIMHOURS_WORKDIR/products/<product_id>/`, writes the saved discovery mold (or a legacy placeholder mold for orders resumed directly at `building` with no saved mold), and makes a real commit naming the issue, run, order, stage and mold. With a discovery mold the subject is `feat: release <version> from mold <version>`; the legacy fallback uses `feat: placeholder release <version>`. Version `1.0.0` is released for a new product; a change order bumps the major version (`2.0.0`, ...). The release is deployed as a separate placeholder app subprocess (`harness.placeholder_app`) speaking `GET /health` and `POST /deliver`, so the traffic channel and version switching are exercised for real. Placeholder deliveries always answer `handled`; the mold records the discovered rules but is not yet executed by a generated app.
+
+### Discovery and mold generation (Phase 3)
+
+- The discovery stage calls `world_brief`, `world_clock` and `tools/list` (recorded as `world_tools`), derives stakeholders dynamically from the brief (no hardcoded client names), and plans questions across 14 coverage categories: `business_objectives`, `inputs`, `eligibility`, `exceptions`, `boundaries`, `financial_rules`, `approvals`, `escalation`, `integrations`, `failures`, `duplicate_events`, `scheduled_work`, `communications`, `changes`.
+- Question budget is capped at 60 per order with stage allocations `general` 8, `role_specific` 20, `exceptions_boundaries` 12, `integrations_failures` 8, `contradictions_followups` 8, `reserve` 4. Budget state is preserved on resume and already-asked questions are skipped.
+- Successful `world_ask` calls are recorded by `EvidenceLedger` with real SQLite `conversation_id`s in both the `conversations` table and `conversations/<run_id>/<order_id>.jsonl`. Events include `world_brief`, `world_clock`, `world_tools`, `world_ask`, `client_request` fallback when the world is unavailable, and `change_order_received` for changes.
+- The coverage matrix classifies answers as covered, partial or unanswered using refusal and relevance checks and plans follow-ups for uncovered categories. Unresolved categories/topics become explicit defaults with rationale and risk; universal domain-neutral defaults are always recorded (approval rejection, rounding, duplicate-event dedupe, offer timing, retry exhaustion, untrusted input, side-effect/fee operation, safety escalation precedence).
+- Rules carry explicit IDs (`R1..R12`) or stable sequential IDs, and non-default rules cite source person, `conversation_id` and reason. `structured_facts` capture amounts in cents, days, percentages and counts, with change windows represented in days/hours/weeks/months; objectives, success metrics, delivery types, service contracts from brief/tools, rule precedence, approval workflows, financial calculations and error-handling rules are collected into the mold.
+- Molds are saved in the SQLite `molds` table (upsert per `(product_id, version)`) and committed to `mold/v<version>.json` in the product repo using the real discovery mold (legacy placeholder fallback for orders resumed directly at `building`). Mold fields include identity/version, `source_request`, `business_objectives`, `stakeholders`, `delivery_types`, input/output schema, `rules`, `rule_precedence`, `approval_workflows`, `financial_calculations`, `service_contracts`, `error_handling_rules`, `defaults_and_assumptions`, `success_metrics`, `outstanding_uncertainties`, `change_history`, discovery metadata and `conversation_refs`; `validate_mold_traceability` enforces provenance and default marking.
+- Change orders log `change_order_received` first, load the previous mold, bump the major version (`1.0.0` → `2.0.0`), and plan targeted follow-ups (approval boundary, credit/bonus cap and scope, fee/percentage changes, time-window boundaries, in-flight policy). Canonical answers are resolved conservatively; unresolved topics become marked defaults/outstanding uncertainties. Generic change text is parsed for approval limits, days/hours/weeks/months windows, percentage fee/discount/bonus changes and thresholds into modified/preserved/added rules with `source.change` citations, and `diff_molds` records `rule_changes` and `change_history`. For the Halden holiday change, `R1`, `R2` and `R10` are modified, `R5` and `R6` are preserved, and unresolved follow-ups produce marked defaults; synthetic scheduling/inventory changes are covered by unit tests.
+- World failures during discovery are retried and redacted; persistent failure produces a warning and a traceable defaults-marked mold rather than failing discovery immediately.
 
 ---
 
@@ -118,17 +129,22 @@ src/harness/
   app.py                   composition root + Starlette front door + lifespan
   config.py                env settings (SIMHOURS_*, PORT, ...)
   service.py               describe / submit_order / order_status / deliver logic
-  placeholder_app.py       subprocess product protocol for Sprint 1-2
+  placeholder_app.py       subprocess product protocol (placeholder; answers handled)
   redaction.py             secret registry + recursive redaction
   logging_setup.py         JSONL logs with redaction
   mcp/
     authentication.py      Standard Webhooks verification, replay protection + ASGI middleware
     schemas.py             Pydantic input/output schemas
     tools.py               MCP tool registrations
+  discovery/
+    coverage.py            14-category coverage matrix, dynamic stakeholder routing, question budget/planning
+    requirements.py        deterministic rule/objective/delivery extraction, change planning/resolution, explicit defaults
+    mold.py                initial/change mold builders, versioning, diffing, traceability validation
+    interviewer.py         DiscoveryEngine: world events, questions, coverage, change orders, mold persistence
   orchestration/
     orchestrator.py        durable single-worker stage loop
     stages.py              order states + allowed transitions
-  builders/placeholder.py  local git repo + placeholder release
+  builders/placeholder.py  local git repo + committed discovery/placeholder mold release
   deployment/manager.py    start candidate, health check, atomic activate, reconcile
   runtime/
     traffic.py             deliver routing, request_id dedup, attribution
@@ -147,14 +163,15 @@ src/harness/
 ```text
 harness.db                       SQLite (WAL) with all tables from the plan
 ledger/<run_id>/stages.jsonl     one record per stage (discover, build, test, deploy)
-conversations/<run_id>/<order>.jsonl   world_brief, world_clock, change order events
+conversations/<run_id>/<order>.jsonl   world_brief, world_clock, world_tools, world_ask, client_request fallback, change_order_received
 deliveries/<run_id>/deliveries.jsonl   request_id, version, status, timings (unique deliveries)
 logs/harness.jsonl               structured logs, secrets redacted
 logs/products/<product>-<version>.log  product subprocess output
 products/<product_id>/           local git product repository
+products/<product_id>/mold/v<version>.json  committed mold snapshot (discovery mold or legacy placeholder fallback)
 ```
 
-Database tables created now: `webhook_replays`, `runs`, `orders`, `products`, `molds`, `conversations`, `stage_runs`, `issues`, `releases`, `deliveries`, `effects`, `approvals`, `events`, `checks`, `model_calls`. Stage records use explicit `null` for unknown model, token and cost values.
+Database tables created now: `webhook_replays`, `runs`, `orders`, `products`, `molds`, `conversations`, `stage_runs`, `issues`, `releases`, `deliveries`, `effects`, `approvals`, `events`, `checks`, `model_calls`. `molds` upserts per `(product_id, version)` and the builder commits the saved JSON as `mold/v<version>.json`. Stage records use explicit `null` for unknown model, token and cost values; discovery currently records `model_calls` empty.
 
 ---
 
@@ -173,7 +190,7 @@ Run it standalone:
 PYTHONPATH=src uv run python -m harness.sim.world_server --port 9310 --factory-token factory-dev --app-token app-dev --state-file var/world-state.json
 ```
 
-The world client (`harness.integrations.world.WorldClient`) also supports `list_tools()` for dynamic discovery of scenario-specific services. `practice_reset` and service calls are ready for the discovery/builder sprints; the placeholder worker currently calls `world_brief` and `world_clock` during discovery.
+The world client (`harness.integrations.world.WorldClient`) also supports `list_tools()` for dynamic discovery of scenario-specific services. During discovery the `DiscoveryEngine` (`harness.discovery.interviewer`) calls `world_brief`, `world_clock` and `tools/list` (recorded as `world_tools`), derives stakeholders dynamically from the brief (no hardcoded names), and asks stakeholder questions with `world_ask` within the 60-question cap. `practice_reset` and service calls remain ready for the builder sprint; the placeholder app does not call scenario services yet.
 
 ---
 
@@ -204,20 +221,21 @@ docker run --rm -p 8000:8000 \
 
 The image is `python:3.12-slim` with `git`, the package installed via pip, `CMD ["python", "-m", "harness.main"]`, serving on `$PORT` and using `SIMHOURS_WORKDIR`.
 
-**Verified on 2026-12-15**: built `forge-harness:sprint1-2` for `linux/amd64` (OrbStack) and ran the full local contract check against the running container (18/18 checks passed; evidence and git product repo written to the mounted `/work`). The image has not yet been pushed to a registry or run inside the Sim Hours sandbox.
+**Verified on 2026-12-15 (Sprint 1-2)**: built `forge-harness:sprint1-2` for `linux/amd64` (OrbStack) and ran the full local contract check against the running container (18/18 checks passed; evidence and git product repo written to the mounted `/work`). The image has not yet been pushed to a registry or run inside the Sim Hours sandbox, and the Dockerfile has not been rebuilt or re-verified with the Phase 3 discovery/mold changes.
 
 ---
 
 ## Current limitations / known gaps
 
-These are deliberate Sprint 1-2 boundaries, recorded so later sprints and `CLAIMS.md` stay honest:
+These are deliberate current boundaries, recorded so later sprints and `CLAIMS.md` stay honest:
 
-- **Placeholder product**: no discovery questions, molds or real refund policy yet; every delivery returns `handled`. `describe.models` is empty and no model gateway/router calls are made.
-- **No independent examiner or release gate yet**: "testing" currently only starts the candidate and checks `GET /health`.
-- **Product repositories are local git only**: commits are real and match release records, but nothing is pushed to `SIMHOURS_GIT_REMOTE` yet.
+- **Deterministic discovery and placeholder product**: discovery is deterministic (template/coverage-driven with regex/rule extraction; no model gateway or LLM calls in discovery yet — `model_calls` is empty and the discovery stage's model, token and cost values are explicit `null`). The product app is still `harness.placeholder_app`, so every delivery returns `handled`; the discovered mold is not yet executed by a generated app. `describe.models` is empty.
+- **Change parsing scope**: change orders parse approval limits, days/hours/weeks/months windows, percentage fee/discount/bonus changes and thresholds; conflicts outside those parsed change patterns may become marked defaults or outstanding uncertainties and should be reviewed.
+- **No independent examiner or release gate yet**: "testing" currently only starts the candidate and checks `GET /health`; mold traceability is validated during discovery, but there is no separate verification gate on product behaviour.
+- **Product repositories are local git only**: commits are real, include `mold/v<version>.json` and match release records, but nothing is pushed to `SIMHOURS_GIT_REMOTE` yet.
 - **Single harness process**: SQLite WAL persists everything, but there is one background worker per process (not multi-instance).
 - **World simulator scope**: core world tools and a small sample service set are implemented; simulated outages, duplicate approval-event deliveries, scheduled jobs and richer Halden fixtures still need to be added for later sprints.
-- **Docker image built and locally contract-checked**, but not pushed to a registry or tested inside the Sim Hours sandbox; no HTTPS tunnel is bundled — bring your own tunnel or host.
+- **Docker image**: the Sprint 1-2 image was built and locally contract-checked before Phase 3, but has not been rebuilt or re-verified with the Phase 3 discovery/mold changes, pushed to a registry or tested inside the Sim Hours sandbox; no HTTPS tunnel is bundled — bring your own tunnel or host.
 - **`deliver_during_change` guarantee**: the router always looks up the active release in SQLite at delivery time, so no delivery is dropped during a switch; a delivery can legitimately be served by either version around the switch instant and is attributed to the version that actually served it.
 
 ## Reused code / attribution
