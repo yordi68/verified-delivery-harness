@@ -198,7 +198,9 @@ docker run --rm -p 8000:8000 \
   -e SIMHOURS_WORKDIR=/work -v "$PWD/work:/work" forge-harness
 ```
 
-The image is `python:3.12-slim` with `git`, the package installed via pip, `CMD ["python", "-m", "harness.main"]`, serving on `$PORT` and using `SIMHOURS_WORKDIR`. **Not yet verified locally**: the Docker daemon was unavailable on this development machine, so the image has not been built or run yet.
+The image is `python:3.12-slim` with `git`, the package installed via pip, `CMD ["python", "-m", "harness.main"]`, serving on `$PORT` and using `SIMHOURS_WORKDIR`.
+
+**Verified on 2026-12-15**: built `forge-harness:sprint1-2` for `linux/amd64` (OrbStack) and ran the full local contract check against the running container (18/18 checks passed; evidence and git product repo written to the mounted `/work`). The image has not yet been pushed to a registry or run inside the Sim Hours sandbox.
 
 ---
 
@@ -211,7 +213,7 @@ These are deliberate Sprint 1-2 boundaries, recorded so later sprints and `CLAIM
 - **Product repositories are local git only**: commits are real and match release records, but nothing is pushed to `SIMHOURS_GIT_REMOTE` yet.
 - **Single harness process**: SQLite WAL persists everything, but there is one background worker per process (not multi-instance).
 - **World simulator scope**: core world tools and a small sample service set are implemented; simulated outages, duplicate approval-event deliveries, scheduled jobs and richer Halden fixtures still need to be added for later sprints.
-- **Dockerfile unbuilt** locally (no daemon); no HTTPS tunnel is bundled — bring your own tunnel or host.
+- **Docker image built and locally contract-checked**, but not pushed to a registry or tested inside the Sim Hours sandbox; no HTTPS tunnel is bundled — bring your own tunnel or host.
 - **`deliver_during_change` guarantee**: the router always looks up the active release in SQLite at delivery time, so no delivery is dropped during a switch; a delivery can legitimately be served by either version around the switch instant and is attributed to the version that actually served it.
 
 ## Reused code / attribution
