@@ -261,6 +261,14 @@ def _delivery_row(row: aiosqlite.Row | None) -> dict[str, Any] | None:
     return data
 
 
+def _mold_row(row: aiosqlite.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    data = dict(row)
+    data["content"] = _loads(data.pop("content_json", None))
+    return data
+
+
 class Database:
     def __init__(self, path: Path | str) -> None:
         self.path = Path(path)
@@ -674,12 +682,57 @@ class Database:
         question: str | None,
         answer: str | None,
         virtual_now: str | None,
-    ) -> None:
-        await self._write(
+    ) -> int:
+        return await self._write(
             "INSERT INTO conversations (run_id, order_id, person_id, question, answer, virtual_now, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (run_id, order_id, person_id, question, answer, virtual_now, utcnow()),
         )
+
+    async def list_conversations(self, order_id: str | None = None) -> list[dict[str, Any]]:
+        if order_id is not None:
+            rows = await self._fetchall(
+                "SELECT * FROM conversations WHERE order_id = ? ORDER BY id ASC", (order_id,)
+            )
+        else:
+            rows = await self._fetchall("SELECT * FROM conversations ORDER BY id ASC")
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------ molds
+
+    async def save_mold(self, *, product_id: str, version: str, content: dict[str, Any]) -> dict[str, Any]:
+        now = utcnow()
+        await self._write(
+            "INSERT INTO molds (product_id, version, content_json, created_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(product_id, version) DO UPDATE SET content_json = excluded.content_json",
+            (product_id, version, _dumps(content), now),
+        )
+        row = await self._fetchone(
+            "SELECT * FROM molds WHERE product_id = ? AND version = ?", (product_id, version)
+        )
+        assert row is not None
+        return _mold_row(row) or {}
+
+    async def get_mold(self, product_id: str, version: str) -> dict[str, Any] | None:
+        row = await self._fetchone(
+            "SELECT * FROM molds WHERE product_id = ? AND version = ?", (product_id, version)
+        )
+        return _mold_row(row)
+
+    async def get_latest_mold(self, product_id: str) -> dict[str, Any] | None:
+        row = await self._fetchone(
+            "SELECT * FROM molds WHERE product_id = ? ORDER BY id DESC LIMIT 1", (product_id,)
+        )
+        return _mold_row(row)
+
+    async def list_molds(self, product_id: str | None = None) -> list[dict[str, Any]]:
+        if product_id is not None:
+            rows = await self._fetchall(
+                "SELECT * FROM molds WHERE product_id = ? ORDER BY id ASC", (product_id,)
+            )
+        else:
+            rows = await self._fetchall("SELECT * FROM molds ORDER BY id ASC")
+        return [_mold_row(row) or {} for row in rows]
 
     async def insert_check(self, **fields: Any) -> None:
         await self._write(

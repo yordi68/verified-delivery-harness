@@ -81,7 +81,7 @@ class EvidenceLedger:
         question: str | None = None,
         answer: str | None = None,
         virtual_now: str | None = None,
-    ) -> None:
+    ) -> int:
         record = {
             "ts": utcnow(),
             "run_id": run_id,
@@ -94,7 +94,7 @@ class EvidenceLedger:
             "data": data,
         }
         async with self._lock:
-            await self.db.insert_conversation(
+            conversation_id = await self.db.insert_conversation(
                 run_id=run_id,
                 order_id=order_id,
                 person_id=person_id,
@@ -102,9 +102,11 @@ class EvidenceLedger:
                 answer=answer,
                 virtual_now=virtual_now,
             )
+            record["conversation_id"] = conversation_id
             run_key = run_id or "unassigned"
             order_key = order_id or "unknown-order"
             self._append_jsonl(self.settings.conversations_dir / run_key / f"{order_key}.jsonl", record)
+        return conversation_id
 
     async def record_delivery(self, record: dict[str, Any]) -> None:
         run_key = record.get("run_id") or "unassigned"
