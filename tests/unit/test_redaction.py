@@ -37,7 +37,7 @@ def test_redact_obj_scrubs_sensitive_keys_and_values():
         "app_token": "app-token-456",
         "Authorization": "Bearer xyz",
         "api_key": "k",
-        "X-SimHours-Signature": "t=1,v1=abc",
+        "webhook-signature": "v1,abc123==",
         "input_tokens": 123,
         "output_tokens": 456,
         "message": "leaked factory-token-123 here",
@@ -48,7 +48,7 @@ def test_redact_obj_scrubs_sensitive_keys_and_values():
     assert redacted["app_token"] == REDACTED
     assert redacted["Authorization"] == REDACTED
     assert redacted["api_key"] == REDACTED
-    assert redacted["X-SimHours-Signature"] == REDACTED
+    assert redacted["webhook-signature"] == REDACTED
     # Usage counters must remain visible in the ledger.
     assert redacted["input_tokens"] == 123
     assert redacted["output_tokens"] == 456
@@ -66,7 +66,7 @@ def test_redact_obj_scrubs_sensitive_keys_and_values():
         ("api_key", True),
         ("model_api_key", True),
         ("Authorization", True),
-        ("X-SimHours-Signature", True),
+        ("webhook-signature", True),
         ("input_tokens", False),
         ("output_tokens", False),
         ("idempotency_key", False),

@@ -4,7 +4,7 @@
 
 Forge is a single Starlette ASGI app (`harness.app:create_app`) serving MCP Streamable HTTP at `/mcp` and `/`, plus public `GET /health`. The official Python MCP SDK (`MCPServer`) registers the four Factory contract v1 tools: `describe`, `submit_order`, `order_status`, `deliver`.
 
-Every non-health request passes `SimHoursAuthMiddleware` (`harness.mcp.authentication`). It buffers the raw body, verifies `Authorization: Bearer <secret>` and `X-SimHours-Signature: t=<unix>,v1=hex(HMAC-SHA256(secret, "<t>.<raw body>"))` with constant-time comparisons, rejects stale timestamps (default 300s window) with `401`, then replays the exact bytes to MCP. Rejected calls are logged without credentials.
+Every non-health request passes `SimHoursAuthMiddleware` (`harness.mcp.authentication`). It buffers the raw body and verifies Standard Webhooks headers — `webhook-id`, `webhook-timestamp` (Unix seconds), and `webhook-signature: v1,<base64 HMAC-SHA256>` over `{webhook-id}.{webhook-timestamp}.{raw body}` — keyed with the base64-decoded `whsec_` registration secret, using constant-time comparisons. Timestamps outside the freshness window (default 300s past or future) are rejected with `401`. After signature verification the middleware claims the `webhook-id` in the SQLite `webhook_replays` table (a durable replay-protection table), so a repeated `webhook-id` is rejected with `401`; it then replays the exact bytes to MCP. No `Authorization: Bearer` is required on front-door calls; factory and app bearer tokens are only used for calls to the world. Rejected calls are logged without credentials.
 
 ## Order intake, state and worker
 

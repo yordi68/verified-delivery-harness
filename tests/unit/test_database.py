@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from harness.storage.database import Database
@@ -151,6 +153,30 @@ async def test_create_candidate_release_is_idempotent_per_version(db: Database):
     )
     assert first["id"] == second["id"]
     assert len(await db.list_releases("halden-trail")) == 1
+
+
+async def test_claim_webhook_id_first_true_duplicate_false_and_persists(tmp_path):
+    path = tmp_path / "webhooks.db"
+    first = Database(path)
+    await first.initialize()
+    try:
+        assert await first.claim_webhook_id("msg-1") is True
+        assert await first.claim_webhook_id("msg-1") is False
+        assert await first.claim_webhook_id("msg-2") is True
+        race = await asyncio.gather(*(first.claim_webhook_id("msg-race") for _ in range(10)))
+        assert race.count(True) == 1
+        assert race.count(False) == 9
+    finally:
+        await first.close()
+
+    second = Database(path)
+    await second.initialize()
+    try:
+        assert await second.claim_webhook_id("msg-1") is False
+        assert await second.claim_webhook_id("msg-2") is False
+        assert await second.claim_webhook_id("msg-3") is True
+    finally:
+        await second.close()
 
 
 async def test_state_survives_close_and_reopen(tmp_path):

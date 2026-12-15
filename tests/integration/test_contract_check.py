@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 
 import pytest
@@ -42,9 +43,11 @@ async def test_contract_check_end_to_end(tmp_path, mode):
             names = {check.name for check in report.checks}
             assert {
                 "auth_missing",
-                "auth_wrong_bearer",
+                "auth_bearer_only_rejected",
                 "auth_bad_signature",
                 "auth_stale_timestamp",
+                "auth_tampered_body",
+                "auth_replay_webhook_id",
                 "describe",
                 "submit_order",
                 "submit_order_duplicate",
@@ -121,7 +124,14 @@ async def test_contract_check_end_to_end(tmp_path, mode):
             assert change_conv[0]["event"] == "change_order_received"
 
             # --- Redaction: no secret or world token in any evidence/log file ---
-            sensitive = [server.secret, world.factory_token, world.app_token]
+            secret_key = base64.b64decode(server.secret.removeprefix("whsec_")).decode("ascii")
+            sensitive = [
+                server.secret,
+                server.secret.removeprefix("whsec_"),
+                secret_key,
+                world.factory_token,
+                world.app_token,
+            ]
             scanned = 0
             for path in _scan_files(work, ["ledger", "conversations", "deliveries", "logs"]):
                 if path.name.startswith("server-"):

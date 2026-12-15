@@ -1,10 +1,10 @@
 """Local Sim Hours contract check for Factory contract v1.
 
-Acts like Sim Hours: signs every request, exercises all four front-door tools
-(``describe``, ``submit_order``, ``order_status``, ``deliver``), checks the
-negative authentication cases, verifies the background lifecycle and change
-order through a local world simulator, and measures response times against the
-contract deadlines.
+Acts like Sim Hours: signs every request with Standard Webhooks, exercises all
+four front-door tools (``describe``, ``submit_order``, ``order_status``,
+``deliver``), checks the negative authentication cases, verifies the background
+lifecycle and change order through a local world simulator, and measures
+response times against the contract deadlines.
 
 Run as a library from tests or as a CLI against any running front door::
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import socket
@@ -34,7 +35,7 @@ from mcp import types as mcp_types
 from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from harness.mcp.authentication import build_auth_headers, sign_body
+from harness.mcp.authentication import build_webhook_headers, webhook_signature
 from harness.sim.world_server import DEFAULT_CLIENT_NAME, DEFAULT_REQUEST_TEXT
 
 CLIENT_INFO = mcp_types.Implementation(name="simhours-contract-check", version="1.0.0")
@@ -89,14 +90,14 @@ class ContractReport:
 
 
 class SimHoursSigner(httpx2.Auth):
-    """Signs every MCP HTTP request the way Sim Hours does."""
+    """Signs every MCP HTTP request with Standard Webhooks headers."""
 
     def __init__(self, secret: str) -> None:
         self.secret = secret
 
     def auth_flow(self, request: Any):  # type: ignore[no-untyped-def]
         body = request.content if request.content is not None else b""
-        for key, value in build_auth_headers(self.secret, body).items():
+        for key, value in build_webhook_headers(self.secret, body).items():
             request.headers[key] = value
         yield request
 
@@ -167,43 +168,66 @@ def _signed_post(url: str, body: bytes, headers: dict[str, str], timeout: float 
 def check_negative_auth(url: str, secret: str) -> list[CheckRecord]:
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
     now = int(time.time())
-    cases: list[tuple[str, dict[str, str]]] = [
-        ("auth_missing", {}),
-        (
-            "auth_wrong_bearer",
-            {
-                "Authorization": "Bearer definitely-not-the-secret",
-                "X-SimHours-Signature": f"t={now},v1={sign_body('definitely-not-the-secret', now, body)}",
-            },
-        ),
-        (
-            "auth_bad_signature",
-            {"Authorization": f"Bearer {secret}", "X-SimHours-Signature": f"t={now},v1={'0' * 64}"},
-        ),
-        (
-            "auth_stale_timestamp",
-            {
-                "Authorization": f"Bearer {secret}",
-                "X-SimHours-Signature": f"t={now - 3600},v1={sign_body(secret, now - 3600, body)}",
-            },
-        ),
+
+    bad_headers = build_webhook_headers(secret, body)
+    bad_headers["webhook-signature"] = "v1," + base64.b64encode(b"\x00" * 32).decode("ascii")
+
+    stale_id = str(uuid.uuid4())
+    stale_timestamp = now - 3600
+    stale_headers = {
+        "webhook-id": stale_id,
+        "webhook-timestamp": str(stale_timestamp),
+        "webhook-signature": f"v1,{webhook_signature(secret, stale_id, stale_timestamp, body)}",
+    }
+
+    orig_body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode("utf-8")
+    tampered_body = json.dumps(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"tampered": True}}
+    ).encode("utf-8")
+    tampered_headers = build_webhook_headers(secret, orig_body)
+
+    cases: list[tuple[str, bytes, dict[str, str]]] = [
+        ("auth_missing", body, {}),
+        ("auth_bearer_only_rejected", body, {"Authorization": f"Bearer {secret}"}),
+        ("auth_bad_signature", body, bad_headers),
+        ("auth_stale_timestamp", body, stale_headers),
+        ("auth_tampered_body", tampered_body, tampered_headers),
     ]
     records: list[CheckRecord] = []
-    for name, headers in cases:
+    for name, payload, headers in cases:
         started = time.perf_counter()
         try:
-            response = _signed_post(url, body, headers)
+            response = _signed_post(url, payload, headers)
             elapsed = int((time.perf_counter() - started) * 1000)
             records.append(
                 CheckRecord(
                     name=name,
-                    ok=response.status_code in (401, 403),
+                    ok=response.status_code == 401,
                     detail=f"status={response.status_code}",
                     duration_ms=elapsed,
                 )
             )
         except httpx.HTTPError as exc:
             records.append(CheckRecord(name=name, ok=False, detail=f"connection error: {exc}"))
+
+    replay_body = json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}).encode("utf-8")
+    replay_id = str(uuid.uuid4())
+    replay_headers = build_webhook_headers(secret, replay_body, webhook_id=replay_id)
+    started = time.perf_counter()
+    try:
+        first = _signed_post(url, replay_body, replay_headers)
+        second = _signed_post(url, replay_body, replay_headers)
+        elapsed = int((time.perf_counter() - started) * 1000)
+        records.append(
+            CheckRecord(
+                name="auth_replay_webhook_id",
+                ok=first.status_code != 401 and second.status_code == 401,
+                detail=f"first={first.status_code} replay={second.status_code}",
+                duration_ms=elapsed,
+            )
+        )
+    except httpx.HTTPError as exc:
+        records.append(CheckRecord(name="auth_replay_webhook_id", ok=False, detail=f"connection error: {exc}"))
     return records
 
 

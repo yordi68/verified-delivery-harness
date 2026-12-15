@@ -27,7 +27,8 @@ class Settings(BaseSettings):
     port: int = Field(default=8000, validation_alias="PORT")
     host: str = Field(default="0.0.0.0", validation_alias="HOST")
 
-    # Authentication: the secret Sim Hours shows once at harness registration.
+    # Authentication: Standard Webhooks secret (`whsec_<base64>`) Sim Hours shows
+    # once at harness registration; used to verify webhook signatures.
     registration_secret: SecretStr = Field(validation_alias="SIMHOURS_REGISTRATION_SECRET")
     signature_max_age_seconds: int = Field(default=300, validation_alias="SIGNATURE_MAX_AGE_SECONDS")
 

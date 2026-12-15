@@ -17,7 +17,7 @@ from harness.config import Settings
 from harness.deployment.manager import DeploymentManager
 from harness.evidence.ledger import EvidenceLedger
 from harness.logging_setup import configure_logging
-from harness.mcp.authentication import SimHoursAuthMiddleware
+from harness.mcp.authentication import StandardWebhooksAuthMiddleware, parse_webhook_secret
 from harness.mcp.tools import build_mcp_server
 from harness.orchestration.orchestrator import Orchestrator
 from harness.redaction import register_secret
@@ -33,8 +33,16 @@ class HarnessRuntime:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        registration_secret = settings.registration_secret.get_secret_value()
+        try:
+            parse_webhook_secret(registration_secret)
+        except ValueError as exc:
+            raise ValueError(
+                "SIMHOURS_REGISTRATION_SECRET must be a Standard Webhooks secret in the form "
+                f"whsec_<base64>: {exc}"
+            ) from exc
         settings.ensure_dirs()
-        register_secret(settings.registration_secret.get_secret_value())
+        register_secret(registration_secret)
         if settings.model_api_key is not None:
             register_secret(settings.model_api_key.get_secret_value())
         configure_logging(settings.logs_dir, settings.log_level)
@@ -80,8 +88,9 @@ def create_app(settings: Settings | None = None) -> Starlette:
 
     mcp_server = build_mcp_server(runtime.service, settings)
     # Creates the Streamable HTTP session manager; DNS-rebinding host checks are
-    # disabled because every request is authenticated with the Sim Hours HMAC and
-    # the public hostname is assigned by the tunnel/sandbox, not known here.
+    # disabled because every request is authenticated with a Standard Webhooks
+    # HMAC signature and the public hostname is assigned by the tunnel/sandbox,
+    # not known here.
     mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
         stateless_http=False,
@@ -107,10 +116,15 @@ def create_app(settings: Settings | None = None) -> Starlette:
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.runtime = runtime
     app.state.service = runtime.service
+
+    async def replay_checker(webhook_id: str) -> bool:
+        return await runtime.db.claim_webhook_id(webhook_id)
+
     app.add_middleware(
-        SimHoursAuthMiddleware,
+        StandardWebhooksAuthMiddleware,
         secret=settings.registration_secret.get_secret_value(),
         max_age_seconds=settings.signature_max_age_seconds,
         exempt_paths=("/health",),
+        replay_checker=replay_checker,
     )
     return app

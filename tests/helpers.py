@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import socket
 import subprocess
@@ -12,7 +13,7 @@ from typing import Any
 
 import httpx
 
-TEST_SECRET = "test-registration-secret-0123456789"
+TEST_SECRET = "whsec_" + base64.b64encode(b"forge-test-registration-key-1234").decode("ascii")
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 
 

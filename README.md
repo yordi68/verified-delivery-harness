@@ -13,7 +13,7 @@ Requirements: [uv](https://docs.astral.sh/uv/) (it manages Python 3.12) and `git
 ```bash
 uv sync
 cp .env.example .env
-# edit .env and set SIMHOURS_REGISTRATION_SECRET to the secret Sim Hours shows at registration
+# edit .env and set SIMHOURS_REGISTRATION_SECRET to the whsec_... secret Sim Hours shows at registration
 export PYTHONPATH=src   # uv installs dependencies only; the package is not installed editable
 uv run python -m harness.main --port 8000
 ```
@@ -36,7 +36,7 @@ scripts/local_check.sh
 # optional: scripts/local_check.sh --mode legacy --order-prefix my-check
 ```
 
-It starts the harness on a free workspace, spawns the local world simulator, signs requests like Sim Hours, exercises all four tools, checks negative auth cases, runs a new-product order through to live, delivers requests (including a duplicate `request_id`), submits a change order, verifies the version switch, and prints a JSON report. Exit code is `0` only when every check passes.
+It starts the harness on a free workspace, spawns the local world simulator, signs requests like Sim Hours with Standard Webhooks, exercises all four tools, checks negative auth cases (missing headers, bearer-only, bad signature, stale timestamp, tampered body, replayed `webhook-id`), runs a new-product order through to live, delivers requests (including a duplicate `request_id`), submits a change order, verifies the version switch, and prints a JSON report. Exit code is `0` only when every check passes.
 
 Against an already running front door:
 
@@ -53,7 +53,7 @@ PYTHONPATH=src uv run python -m harness.sim.contract_check \
 uv run pytest
 ```
 
-The suite has 72 passing tests: unit tests (authentication, redaction, state machine, schemas, SQLite persistence) and integration/simulation tests that launch real harness, world simulator and placeholder product subprocesses.
+The suite has 103 passing tests: unit tests (Standard Webhooks authentication and replay protection, redaction, state machine, schemas, SQLite persistence) and integration/simulation tests that launch real harness, world simulator and placeholder product subprocesses.
 
 ---
 
@@ -61,7 +61,7 @@ The suite has 72 passing tests: unit tests (authentication, redaction, state mac
 
 1. **Expose the front door over HTTPS.** The harness serves MCP Streamable HTTP on both `/mcp` and `/` and a public `GET /health`. On a laptop, use a tunnel (for example `cloudflared tunnel --url http://localhost:8000` or ngrok); in the sandbox, Sim Hours provides the network and `$PORT`.
 2. **Register** the harness in Sim Hours under *My agents* as **Harness (Factory contract v1)** with the `https` address of the front door (base URL or `.../mcp` both work).
-3. **Set the registration secret.** Sim Hours shows it once. Put it in `SIMHOURS_REGISTRATION_SECRET` and restart the harness.
+3. **Set the registration secret.** Sim Hours shows it once as a `whsec_...` Standard Webhooks secret. Put it in `SIMHOURS_REGISTRATION_SECRET` and restart the harness.
 4. **Run the contract check** from Sim Hours (repeatable; it does not consume a scenario run). You can also point the local checker at the public URL: `PYTHONPATH=src uv run python -m harness.sim.contract_check --url https://<host>/mcp --secret "$SIMHOURS_REGISTRATION_SECRET"`.
 5. **Start a Halden Trail run** — remember there are only three scenario runs. Use the local simulator and tests for day-to-day development.
 
@@ -69,12 +69,16 @@ The suite has 72 passing tests: unit tests (authentication, redaction, state mac
 
 ## Factory contract v1 front door
 
-MCP Streamable HTTP, authenticated on every request:
+MCP Streamable HTTP, authenticated on every request with [Standard Webhooks](https://www.standardwebhooks.com/):
 
-- `Authorization: Bearer <registration secret>`
-- `X-SimHours-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">` keyed with the same secret
+- `webhook-id`: unique webhook id per request
+- `webhook-timestamp`: Unix seconds
+- `webhook-signature`: `v1,<base64 HMAC-SHA256>` over `{webhook-id}.{webhook-timestamp}.{raw request body}`
+- Key: base64-decoded `whsec_` registration secret (`SIMHOURS_REGISTRATION_SECRET`)
 
-The middleware verifies the bearer token (constant-time), the signature over the exact raw request body (constant-time), and timestamp freshness (`SIGNATURE_MAX_AGE_SECONDS`, default 300s, past or future). Invalid calls get `401` and are logged without credentials.
+There is no `Authorization: Bearer` on front-door calls — the signature is the authentication. (The factory/app tokens delivered in an order's `world` object remain bearer tokens for calling the world.)
+
+The middleware verifies the signature over the exact raw request body (constant-time), rejects timestamps more than `SIGNATURE_MAX_AGE_SECONDS` (default 300s) away from the clock (past or future), and rejects repeated `webhook-id` values using a durable SQLite `webhook_replays` table. Invalid calls get `401` and are logged without credentials.
 
 | Tool | Input | Output | Deadline |
 |---|---|---|---|
@@ -118,7 +122,7 @@ src/harness/
   redaction.py             secret registry + recursive redaction
   logging_setup.py         JSONL logs with redaction
   mcp/
-    authentication.py      HMAC/bearer verification + ASGI middleware
+    authentication.py      Standard Webhooks verification, replay protection + ASGI middleware
     schemas.py             Pydantic input/output schemas
     tools.py               MCP tool registrations
   orchestration/
@@ -150,7 +154,7 @@ logs/products/<product>-<version>.log  product subprocess output
 products/<product_id>/           local git product repository
 ```
 
-Database tables created now: `runs`, `orders`, `products`, `molds`, `conversations`, `stage_runs`, `issues`, `releases`, `deliveries`, `effects`, `approvals`, `events`, `checks`, `model_calls`. Stage records use explicit `null` for unknown model, token and cost values.
+Database tables created now: `webhook_replays`, `runs`, `orders`, `products`, `molds`, `conversations`, `stage_runs`, `issues`, `releases`, `deliveries`, `effects`, `approvals`, `events`, `checks`, `model_calls`. Stage records use explicit `null` for unknown model, token and cost values.
 
 ---
 
@@ -177,11 +181,11 @@ The world client (`harness.integrations.world.WorldClient`) also supports `list_
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SIMHOURS_REGISTRATION_SECRET` | **required** | Bearer token + HMAC key shared with Sim Hours |
+| `SIMHOURS_REGISTRATION_SECRET` | **required** | Standard Webhooks signing secret (`whsec_...`, base64-encoded key) shared with Sim Hours |
 | `PORT` / `HOST` | `8000` / `0.0.0.0` | Front door bind |
 | `SIMHOURS_WORKDIR` | `./var` | Writable workspace for DB, evidence, products, logs |
 | `HARNESS_NAME`, `HARNESS_VERSION`, `HARNESS_REPO_URL` | `forge`, `0.1.0`, placeholder URL | Advertised by `describe` |
-| `SIGNATURE_MAX_AGE_SECONDS` | `300` | Freshness window for request signatures |
+| `SIGNATURE_MAX_AGE_SECONDS` | `300` | Freshness window for the `webhook-timestamp` header (seconds) |
 | `DELIVERY_TIMEOUT_SECONDS` | `50` | Forwarding timeout to product app |
 | `PRODUCT_STARTUP_TIMEOUT_SECONDS` | `15` | Candidate health-check wait |
 | `WORLD_CALL_TIMEOUT_SECONDS` / `WORLD_RETRIES` | `15` / `3` | World MCP call retry policy |

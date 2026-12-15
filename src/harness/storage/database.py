@@ -204,6 +204,11 @@ CREATE TABLE IF NOT EXISTS model_calls (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS webhook_replays (
+    webhook_id TEXT PRIMARY KEY,
+    seen_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_orders_state ON orders(state);
 CREATE INDEX IF NOT EXISTS idx_releases_product_status ON releases(product_id, status);
 CREATE INDEX IF NOT EXISTS idx_stage_runs_run ON stage_runs(run_id);
@@ -612,6 +617,27 @@ class Database:
 
     async def get_delivery(self, request_id: str) -> dict[str, Any] | None:
         return _delivery_row(await self._fetchone("SELECT * FROM deliveries WHERE request_id = ?", (request_id,)))
+
+    # ------------------------------------------------------- webhook replays
+
+    async def claim_webhook_id(self, webhook_id: str) -> bool:
+        """Atomically record a webhook id. Returns True only for the first claimant."""
+        now = utcnow()
+        async with self._lock:
+            conn = self.conn
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                cursor = await conn.execute(
+                    "INSERT OR IGNORE INTO webhook_replays (webhook_id, seen_at) VALUES (?, ?)",
+                    (webhook_id, now),
+                )
+                claimed = cursor.rowcount == 1
+                await cursor.close()
+                await conn.commit()
+                return claimed
+            except Exception:
+                await conn.rollback()
+                raise
 
     # -------------------------------------------------------------- evidence
 
