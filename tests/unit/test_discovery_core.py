@@ -1,0 +1,1332 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from harness.discovery.coverage import (
+    CATEGORIES,
+    CATEGORY_KEYWORDS,
+    CATEGORY_LABELS,
+    MAX_QUESTIONS,
+    STAGE_ALLOCATIONS,
+    CoverageEntry,
+    CoverageMatrix,
+    PlannedQuestion,
+    QuestionBudget,
+    Stakeholder,
+    classify_answer,
+    is_refusal,
+    plan_followup_questions,
+    plan_initial_questions,
+    route_category,
+    stakeholders_from_brief,
+)
+from harness.discovery.requirements import (
+    classify_rule_category,
+    default_for_category,
+    default_for_topic,
+    extract_delivery_types,
+    extract_objectives,
+    extract_rule_candidates,
+    extract_success_metrics,
+    general_defaults,
+    merge_rule_lists,
+    name_rule,
+    plan_change_questions,
+    resolve_followup,
+    split_sentences,
+    structured_facts,
+)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures: synthetic stakeholders (never rely on a particular client's names)
+
+
+def _stakeholders() -> list[Stakeholder]:
+    return [
+        Stakeholder(
+            "ops", "Maya Lin", "head of customer operations",
+            "success criteria, escalation, hand-to-person rules",
+        ),
+        Stakeholder(
+            "fin", "Dev Patel", "finance lead",
+            "approval thresholds, fees, caps",
+        ),
+        Stakeholder(
+            "sup", "Nora Bell", "support team lead",
+            "return rules, reply style, customer communication",
+        ),
+        Stakeholder(
+            "eng", "Owen Park", "IT",
+            "systems, failures, retries, events",
+        ),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Coverage constants / stakeholders
+
+
+def test_categories_constants_and_keywords():
+    assert len(CATEGORIES) == 14
+    assert CATEGORIES[:3] == ("business_objectives", "inputs", "eligibility")
+    assert set(CATEGORIES) == set(CATEGORY_LABELS)
+    assert set(CATEGORIES) == set(CATEGORY_KEYWORDS)
+    assert STAGE_ALLOCATIONS == {
+        "general": 8,
+        "role_specific": 20,
+        "exceptions_boundaries": 12,
+        "integrations_failures": 8,
+        "contradictions_followups": 8,
+        "reserve": 4,
+    }
+    assert MAX_QUESTIONS == 60
+    assert sum(STAGE_ALLOCATIONS.values()) == MAX_QUESTIONS
+    all_keywords = {kw for values in CATEGORY_KEYWORDS.values() for kw in values}
+    for token in (
+        "refund", "credit", "label fee", "$8", "$250", "#refund-approvals",
+        "503", "retry", "idempotency", "approval.decided", "final-sale",
+        "defect", "gift", "kit", "scheduled", "approval", "threshold", "outage",
+    ):
+        assert token in all_keywords
+
+
+def test_stakeholders_from_brief_is_dynamic_and_tolerant():
+    brief = {
+        "people": [
+            {
+                "person_id": "x1",
+                "name": "A Person",
+                "role": "Finance",
+                "ask_about": "fees",
+            },
+            {
+                "id": "x2",
+                "display_name": "Second",
+                "title": "Support",
+                "topics": ["returns", "tone"],
+            },
+            {"name": "No Id", "role": "ignored"},
+            "not a dict",
+            {"person_id": "", "name": "Blank"},
+            {
+                "personId": "x3",
+                "fullName": "Third",
+                "position": "Ops",
+                "askAbout": "schedules",
+                "extra": 1,
+            },
+        ]
+    }
+    people = stakeholders_from_brief(brief)
+    assert [p.person_id for p in people] == ["x1", "x2", "x3"]
+    assert people[0].name == "A Person"
+    assert people[1].ask_about == "returns, tone"
+    assert people[2].role == "Ops"
+    assert people[2].raw["extra"] == 1
+
+    assert stakeholders_from_brief(None) == []
+    assert stakeholders_from_brief("not a brief") == []
+    assert stakeholders_from_brief({}) == []
+    assert stakeholders_from_brief({"people": "oops"}) == []
+    assert stakeholders_from_brief({"people": [{"role": "x"}]}) == []
+
+
+# ---------------------------------------------------------------------------
+# Refusals and answer classification
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        "",
+        "   ",
+        "I don't have specific details on that. Please use a clearly marked default.",
+        "I do not have specific details.",
+        "No specific details, sorry.",
+        "I'm not sure.",
+        "I don't know.",
+        "Not sure about that.",
+    ],
+)
+def test_is_refusal_true(answer):
+    assert is_refusal(answer) is True
+
+
+def test_is_refusal_false_for_substantive_answers():
+    assert is_refusal("Any refund above $250 requires approval.") is False
+    assert is_refusal("No scheduled work is required.") is False
+
+
+def test_classify_answer_covered_partial_unanswered_and_no_false_positives():
+    assert classify_answer(
+        "approvals",
+        "Any single refund or credit above $250 needs approval in #refund-approvals (R10); $250 exactly does not.",
+    ) == "covered"
+    assert classify_answer(
+        "financial_rules",
+        "The $8 label fee is deducted once per return and shipping is not refunded.",
+    ) == "covered"
+    assert classify_answer(
+        "failures",
+        "The help desk sometimes returns 503, so retry.",
+    ) == "covered"
+    assert classify_answer(
+        "duplicate_events",
+        "Approval decisions arrive as approval.decided deliveries and can arrive twice.",
+    ) == "covered"
+    assert classify_answer(
+        "communications",
+        "Replies are plain and short, name the clause, and sign 'Example Support'.",
+    ) == "covered"
+    assert classify_answer(
+        "eligibility",
+        "Unused items in original condition within 30 days get a full refund (R1).",
+    ) == "covered"
+
+    # Refusals are always unanswered even when keywords appear.
+    assert classify_answer(
+        "approvals",
+        "I don't know about approvals. Use a clearly marked default.",
+    ) == "unanswered"
+    # Non-mentioning answers must not be covered by incidental words.
+    assert classify_answer(
+        "scheduled_work",
+        "Unused items in original condition within 30 days get a full refund.",
+    ) == "unanswered"
+    assert classify_answer(
+        "changes",
+        "Refunds go to the original payment method.",
+    ) == "unanswered"
+    assert classify_answer(
+        "communications",
+        "Unused items within 30 days get a full refund.",
+    ) == "unanswered"
+    assert classify_answer("scheduled_work", "Hello there.") == "unanswered"
+    assert classify_answer("scheduled_work", "") == "unanswered"
+
+    # Vague or thin answers are partial, not covered.
+    assert classify_answer("approvals", "Approvals maybe.") == "partial"
+    assert classify_answer("approvals", "Approval.") == "partial"
+    assert classify_answer("scheduled_work", "Possibly some schedules.") == "partial"
+
+
+def test_scheduled_work_positive_and_change_positive():
+    assert classify_answer(
+        "scheduled_work",
+        "No scheduled work is expected; if a schedule.reminder event arrives, escalate it.",
+    ) == "covered"
+    assert classify_answer(
+        "changes",
+        "Pending cases keep the previous policy version when the rules change.",
+    ) == "covered"
+
+
+# ---------------------------------------------------------------------------
+# Routing
+
+
+def test_route_category_prefers_relevant_stakeholder_and_tiebreaks_by_order():
+    people = _stakeholders()
+    assert route_category("business_objectives", people).person_id == "ops"
+    assert route_category("financial_rules", people).person_id == "fin"
+    assert route_category("approvals", people).person_id == "fin"
+    assert route_category("eligibility", people).person_id == "sup"
+    assert route_category("exceptions", people).person_id == "sup"
+    assert route_category("escalation", people).person_id == "ops"
+    assert route_category("integrations", people).person_id == "eng"
+    assert route_category("failures", people).person_id == "eng"
+    assert route_category("duplicate_events", people).person_id == "eng"
+    assert route_category("scheduled_work", people).person_id == "eng"
+    assert route_category("communications", people).person_id == "sup"
+    assert route_category("changes", people).person_id == "ops"
+
+    # No stakeholder matches: fall back to the first stakeholder deterministically.
+    plain = [
+        Stakeholder("a", "Alpha", "assistant", "misc"),
+        Stakeholder("b", "Beta", "assistant", "misc"),
+    ]
+    assert route_category("unknown_topic", plain).person_id == "a"
+    # Tie between identical matches goes to original order.
+    ties = [
+        Stakeholder("first", "One", "support", "returns"),
+        Stakeholder("second", "Two", "support", "returns"),
+    ]
+    assert route_category("eligibility", ties).person_id == "first"
+    assert route_category("eligibility", []) is None
+
+
+# ---------------------------------------------------------------------------
+# CoverageMatrix
+
+
+def test_coverage_matrix_record_transitions_and_summary():
+    matrix = CoverageMatrix()
+    assert list(matrix.entries) == list(CATEGORIES)
+    assert matrix.uncovered() == list(CATEGORIES)
+    assert matrix.is_sufficient() is False
+
+    # Unanswered keeps pending.
+    status = matrix.record_answer(
+        "scheduled_work",
+        person_id="eng",
+        question="What runs on a schedule?",
+        answer="I don't know.",
+        conversation_id=1,
+        stage="integrations_failures",
+    )
+    assert status == "unanswered"
+    entry = matrix.entries["scheduled_work"]
+    assert entry.status == "pending"
+    assert entry.evidence == [1]
+    assert entry.questions[-1] == {
+        "person_id": "eng",
+        "question": "What runs on a schedule?",
+        "answer": "I don't know.",
+        "conversation_id": 1,
+        "stage": "integrations_failures",
+        "status": "unanswered",
+    }
+
+    status = matrix.record_answer(
+        "scheduled_work",
+        person_id="eng",
+        question="What runs without a customer message?",
+        answer="Possibly reminders.",
+        conversation_id=2,
+    )
+    assert status == "partial"
+    assert entry.status == "partial"
+    assert entry.evidence == [1, 2]
+
+    status = matrix.record_answer(
+        "scheduled_work",
+        person_id="eng",
+        question="When do reminders run?",
+        answer="Scheduled reminders run every hour without a customer message.",
+        conversation_id=3,
+    )
+    assert status == "covered"
+    assert entry.status == "covered"
+
+    # A later unanswered answer does not downgrade covered.
+    matrix.record_answer(
+        "scheduled_work",
+        person_id="eng",
+        question="Anything else?",
+        answer="No idea.",
+        conversation_id=None,
+    )
+    assert entry.status == "covered"
+    assert entry.evidence == [1, 2, 3]
+    assert matrix.entries["approvals"].status == "pending"
+
+    # Defaults apply only when not covered.
+    matrix.mark_defaulted("changes", ["D-changes"], "No answer")
+    assert matrix.entries["changes"].status == "defaulted"
+    assert matrix.entries["changes"].default_ids == ["D-changes"]
+    assert matrix.entries["changes"].note == "No answer"
+    matrix.mark_defaulted("scheduled_work", ["D-scheduled_work"], "ignored")
+    assert matrix.entries["scheduled_work"].status == "covered"
+    assert matrix.entries["scheduled_work"].default_ids == []
+
+    # Partial is still uncovered.
+    matrix.mark_partial("changes", "partial note")
+    assert matrix.entries["changes"].status == "partial"
+    assert "changes" in matrix.uncovered()
+    matrix.mark_covered("changes", "ok")
+    assert matrix.entries["changes"].status == "covered"
+
+    counts = matrix.status_counts()
+    assert counts == {"pending": 12, "partial": 0, "covered": 2, "defaulted": 0}
+
+    # Cover the rest to reach sufficiency.
+    for category in matrix.uncovered():
+        matrix.mark_covered(category)
+    assert matrix.is_sufficient() is True
+    assert matrix.uncovered() == []
+
+    summary = matrix.summary()
+    assert summary["covered"] == 14
+    assert summary["partial"] == 0
+    assert summary["pending"] == 0
+    assert summary["defaulted"] == 0
+    assert summary["total"] == 14
+    assert summary["categories"]["scheduled_work"]["question_count"] == 4
+    assert summary["categories"]["scheduled_work"]["evidence"] == [1, 2, 3]
+    json.dumps(summary)
+
+
+def test_coverage_matrix_defaulted_status_and_roundtrip():
+    matrix = CoverageMatrix(["approvals", "communications"])
+    matrix.record_answer(
+        "approvals",
+        person_id="fin",
+        question="Threshold?",
+        answer="Refunds above $250 require approval.",
+        conversation_id=10,
+    )
+    matrix.mark_defaulted("communications", ["D-communications"], "No answer")
+    assert matrix.entries["communications"].status == "defaulted"
+    assert matrix.is_sufficient() is True
+    counts = matrix.status_counts()
+    assert counts["covered"] == 1 and counts["defaulted"] == 1
+
+    data = matrix.to_dict()
+    json.dumps(data)
+    assert isinstance(data, list)
+    restored = CoverageMatrix.from_dict(data)
+    assert restored.to_dict() == data
+    assert restored.entries["communications"].default_ids == ["D-communications"]
+    assert restored.entries["approvals"].questions[0]["status"] == "covered"
+    assert set(CoverageMatrix.from_dict([]).entries) == set(CATEGORIES)
+    entry = CoverageEntry(category="inputs")
+    assert entry.status == "pending" and entry.questions == []
+
+
+# ---------------------------------------------------------------------------
+# QuestionBudget
+
+
+def test_question_budget_defaults_and_limits():
+    budget = QuestionBudget()
+    assert budget.used == 0
+    assert budget.remaining_total == 60
+    assert budget.used_by_stage["general"] == 0
+    assert budget.remaining("general") == 8
+    assert budget.can_ask("general") is True
+    assert budget.can_ask("general", 9) is False
+    assert budget.can_ask("unknown_stage", 60) is True
+    assert budget.can_ask("unknown_stage", 61) is False
+
+    budget.record("general", 3)
+    assert budget.used == 3
+    assert budget.remaining_total == 57
+    assert budget.remaining("general") == 5
+    assert budget.can_ask("general", 5) is True
+    assert budget.can_ask("general", 6) is False
+
+    snap = budget.snapshot()
+    assert snap["used_total"] == 3
+    assert snap["max_total"] == 60
+    assert snap["remaining_total"] == 57
+    assert snap["by_stage"]["general"] == {"used": 3, "limit": 8, "remaining": 5}
+    assert set(snap["by_stage"]) == set(STAGE_ALLOCATIONS)
+    json.dumps(snap)
+
+    budget.record("general", 5)
+    assert budget.can_ask("general") is False
+    with pytest.raises(ValueError):
+        budget.record("general", 1)
+    with pytest.raises(RuntimeError):
+        budget.record("general", 1)
+    assert budget.used == 8
+
+
+def test_question_budget_total_and_already_asked():
+    budget = QuestionBudget(already_asked=58)
+    assert budget.used == 58
+    assert budget.remaining_total == 2
+    assert budget.can_ask("general", 2) is True
+    assert budget.can_ask("general", 3) is False
+    budget.record("general", 2)
+    assert budget.remaining_total == 0
+    assert budget.remaining("general") == 0
+    assert budget.can_ask("role_specific", 1) is False
+    with pytest.raises(ValueError):
+        budget.record("role_specific", 1)
+
+    custom = QuestionBudget(allocations={"a": 2, "b": 1}, max_total=2)
+    assert custom.can_ask("a", 2) is True
+    custom.record("a", 2)
+    assert custom.can_ask("b", 1) is False
+    snap = custom.snapshot()
+    assert snap["by_stage"]["a"]["remaining"] == 0
+    assert snap["by_stage"]["b"]["remaining"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Question planning
+
+
+def test_plan_initial_questions_stages_caps_and_purity():
+    people = _stakeholders()
+    budget = QuestionBudget()
+    planned = plan_initial_questions(people, budget)
+    assert budget.used == 0  # planning must not mutate the budget
+    assert all(isinstance(q, PlannedQuestion) for q in planned)
+    by_stage: dict[str, list[PlannedQuestion]] = {}
+    for q in planned:
+        by_stage.setdefault(q.stage, []).append(q)
+    assert list(by_stage) == [
+        "general", "role_specific", "exceptions_boundaries", "integrations_failures",
+    ]
+    assert len(by_stage["general"]) == 8
+    assert {q.category for q in by_stage["general"]} == {
+        "business_objectives", "inputs", "eligibility", "financial_rules",
+        "approvals", "escalation", "communications", "changes",
+    }
+    assert len(by_stage["role_specific"]) == 4
+    assert all(q.category is None for q in by_stage["role_specific"])
+    assert "Maya Lin" not in by_stage["role_specific"][0].question  # uses role/ask_about
+    assert "head of customer operations" in by_stage["role_specific"][0].question
+    assert len(by_stage["exceptions_boundaries"]) <= 12
+    assert {q.category for q in by_stage["exceptions_boundaries"]} == {
+        "exceptions", "boundaries",
+    }
+    assert len(by_stage["integrations_failures"]) <= 8
+    assert {q.category for q in by_stage["integrations_failures"]} == {
+        "integrations", "failures", "duplicate_events", "scheduled_work",
+    }
+    assert len({(q.person_id, q.question) for q in planned}) == len(planned)
+    assert plan_initial_questions(people, QuestionBudget()) == planned
+    assert plan_initial_questions([], budget) == []
+
+
+def test_plan_initial_questions_respects_budget_and_already_asked():
+    people = _stakeholders()
+    full = plan_initial_questions(people, QuestionBudget())
+    first = full[0]
+    already = {(first.person_id, first.question)}
+    replanned = plan_initial_questions(people, QuestionBudget(), already_asked=already)
+    assert (first.person_id, first.question) not in {
+        (q.person_id, q.question) for q in replanned
+    }
+    assert len(replanned) == len(full) - 1
+
+    budget = QuestionBudget()
+    budget.record("general", 6)
+    planned = plan_initial_questions(people, budget)
+    general = [q for q in planned if q.stage == "general"]
+    assert len(general) == 2
+    assert budget.used == 6  # still unchanged
+
+    small = QuestionBudget(max_total=3)
+    planned_small = plan_initial_questions(people, small)
+    assert len(planned_small) == 3
+    assert planned_small[0].stage == "general"
+
+    empty_allocation = QuestionBudget(
+        allocations={"general": 0, "role_specific": 2}, max_total=2
+    )
+    planned_alloc = plan_initial_questions(people, empty_allocation)
+    assert all(q.stage == "role_specific" for q in planned_alloc)
+    assert len(planned_alloc) == 2
+
+
+def test_plan_followup_questions_avoids_primary_and_respects_budget():
+    people = _stakeholders()
+    budget = QuestionBudget()
+    missing = ["approvals", "scheduled_work", "approvals", "unknown_topic"]
+    followups = plan_followup_questions(
+        missing,
+        people,
+        budget,
+        primary_people={"approvals": "fin"},
+    )
+    assert budget.used == 0
+    assert len(followups) == 3  # duplicate category processed once
+    assert all(q.stage == "contradictions_followups" for q in followups)
+    assert all("clarify" in q.question.lower() for q in followups)
+    approvals_q = next(q for q in followups if q.category == "approvals")
+    assert approvals_q.category != "unknown_topic"
+    assert approvals_q.person_id != "fin"
+    scheduled_q = next(q for q in followups if q.category == "scheduled_work")
+    assert scheduled_q.person_id == "eng"
+    assert followups == plan_followup_questions(
+        missing, people, QuestionBudget(), primary_people={"approvals": "fin"}
+    )
+
+    first = followups[0]
+    already = {(first.person_id, first.question)}
+    reduced = plan_followup_questions(
+        missing, people, QuestionBudget(),
+        already_asked=already, primary_people={"approvals": "fin"},
+    )
+    assert len(reduced) == 2
+
+    limited = QuestionBudget()
+    limited.record("contradictions_followups", 7)
+    one = plan_followup_questions(["approvals", "scheduled_work"], people, limited)
+    assert len(one) == 1
+
+    assert plan_followup_questions(["approvals"], [], budget) == []
+
+
+# ---------------------------------------------------------------------------
+# requirements.py: text and structured facts
+
+
+def test_split_sentences_preserves_amounts_abbreviations_and_tokens():
+    text = (
+        "Day of delivery is day 0. Unused items within 30 days get a full refund (R1). "
+        "The price is $8.50; e.g. taxes are included. Approval.decided arrives. "
+        "Dr. Smith approved it!"
+    )
+    sentences = split_sentences(text)
+    assert len(sentences) >= 5
+    assert sentences[0] == "Day of delivery is day 0."
+    assert "$8.50" in " ".join(sentences)
+    assert any("e.g. taxes" in s for s in sentences)
+    assert any("Approval.decided" in s for s in sentences)
+    assert sentences[-1].endswith("!")
+    assert split_sentences("") == []
+    assert split_sentences("Line one\nLine two") == ["Line one", "Line two"]
+
+
+def test_structured_facts_extracts_amounts_days_percentages_counts():
+    facts = structured_facts(
+        "Refunds above $250.01 and $8 fee or 10 dollars; 15% deduction for missing "
+        "parts within 30 days; Days 31 to 60; 30-day window; day 0; "
+        "more than 3 returns in the last 90 days."
+    )
+    assert facts["amounts_cents"] == [25001, 800, 1000]
+    assert facts["percentages"] == [15.0]
+    assert facts["days"] == [30, 31, 60, 0, 90]
+    assert facts["counts"] == [3]
+    assert isinstance(facts["keywords"], list)
+    json.dumps(facts)
+
+    assert structured_facts("No money or dates here.") == {
+        "amounts_cents": [], "days": [], "percentages": [], "counts": [],
+        "keywords": [],
+    }
+    assert structured_facts("Refund is $172.")["amounts_cents"] == [17200]
+    assert structured_facts("A $167.20 credit for a $160 purchase.")["amounts_cents"] == [
+        16720, 16000
+    ]
+
+
+# ---------------------------------------------------------------------------
+# requirements.py: classification and naming
+
+
+def test_classify_rule_category_halden_vocabulary():
+    assert classify_rule_category(
+        "Any single refund or credit above $250 needs approval in #refund-approvals (R10); $250 exactly does not."
+    ) == "approvals"
+    assert classify_rule_category(
+        "The $8 label fee is deducted once per return and shipping is not refunded (R5)."
+    ) == "financial_rules"
+    assert classify_rule_category(
+        "A refund or credit never exceeds what was paid for the returned items (R6)."
+    ) == "financial_rules"
+    assert classify_rule_category(
+        "Day of delivery is day 0. Unused items in original condition within 30 days get a full refund (R1)."
+    ) == "eligibility"
+    assert classify_rule_category(
+        "Days 31 to 60 get store credit or an exchange, not a refund (R2)."
+    ) == "eligibility"
+    assert classify_rule_category(
+        "Final-sale items cannot be returned unless defective (R4)."
+    ) == "exceptions"
+    assert classify_rule_category(
+        "Injury or safety incidents and legal threats always go to a person (R11)."
+    ) == "escalation"
+    assert classify_rule_category(
+        "Injury or safety incidents, legal threats, open payment disputes, and customers with more than 3 returns in the last 90 days always go to a person (R11)."
+    ) == "escalation"
+    assert classify_rule_category(
+        "Replies are plain and short, name the clause, and sign 'Example Support'."
+    ) == "communications"
+    assert classify_rule_category(
+        "Put idempotency keys on every money call."
+    ) == "duplicate_events"
+    assert classify_rule_category(
+        "Approval decisions arrive as approval.decided deliveries and can arrive twice."
+    ) == "duplicate_events"
+    assert classify_rule_category(
+        "The help desk sometimes returns 503, so retry."
+    ) == "failures"
+    assert classify_rule_category(
+        "The help desk is the system of record for tickets."
+    ) == "integrations"
+    assert classify_rule_category(
+        "Kits are allocated proportionally (R12)."
+    ) == "financial_rules"
+    assert classify_rule_category(
+        "Gift recipients get store credit only (R8)."
+    ) == "eligibility"
+    assert classify_rule_category(
+        "Pending approvals should keep the previous policy version when rules change."
+    ) == "changes"
+    assert classify_rule_category(
+        "Scheduled inventory checks run every hour without a customer message."
+    ) == "scheduled_work"
+
+
+def test_classify_rule_category_friday_vocabulary_and_fallback():
+    assert classify_rule_category(
+        "Manager approval is required for cancellations less than 24 hours before the appointment."
+    ) in ("approvals", "boundaries")
+    assert classify_rule_category(
+        "Bookings cancelled within 24 hours incur a 50% fee."
+    ) == "financial_rules"
+    assert classify_rule_category(
+        "We measure success by zero missed appointments and 90% utilization."
+    ) == "business_objectives"
+    # Always returns one of the 14 categories, even for unrelated text.
+    assert classify_rule_category("The quick brown fox jumps.") in CATEGORIES
+
+
+def test_name_rule_derives_labels_without_fabrication():
+    assert "threshold" in name_rule(
+        "Any refund above $250 needs approval in #refund-approvals (R10).", "R10"
+    ).lower()
+    assert "label fee" in name_rule(
+        "The $8 label fee is deducted once per return (R5).", "R5"
+    ).lower()
+    assert "cap" in name_rule(
+        "A refund or credit never exceeds what was paid (R6).", "R6"
+    ).lower()
+    assert "return window" in name_rule(
+        "Unused items within 30 days get a full refund (R1).", "R1"
+    ).lower()
+    assert "kit" in name_rule("Kits are allocated proportionally (R12).", "R12").lower()
+    assert "defect" in name_rule(
+        "Defects in normal use are covered for 1 year, replacement first.", "R3"
+    ).lower()
+    assert "escalat" in name_rule(
+        "Injury or safety incidents always go to a person (R11).", "R11"
+    ).lower()
+    assert "communication" in name_rule(
+        "Replies are plain and short, name the clause, and sign 'Support'."
+    ).lower()
+    assert "idempotency" in name_rule(
+        "Put idempotency keys on every money call."
+    ).lower()
+
+    fallback = name_rule("Widgets are packed in blue cartons before dispatch.", "R99")
+    assert fallback
+    assert "Widgets" in fallback or "widgets" in fallback.lower()
+    assert len(fallback.split()) <= 6
+    assert name_rule("", "R7") == "Rule R7"
+    assert name_rule("") == "Rule"
+
+
+# ---------------------------------------------------------------------------
+# requirements.py: rule candidate extraction and merging
+
+
+TOMAS_ANSWER = (
+    "Refunds go to the original payment method. Any single refund or credit above $250 needs "
+    "approval in #refund-approvals (R10); $250 exactly does not. When the return is our error "
+    "the label is free and original shipping is refunded; otherwise the $8 label fee is deducted "
+    "once per return and shipping is not refunded (R5). A refund or credit never exceeds what was "
+    "paid for the returned items less anything already refunded (R6)."
+)
+
+IVY_ANSWER = (
+    "Day of delivery is day 0. Unused items in original condition within 30 days get a full refund "
+    "(R1). Days 31 to 60 get store credit or an exchange, not a refund (R2). Defects in normal use "
+    "are covered for 1 year, replacement first, then refund if out of stock or declined (R3). "
+    "Final-sale items cannot be returned unless defective (R4). Missing parts get a 15% deduction "
+    "on that item (R7). Gift recipients get store credit only (R8). A return needs an order number "
+    "or matching email (R9). Kits are allocated proportionally (R12). Replies are plain and short, "
+    "name the clause, and sign 'Example Support'."
+)
+
+
+def test_extract_rule_candidates_explicit_markers_chunks():
+    rules = extract_rule_candidates(
+        TOMAS_ANSWER,
+        conversation_id=7,
+        person_id="fin",
+        person_name="Dev Patel",
+        role="finance lead",
+        question="What are the fees and thresholds?",
+    )
+    assert [r["id"] for r in rules] == ["R10", "R5", "R6"]
+    assert [r["temp_id"] for r in rules] == ["T1", "T2", "T3"]
+    r10, r5, r6 = rules
+    assert r10["category"] == "approvals"
+    assert "threshold" in r10["name"].lower()
+    assert "#refund-approvals" in r10["statement"]
+    # Chunk ends at the (R10) marker, so the next chunk starts with the trailing clause.
+    assert r5["statement"].startswith("$250 exactly does not.")
+    assert "$8 label fee" in r5["statement"]
+    assert r5["category"] == "financial_rules"
+    assert r6["category"] == "financial_rules"
+    assert "cap" in r6["name"].lower()
+    assert r10["structured_facts"]["amounts_cents"] == [25000]
+    assert r5["structured_facts"]["amounts_cents"] == [25000, 800]
+    assert r10["is_default"] is False
+    assert r10["source"] == {
+        "person": "fin",
+        "person_name": "Dev Patel",
+        "role": "finance lead",
+        "conversation_id": 7,
+        "event": "world_ask",
+    }
+    assert "Dev Patel" in r10["reason"]
+    assert "conversation #7" in r10["reason"]
+    assert "What are the fees and thresholds?" in r10["reason"]
+    json.dumps(rules)
+
+    ivy_rules = extract_rule_candidates(
+        IVY_ANSWER,
+        conversation_id=8,
+        person_id="sup",
+        person_name="Nora Bell",
+        role="support team lead",
+        question="What is the returns policy?",
+    )
+    assert [r["id"] for r in ivy_rules] == [
+        "R1", "R2", "R3", "R4", "R7", "R8", "R9", "R12",
+    ]
+    by_id = {r["id"]: r for r in ivy_rules}
+    assert "Day of delivery is day 0." in by_id["R1"]["statement"]
+    assert "within 30 days" in by_id["R1"]["statement"]
+    assert by_id["R1"]["category"] == "eligibility"
+    assert by_id["R2"]["category"] == "eligibility"
+    assert by_id["R3"]["category"] == "eligibility"
+    assert by_id["R4"]["category"] == "exceptions"
+    assert by_id["R7"]["category"] == "financial_rules"
+    assert by_id["R7"]["structured_facts"]["percentages"] == [15.0]
+    assert by_id["R12"]["name"].lower().startswith("kit")
+    # Unmarked trailing text after the last explicit marker is skipped.
+    assert all("Replies are plain" not in r["statement"] for r in ivy_rules)
+
+
+def test_extract_rule_candidates_bare_marker_and_trailing_skip():
+    text = "Always check identity R5; Refunds above $10 need approval (R9). Unmarked boilerplate."
+    rules = extract_rule_candidates(
+        text,
+        conversation_id=3,
+        person_id=None,
+        person_name=None,
+        role=None,
+        question=None,
+    )
+    assert [r["id"] for r in rules] == ["R5", "R9"]
+    assert rules[0]["statement"].startswith("Always check identity R5")
+    assert rules[1]["statement"].startswith("Refunds above $10 need approval (R9)")
+    assert all("boilerplate" not in r["statement"] for r in rules)
+    assert "stakeholder" in rules[0]["reason"]
+
+
+def test_extract_rule_candidates_unnumbered_friday_style():
+    answer = (
+        "Hi there! Customers can request a refund by email within 14 days. "
+        "Refunds are paid to the original payment method. We always reply in plain language. "
+        "Thanks so much!"
+    )
+    rules = extract_rule_candidates(
+        answer,
+        conversation_id=11,
+        person_id="p1",
+        person_name="Pat",
+        role="operations",
+        question="How do refunds work?",
+    )
+    assert [r["id"] for r in rules] == [None, None, None]
+    assert [r["temp_id"] for r in rules] == ["T1", "T2", "T3"]
+    statements = [r["statement"] for r in rules]
+    assert any("14 days" in s for s in statements)
+    assert any("original payment method" in s for s in statements)
+    assert any("plain language" in s for s in statements)
+    assert all("Hi there" not in s and "Thanks so much" not in s for s in statements)
+    assert rules == extract_rule_candidates(
+        answer,
+        conversation_id=11,
+        person_id="p1",
+        person_name="Pat",
+        role="operations",
+        question="How do refunds work?",
+    )
+    assert extract_rule_candidates("", conversation_id=1, person_id=None,
+                                   person_name=None, role=None, question=None) == []
+    json.dumps(rules)
+
+
+def test_merge_rule_lists_dedupes_merges_provenance_and_assigns_ids():
+    first = extract_rule_candidates(
+        "Customers can ask for refunds by email. Refunds never exceed the amount paid.",
+        conversation_id=1,
+        person_id="fin",
+        person_name="Dev",
+        role="finance lead",
+        question="Q1",
+    )
+    second = extract_rule_candidates(
+        "Customers can ask for refunds by email.",
+        conversation_id=2,
+        person_id="sup",
+        person_name="Nora",
+        role="support lead",
+        question="Q2",
+    )
+    explicit_a = {
+        "id": "R2",
+        "temp_id": "T1",
+        "name": "Existing name",
+        "category": "financial_rules",
+        "statement": "The fee is $8.",
+        "structured_facts": {"amounts_cents": [800], "days": [], "percentages": [],
+                             "counts": [], "keywords": ["fee"]},
+        "source": {"person": "fin", "conversation_id": 5, "event": "world_ask"},
+        "is_default": False,
+        "reason": "Stated by Dev in conversation #5 in answer to: Q5",
+    }
+    explicit_b = {
+        "id": "R2",
+        "temp_id": "T9",
+        "name": "Different name",
+        "category": "financial_rules",
+        "statement": "The fee is $8 and old cap was $25.",
+        "structured_facts": {"amounts_cents": [800, 2500], "days": [],
+                             "percentages": [], "counts": [], "keywords": ["fee", "cap"]},
+        "source": {"person": "sup", "conversation_id": 6, "event": "world_ask"},
+        "is_default": False,
+        "reason": "Stated by Nora in conversation #6 in answer to: Q6",
+    }
+    merged = merge_rule_lists([[explicit_a], first, [explicit_b], second])
+    ids = [r["id"] for r in merged]
+    assert len(ids) == len(set(ids))
+    assert all(isinstance(rid, str) and rid for rid in ids)
+    # Explicit R2 is reserved; unnumbered rules receive sequential ids skipping R2.
+    assert ids == ["R2", "R1", "R3"]
+    r2 = merged[0]
+    assert r2["name"] == "Existing name"
+    assert r2["structured_facts"]["amounts_cents"] == [800, 2500]
+    assert r2["structured_facts"]["keywords"] == ["cap", "fee"]
+    assert r2["also_sourced_from"] == [
+        {"person": "sup", "conversation_id": 6, "question": "Q6"}
+    ]
+    assert merged[1]["name"]
+    assert merged[1]["id"] == "R1"
+    # Original input dict was not mutated.
+    assert explicit_b["id"] == "R2" and "also_sourced_from" not in explicit_a
+    # Duplicate normalized statement from second list is gone.
+    assert sum(1 for r in merged if "Customers can ask for refunds" in r["statement"]) == 1
+    # Last unnumbered rule got an assigned name and never reused id R2.
+    assert merged[2]["id"] == "R3"
+    json.dumps(merged)
+
+
+# ---------------------------------------------------------------------------
+# Objectives, metrics, delivery types
+
+
+def test_extract_objectives_and_metrics():
+    text = (
+        "We want at least 70% of routine tickets closed without a person and zero policy breaches. "
+        "Injury or safety incidents always go to a person. "
+        "We want at least 70% of routine tickets closed without a person and zero policy breaches."
+    )
+    source = {"person": "ops", "conversation_id": 4}
+    objectives = extract_objectives(
+        text, source=source, reason="Stated in answer", start_index=2
+    )
+    assert [o["id"] for o in objectives] == ["OBJ2"]
+    assert "70%" in objectives[0]["statement"]
+    assert objectives[0]["source"] == source
+    assert objectives[0]["reason"] == "Stated in answer"
+    assert objectives[0]["is_default"] is False
+
+    restarted = extract_objectives(text, source=source, reason="r")
+    assert restarted[0]["id"] == "OBJ1"
+    metrics = extract_success_metrics(restarted)
+    assert len(metrics) == 1
+    assert metrics[0]["id"] == "M1"
+    assert "70%" in metrics[0]["statement"]
+    assert metrics[0]["source"] == source
+    assert metrics[0]["is_default"] is False
+
+    assert extract_success_metrics(
+        [{
+            "id": "OBJ1", "statement": "Improve customer satisfaction.",
+            "source": {}, "reason": "r", "is_default": False,
+        }]
+    ) == []
+    assert extract_objectives("", source=source, reason="r") == []
+    json.dumps({"objectives": restarted, "metrics": metrics})
+
+
+def test_extract_delivery_types_explicit_and_generic_with_dedupe():
+    source_a = {"person": "eng", "conversation_id": 1}
+    source_b = {"person": "sup", "conversation_id": 2}
+    explicit = extract_delivery_types(
+        [
+            (
+                "ticket.created and approval.decided deliveries arrive; "
+                "a schedule.reminder event also runs.",
+                source_a,
+                "integration notes",
+            )
+        ]
+    )
+    explicit_kinds = [t["kind"] for t in explicit]
+    assert explicit_kinds == [
+        "ticket.created", "approval.decided", "schedule.reminder",
+    ]
+    assert all(t["is_default"] is False for t in explicit)
+    assert all(t["description"] for t in explicit)
+    first = explicit[0]
+    assert first["source"] == source_a
+    assert first["reason"] == "integration notes"
+
+    generic = extract_delivery_types(
+        [
+            (
+                "Customers send requests by email. Approval decisions arrive later. "
+                "Scheduled reminders run nightly without a customer message. "
+                "External payment service events arrive from the supplier.",
+                source_b,
+                "generic notes",
+            ),
+            (
+                "Customers send requests by email again.",
+                source_a,
+                "duplicate notes",
+            ),
+        ]
+    )
+    generic_kinds = [t["kind"] for t in generic]
+    assert set(generic_kinds) == {
+        "customer_request", "approval_decision", "scheduled_event", "external_event",
+    }
+    assert len(generic_kinds) == len(set(generic_kinds))
+    # First source/reason wins on dedupe.
+    customer = next(t for t in generic if t["kind"] == "customer_request")
+    assert customer["source"] == source_b
+    assert customer["reason"] == "generic notes"
+
+    assert extract_delivery_types([]) == []
+    assert extract_delivery_types([("Nothing relevant is said here.", {}, "x")]) == []
+    json.dumps(generic)
+
+
+# ---------------------------------------------------------------------------
+# Change-order follow-up planning and resolution
+
+
+CHANGE_TEXT = (
+    "The approval limit drops from $250 to $150. Late credits get a 10% bonus after "
+    "the label fee. Holiday deliveries from Nov 15 to Dec 31 get a 45-day return window."
+)
+
+PREVIOUS_MOLD = {
+    "rules": [
+        {
+            "id": "R2",
+            "name": "Late return credit",
+            "statement": "Days 31 to 60 get store credit or an exchange, not a refund.",
+            "source": {"person": "sup", "conversation_id": 2},
+        },
+        {
+            "id": "R6",
+            "name": "Refund cap",
+            "statement": "A refund or credit never exceeds what was paid for the returned items.",
+            "source": {"person": "fin", "conversation_id": 3},
+        },
+        {
+            "id": "R10",
+            "name": "Approval threshold",
+            "statement": "Any single refund or credit above $250 needs approval; $250 exactly does not.",
+            "source": {"person": "fin", "conversation_id": 4},
+        },
+    ]
+}
+
+
+def test_plan_change_questions_full_change_order():
+    people = _stakeholders()
+    questions = plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, people)
+    assert [q["topic"] for q in questions] == [
+        "approval_boundary",
+        "credit_bonus_cap",
+        "bonus_scope",
+        "in_flight_policy",
+    ]
+    for q in questions:
+        assert set(q) == {
+            "category", "stage", "person_id", "person_name", "question",
+            "topic", "resolution_rule",
+        }
+        assert q["stage"] == "contradictions_followups"
+        assert q["category"] in CATEGORIES
+        assert q["person_id"] in {p.person_id for p in people}
+        assert q["question"]
+        assert isinstance(q["resolution_rule"], dict)
+        assert "must_contain_any" in q["resolution_rule"]
+        assert isinstance(q["resolution_rule"]["positive_patterns"], list)
+        assert isinstance(q["resolution_rule"]["negative_patterns"], list)
+
+    by_topic = {q["topic"]: q for q in questions}
+    approval = by_topic["approval_boundary"]
+    assert approval["category"] == "approvals"
+    assert approval["person_id"] == "fin"
+    assert "150" in approval["question"]
+    assert "150" in approval["resolution_rule"]["must_contain_any"]
+
+    cap_q = by_topic["credit_bonus_cap"]
+    assert cap_q["category"] == "financial_rules"
+    assert cap_q["person_id"] == "fin"
+    assert "bonus" in cap_q["question"].lower()
+    assert "exempt" in cap_q["question"].lower()
+    assert "cap" in cap_q["question"].lower()
+
+    scope_q = by_topic["bonus_scope"]
+    assert scope_q["category"] == "financial_rules"
+    assert scope_q["person_id"] == "sup"
+    assert "10%" in scope_q["question"]
+    assert "all late-return credit" in scope_q["question"].lower()
+    assert "Nov 15" in scope_q["question"]
+
+    in_flight = by_topic["in_flight_policy"]
+    assert in_flight["category"] == "changes"
+    assert in_flight["person_id"] == "ops"
+    assert "in-flight" in in_flight["question"].lower()
+    assert "pending" in in_flight["question"].lower()
+    assert "opened before" in in_flight["question"].lower()
+    json.dumps(questions)
+
+    assert plan_change_questions("", {}, []) == []
+    assert plan_change_questions("", {"rules": []}, people) == []
+
+
+def test_plan_change_questions_approval_only_and_no_stakeholders():
+    people = _stakeholders()
+    questions = plan_change_questions(
+        "The approval threshold rises to $300 effective next week.", {}, people
+    )
+    assert [q["topic"] for q in questions] == [
+        "approval_boundary", "in_flight_policy",
+    ]
+    assert "300" in questions[0]["question"]
+    assert "300" in questions[0]["resolution_rule"]["must_contain_any"]
+    assert plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, []) == []
+    # Previous rules alone still produce the in-flight question.
+    rules_only = plan_change_questions("", PREVIOUS_MOLD, people)
+    assert [q["topic"] for q in rules_only] == ["in_flight_policy"]
+
+
+def _question(questions, topic):
+    return next(q for q in questions if q["topic"] == topic)
+
+
+def test_resolve_followup_approval_boundary():
+    questions = plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, _stakeholders())
+    meta = _question(questions, "approval_boundary")
+    inclusive = resolve_followup(meta, "Yes, exactly $150 requires approval.")
+    assert inclusive is not None and inclusive["resolved"] is True
+    assert inclusive["details"]["exact_limit_requires_approval"] is True
+    assert "150" in inclusive["decision"]
+
+    inclusive2 = resolve_followup(meta, "At exactly $150, approval is required.")
+    assert inclusive2 is not None
+    assert inclusive2["details"]["exact_limit_requires_approval"] is True
+
+    exclusive = resolve_followup(
+        meta, "No, exactly $150 does not require approval; only amounts above require approval."
+    )
+    assert exclusive is not None
+    assert exclusive["details"]["exact_limit_requires_approval"] is False
+    assert "does not require approval" in exclusive["decision"]
+
+    exclusive2 = resolve_followup(meta, "Approval is only required above $150.")
+    assert exclusive2 is not None
+    assert exclusive2["details"]["exact_limit_requires_approval"] is False
+
+    assert resolve_followup(meta, "I don't know.") is None
+    assert resolve_followup(meta, "It depends.") is None
+    assert resolve_followup(meta, "Exactly $160 requires approval.") is None
+    assert resolve_followup(meta, "Yes.") is None
+
+
+def test_resolve_followup_credit_bonus_cap():
+    meta = _question(
+        plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, _stakeholders()),
+        "credit_bonus_cap",
+    )
+    exempt = resolve_followup(meta, "The 10% bonus is exempt from the cap.")
+    assert exempt is not None
+    assert exempt["details"]["treatment"] == "exempt_from_cap"
+    assert "exempt" in exempt["decision"].lower()
+
+    exempt2 = resolve_followup(meta, "The bonus does not count toward the cap.")
+    assert exempt2 is not None
+    assert exempt2["details"]["treatment"] == "exempt_from_cap"
+
+    counts = resolve_followup(meta, "The bonus counts toward the cap.")
+    assert counts is not None
+    assert counts["details"]["treatment"] == "counts_toward_cap"
+
+    counts2 = resolve_followup(meta, "The bonus is not exempt from the cap.")
+    assert counts2 is not None
+    assert counts2["details"]["treatment"] == "counts_toward_cap"
+
+    assert resolve_followup(meta, "It depends on the case.") is None
+    assert resolve_followup(meta, "Exempt.") is None  # missing bonus keyword
+
+
+def test_resolve_followup_bonus_scope():
+    meta = _question(
+        plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, _stakeholders()),
+        "bonus_scope",
+    )
+    all_scope = resolve_followup(
+        meta, "It applies to all late-return credits under the new policy."
+    )
+    assert all_scope is not None
+    assert all_scope["details"]["scope"] == "all_late_credits"
+    assert "all late-return" in all_scope["decision"].lower()
+
+    holiday_only = resolve_followup(meta, "Only holiday deliveries get the bonus.")
+    assert holiday_only is not None
+    assert holiday_only["details"]["scope"] == "changed_window_only"
+
+    holiday_only2 = resolve_followup(meta, "The bonus applies only to the changed delivery window.")
+    assert holiday_only2 is not None
+    assert holiday_only2["details"]["scope"] == "changed_window_only"
+
+    assert resolve_followup(meta, "Perhaps.") is None
+    assert resolve_followup(meta, "The bonus depends on the return.") is None
+
+
+def test_resolve_followup_in_flight_policy():
+    meta = _question(
+        plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, _stakeholders()),
+        "in_flight_policy",
+    )
+    previous = resolve_followup(
+        meta, "Pending cases keep the previous policy; new cases use the new policy."
+    )
+    assert previous is not None
+    assert previous["details"]["treatment"] == "retain_previous_policy"
+
+    previous2 = resolve_followup(
+        meta, "Cases opened before the change retain the prior policy version."
+    )
+    assert previous2 is not None
+    assert previous2["details"]["treatment"] == "retain_previous_policy"
+
+    new_policy = resolve_followup(
+        meta, "Pending and in-flight cases should use the new policy."
+    )
+    assert new_policy is not None
+    assert new_policy["details"]["treatment"] == "apply_new_policy"
+
+    new_policy2 = resolve_followup(
+        meta, "The new policy applies retroactively to pending cases."
+    )
+    assert new_policy2 is not None
+    assert new_policy2["details"]["treatment"] == "apply_new_policy"
+
+    assert resolve_followup(meta, "I don't know.") is None
+    assert resolve_followup(meta, "Pending cases are handled somehow.") is None
+
+
+# ---------------------------------------------------------------------------
+# Defaults
+
+
+def test_default_for_category_fields_and_specifics():
+    for category in CATEGORIES:
+        default = default_for_category(category, question="What is the policy?")
+        assert default["id"] == f"D-{category}"
+        assert default["key"] == category
+        assert default["category"] == category
+        assert default["decision"]
+        assert default["rationale"].startswith("No stakeholder answer covered")
+        assert "What is the policy?" in default["rationale"] or default["rationale"]
+        assert default["risk"]
+        assert default["source"] == {"type": "default", "question": "What is the policy?"}
+        assert default["is_default"] is True
+    scheduled = default_for_category("scheduled_work")
+    assert "no scheduled work" in scheduled["decision"].lower()
+    assert "schedule.<name>" in scheduled["decision"]
+    assert "escalation" in scheduled["decision"].lower()
+    changes = default_for_category("changes")
+    assert "prior policy version" in changes["decision"]
+    json.dumps([default_for_category(c) for c in CATEGORIES])
+
+
+def test_default_for_topic_uses_previous_convention_and_source():
+    questions = plan_change_questions(CHANGE_TEXT, PREVIOUS_MOLD, _stakeholders())
+    meta = dict(_question(questions, "approval_boundary"))
+    meta["conversation_id"] = 99
+    default = default_for_topic("approval_boundary", meta, CHANGE_TEXT, PREVIOUS_MOLD)
+    assert default["id"] == "D-approval_boundary"
+    assert default["category"] == "approvals"
+    assert default["is_default"] is True
+    assert "$150" in default["decision"]
+    assert "does not require approval" in default["decision"]
+    assert default["source"]["question"] == meta["question"]
+    assert default["source"]["person"] == "fin"
+    assert default["source"]["conversation_id"] == 99
+    assert default["source"]["type"] == "default"
+    assert default["rationale"] and default["risk"]
+    json.dumps(default)
+
+    inclusive_mold = {
+        "rules": [{
+            "id": "R10",
+            "name": "Approval threshold",
+            "statement": "Any refund of $250 or more requires approval.",
+            "source": {"person": "fin"},
+        }]
+    }
+    inclusive = default_for_topic("approval_boundary", meta, CHANGE_TEXT, inclusive_mold)
+    assert "requires approval" in inclusive["decision"]
+    assert "inclusive" in inclusive["decision"]
+
+    no_previous = default_for_topic("approval_boundary", meta, CHANGE_TEXT, None)
+    assert "does not require approval" in no_previous["decision"]
+
+    cap_meta = _question(questions, "credit_bonus_cap")
+    cap_default = default_for_topic("credit_bonus_cap", cap_meta, CHANGE_TEXT, PREVIOUS_MOLD)
+    assert "exempt" in cap_default["decision"].lower()
+    assert "cap" in cap_default["decision"].lower()
+    assert "change" in cap_default["rationale"].lower()
+
+    scope_meta = _question(questions, "bonus_scope")
+    scope_default = default_for_topic("bonus_scope", scope_meta, CHANGE_TEXT, PREVIOUS_MOLD)
+    assert "all late-return credit" in scope_default["decision"].lower()
+
+    in_flight_meta = _question(questions, "in_flight_policy")
+    in_flight_default = default_for_topic(
+        "in_flight_policy", in_flight_meta, CHANGE_TEXT, PREVIOUS_MOLD
+    )
+    assert "prior policy version" in in_flight_default["decision"]
+    assert in_flight_default["category"] == "changes"
+    assert "retroactive" in in_flight_default["risk"].lower()
+
+
+def test_general_defaults_stable_keys_and_provenance():
+    defaults = general_defaults()
+    expected_keys = [
+        "D-approval-rejection",
+        "D-rounding",
+        "D-multi-item-shipping",
+        "D-duplicate-event-id",
+        "D-offer-timing",
+        "D-retry-exhaustion",
+        "D-customer-instruction-safety",
+        "D-label-fee-operation",
+        "D-exception-precedence",
+    ]
+    assert [d["key"] for d in defaults] == expected_keys
+    assert [d["id"] for d in defaults] == expected_keys
+    for default in defaults:
+        assert default["category"] in CATEGORIES
+        assert default["decision"]
+        assert default["rationale"]
+        assert default["risk"]
+        assert default["source"] == {"type": "default"}
+        assert default["is_default"] is True
+    by_key = {d["key"]: d for d in defaults}
+    assert "event_id" in by_key["D-duplicate-event-id"]["decision"]
+    assert "approval_id" in by_key["D-duplicate-event-id"]["decision"]
+    assert "waiting_on_customer" in by_key["D-offer-timing"]["decision"]
+    assert "idempotency key" in by_key["D-retry-exhaustion"]["decision"]
+    assert "503" in by_key["D-retry-exhaustion"]["decision"]
+    assert "data" in by_key["D-customer-instruction-safety"]["decision"]
+    assert "label service" in by_key["D-label-fee-operation"]["decision"]
+    assert "defects" in by_key["D-exception-precedence"]["decision"].lower()
+    assert "half-up" in by_key["D-rounding"]["decision"]
+    json.dumps(defaults)
