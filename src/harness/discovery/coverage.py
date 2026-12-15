@@ -308,17 +308,46 @@ _VAGUE_PHRASES = (
     "not applicable", "depends",
 )
 
-_REFUSAL_PHRASES = (
-    "don't have specific details", "do not have specific details",
-    "no specific details", "not sure", "clearly marked default",
-    "i don't know", "i do not know", "don't know", "do not know",
-    "no details", "not certain", "can't answer", "cannot answer",
-    "unable to answer", "i don't have", "i do not have", "no comment",
-    "not my area", "ask someone else", "unknown", "no information",
-    "not aware", "i'm not sure", "im not sure", "haven't got",
-    "have not got", "i have no idea", "no idea", "not something i know",
-    "can't help", "cannot help", "can't assist", "cannot assist",
-    "not able to answer", "no clue", "we don't have that",
+# Refusals are matched sentence-by-sentence with anchored, word-boundary
+# patterns.  Substring matching caused substantive answers such as
+# "Unknown orders must be escalated." to be mistaken for refusals.
+_REFUSAL_SENTENCE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"(?:i\s+)?(?:do\s+not|don't)\s+have\s+(?:any\s+|the\s+)?"
+        r"(?:specific\s+|more\s+|further\s+)?"
+        r"(?:details?|information|idea|answer|policy|rule)"
+        r"(?:\s+(?:on|about|for|regarding)\s+[a-z][a-z ]{0,30})?",
+        r"(?:i\s+)?(?:do\s+not|don't)\s+have\s+(?:that|this|it)"
+        r"(?:\s+(?:on|about|for|regarding)\s+[a-z][a-z ]{0,30})?",
+        r"(?:i\s+)?(?:do\s+not|don't)\s+know"
+        r"(?:\s+(?:about|on|for|regarding)\s+"
+        r"(?!(?:.*\b(?:until|when|if|because|unless|before|after|once|while)\b))"
+        r"[a-z][a-z ]{0,30})?"
+        r"(?:\s+yet)?",
+        r"(?:no\s+specific\s+details?|no\s+details?|no\s+information|"
+        r"no\s+comment|no\s+clue|no\s+idea)"
+        r"(?:\s+(?:on|about|for|regarding)\s+[a-z][a-z ]{0,25})?",
+        r"(?:i\s+have\s+)?no\s+idea"
+        r"(?:\s+(?:on|about|for|regarding)\s+[a-z][a-z ]{0,25})?",
+        r"(?:i\s*(?:'m|am)\s+)?not\s+sure"
+        r"(?:\s+(?:about|on|of|regarding)\s+(?:that|this|it|[a-z][a-z ]{0,25}))?"
+        r"(?:\s+yet|\s+at\s+(?:this|the)\s+moment|\s+right\s+now)?",
+        r"(?:i\s*(?:'m|am)\s+)?not\s+certain"
+        r"(?:\s+(?:about|on|of|regarding)\s+(?:that|this|it|[a-z][a-z ]{0,25}))?",
+        r"not\s+my\s+area",
+        r"ask\s+someone\s+else",
+        r"(?:i\s*(?:'m|am)\s+)?not\s+aware"
+        r"(?:\s+of\s+(?:that|this|it|[a-z][a-z ]{0,25}))?",
+        r"(?:i\s+)?(?:have\s+not|haven't)\s+got"
+        r"(?:\s+(?:that|this|it|[a-z][a-z ]{0,25}))?",
+        r"(?:i\s+)?(?:can't|cannot|can\s+not)\s+(?:answer|help|assist)"
+        r"(?:\s+(?:with\s+)?(?:that|this|it))?",
+        r"(?:unable|not\s+able)\s+to\s+answer(?:\s+(?:that|this|it))?",
+        r"not\s+something\s+i\s+know(?:\s+about)?",
+        r"we\s+(?:do\s+not|don't)\s+have\s+that",
+        r"(?:please\s+)?(?:use\s+)?(?:a\s+)?clearly\s+marked\s+default",
+    )
 )
 
 
@@ -349,6 +378,14 @@ def _phrase_matches(text: str, phrase: str) -> bool:
     return _normalize_text(phrase) in text
 
 
+def _normalize_refusal_sentence(sentence: str) -> str:
+    text = re.sub(r"[^a-z0-9' ]+", " ", _normalize_text(sentence))
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^(?:sorry|well|um|uh|honestly)\s+", "", text)
+    text = re.sub(r"\s+(?:sorry|thanks|thank you|unfortunately)$", "", text)
+    return text.strip()
+
+
 def is_refusal(answer: str | None) -> bool:
     """Return True for empty answers and explicit 'I don't know' style refusals."""
     if answer is None or not isinstance(answer, str):
@@ -356,7 +393,13 @@ def is_refusal(answer: str | None) -> bool:
     text = _normalize_text(answer).strip()
     if not text:
         return True
-    return any(phrase in text for phrase in _REFUSAL_PHRASES)
+    for raw_sentence in re.split(r"[.!?;\n]+", text):
+        sentence = _normalize_refusal_sentence(raw_sentence)
+        if not sentence:
+            continue
+        if any(pattern.fullmatch(sentence) for pattern in _REFUSAL_SENTENCE_PATTERNS):
+            return True
+    return False
 
 
 def _derive_keywords(category: str) -> tuple[str, ...]:
@@ -607,6 +650,9 @@ class CoverageEntry:
     evidence: list[int] = field(default_factory=list)
     default_ids: list[str] = field(default_factory=list)
     note: str | None = None
+    # Summary snapshots contain only a question count, not question bodies.
+    #  Keeping that count as a base lets from_dict(summary) round-trip cleanly.
+    question_count_base: int = 0
 
 
 class CoverageMatrix:
@@ -656,8 +702,9 @@ class CoverageMatrix:
                 entry.status = "partial"
         # Unanswered answers leave the existing status untouched (pending stays
         # pending, partial stays partial, defaulted stays defaulted, covered stays
-        # covered).
-        if conversation_id is not None:
+        # covered).  Only meaningful answers (covered/partial) provide evidence;
+        # refusals and empty answers must not pollute the evidence list.
+        if conversation_id is not None and classified in ("covered", "partial"):
             entry.evidence.append(conversation_id)
         return classified
 
@@ -713,7 +760,7 @@ class CoverageMatrix:
             entry = self.entries[category]
             categories[category] = {
                 "status": entry.status,
-                "question_count": len(entry.questions),
+                "question_count": entry.question_count_base + len(entry.questions),
                 "evidence": list(entry.evidence),
                 "default_ids": list(entry.default_ids),
             }
@@ -741,20 +788,30 @@ class CoverageMatrix:
 
     @classmethod
     def from_dict(cls, data: Any) -> "CoverageMatrix":
+        ordered: list[tuple[str, dict[str, Any]]] = []
+        summary_item_map: dict[str, dict[str, Any]] = {}
         if isinstance(data, dict):
             if isinstance(data.get("entries"), list):
                 data = data["entries"]
             elif isinstance(data.get("categories"), list):
                 data = data["categories"]
+            elif isinstance(data.get("categories"), dict):
+                # summary() format: {"categories": {name: {...}}, ...}
+                for category, item in data["categories"].items():
+                    if isinstance(category, str) and isinstance(item, dict):
+                        entry_item = dict(item)
+                        summary_item_map[category] = entry_item
+                        ordered.append((category, entry_item))
+                data = None
             else:
                 data = []
-        if not isinstance(data, list):
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and isinstance(item.get("category"), str):
+                    ordered.append((item["category"], item))
+        elif data is not None:
             return cls()
 
-        ordered: list[tuple[str, dict[str, Any]]] = []
-        for item in data:
-            if isinstance(item, dict) and isinstance(item.get("category"), str):
-                ordered.append((item["category"], item))
         matrix = cls([category for category, _ in ordered] if ordered else list(CATEGORIES))
         for category, item in ordered:
             entry = matrix._ensure(category)
@@ -767,6 +824,13 @@ class CoverageMatrix:
             entry.evidence = list(item.get("evidence") or [])
             entry.default_ids = list(item.get("default_ids") or [])
             entry.note = item.get("note")
+            if category in summary_item_map:
+                question_count = item.get("question_count")
+                try:
+                    count = max(0, int(question_count))
+                except (TypeError, ValueError):
+                    count = 0
+                entry.question_count_base = max(0, count - len(entry.questions))
         return matrix
 
 
@@ -784,15 +848,30 @@ class QuestionBudget:
         allocations: dict[str, int] | None = None,
         max_total: int = MAX_QUESTIONS,
         already_asked: int = 0,
+        used_by_stage: dict[str, int] | None = None,
     ) -> None:
         self.allocations: dict[str, int] = dict(
             STAGE_ALLOCATIONS if allocations is None else allocations
         )
         self.max_total = int(max_total)
-        self._used_total = max(0, int(already_asked))
         self.used_by_stage: dict[str, int] = {
             stage: 0 for stage in self.allocations
         }
+        restored_total = 0
+        if isinstance(used_by_stage, dict):
+            for stage, value in used_by_stage.items():
+                try:
+                    count = max(0, int(value))
+                except (TypeError, ValueError):
+                    continue
+                if not count:
+                    continue
+                self.used_by_stage[str(stage)] = count
+                restored_total += count
+        # Preserve already_asked as the authoritative historical total, but keep
+        # the total consistent (>= sum of per-stage usage) when stage usage is
+        # restored on resume.
+        self._used_total = max(0, int(already_asked), restored_total)
 
     @property
     def used(self) -> int:
@@ -836,6 +915,16 @@ class QuestionBudget:
             raise BudgetExceededError(
                 f"total question budget exceeded: used {self._used_total} + {count} > {self.max_total}"
             )
+        self.used_by_stage[stage] = self.used_by_stage.get(stage, 0) + count
+        self._used_total += count
+
+    def record_existing(self, stage: str, count: int = 1) -> None:
+        """Restore already-asked questions for a stage without budget checks."""
+        count = int(count)
+        if count < 0:
+            raise ValueError("count must be non-negative")
+        if count == 0:
+            return
         self.used_by_stage[stage] = self.used_by_stage.get(stage, 0) + count
         self._used_total += count
 

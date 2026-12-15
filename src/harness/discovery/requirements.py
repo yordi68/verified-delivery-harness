@@ -753,6 +753,60 @@ def _build_rule(
     }
 
 
+def _explicit_id_from_marker(match: re.Match[str]) -> str:
+    explicit_number = match.group(1) or match.group(2)
+    return f"R{int(explicit_number)}"
+
+
+def _split_semicolon_clauses(sentence: str) -> list[str]:
+    clauses: list[str] = []
+    start = 0
+    for match in re.finditer(r";", sentence):
+        part = sentence[start:match.start()].strip(" ;,")
+        if part:
+            clauses.append(part)
+        start = match.end()
+    tail = sentence[start:].strip(" ;,")
+    if tail:
+        clauses.append(tail)
+    return clauses
+
+
+def _split_multi_marker_clause(
+    clause: str, markers: list[re.Match[str]]
+) -> list[tuple[str, str]]:
+    """Split one clause containing several explicit markers into rule segments."""
+    leading_style = all(
+        bool(re.match(r"\s*[:.\-]", clause[marker.end():])) for marker in markers
+    )
+    segments: list[tuple[str, str]] = []
+    if leading_style:
+        for index, marker in enumerate(markers):
+            seg_start = 0 if index == 0 else marker.start()
+            seg_end = (
+                markers[index + 1].start()
+                if index + 1 < len(markers)
+                else len(clause)
+            )
+            segment = clause[seg_start:seg_end].strip(" ;,")
+            if segment:
+                segments.append((_explicit_id_from_marker(marker), segment))
+        return segments
+    start = 0
+    for index, marker in enumerate(markers):
+        if index < len(markers) - 1:
+            end = marker.end()
+            while end < len(clause) and clause[end] in ".,;:":
+                end += 1
+            segment = clause[start:end].strip(" ;,")
+            start = end
+        else:
+            segment = clause[start:].strip(" ;,")
+        if segment:
+            segments.append((_explicit_id_from_marker(marker), segment))
+    return segments
+
+
 def extract_rule_candidates(
     text: str,
     *,
@@ -765,55 +819,68 @@ def extract_rule_candidates(
     """Extract source-linked rule candidates from one stakeholder answer."""
     if not text or not isinstance(text, str) or not text.strip():
         return []
+    # Standalone callers must never turn a refusal/default request into rules.
+    if is_refusal(text):
+        return []
 
-    markers = list(_RULE_MARKER_RE.finditer(text))
-    rules: list[dict[str, Any]] = []
-    if markers:
-        last_end = 0
-        temp_index = 1
-        for match in markers:
-            explicit_number = match.group(1) or match.group(2)
-            explicit_id = f"R{int(explicit_number)}"
-            chunk_end = match.end()
-            while chunk_end < len(text) and text[chunk_end] in ".,;:":
-                chunk_end += 1
-            chunk = text[last_end:chunk_end]
-            chunk = _normalize_space(chunk).strip(" ;,")
-            if temp_index == 1 and chunk:
-                # Drop an obvious greeting/preamble before the first rule while
-                # keeping substantive context such as "Day of delivery is day 0".
-                parts = split_sentences(chunk)
-                while len(parts) > 1 and _is_filler_sentence(parts[0]):
-                    parts.pop(0)
-                if parts:
-                    chunk = " ".join(parts)
-            if chunk:
-                rules.append(
-                    _build_rule(
-                        chunk,
-                        explicit_id=explicit_id,
-                        temp_id=f"T{temp_index}",
-                        conversation_id=conversation_id,
-                        person_id=person_id,
-                        person_name=person_name,
-                        role=role,
-                        question=question,
-                    )
-                )
-                temp_index += 1
-            last_end = chunk_end
-        # Any trailing text after the last explicit marker is unmarked
-        # boilerplate and is deliberately skipped.
-        return rules
+    segments: list[tuple[str | None, str]] = []
+    pending_marker: str | None = None
 
-    temp_index = 1
+    def add_segment(explicit_id: str | None, statement: str) -> None:
+        cleaned = _normalize_space(statement).strip(" ;,")
+        if cleaned and re.search(r"[A-Za-z0-9]", cleaned):
+            segments.append((explicit_id, cleaned))
+
     for sentence in split_sentences(text):
-        if not _is_meaningful_sentence(sentence):
+        markers = list(_RULE_MARKER_RE.finditer(sentence))
+        if not markers:
+            if not _is_meaningful_sentence(sentence):
+                continue
+            if pending_marker is not None:
+                add_segment(pending_marker, sentence)
+                pending_marker = None
+            else:
+                add_segment(None, sentence)
             continue
+
+        # A marker-only sentence (e.g. "R5:") can introduce the next sentence.
+        if len(markers) == 1:
+            marker = markers[0]
+            remainder = _RULE_MARKER_RE.sub("", sentence)
+            if not re.search(r"[A-Za-z0-9]", remainder):
+                pending_marker = _explicit_id_from_marker(marker)
+                continue
+            explicit_id = _explicit_id_from_marker(marker)
+            after_marker = sentence[marker.end():]
+            marker_at_sentence_end = bool(
+                re.fullmatch(r"[\s.,;:!?()\[\]\"']*", after_marker)
+            )
+            if marker_at_sentence_end:
+                # A trailing marker owns the whole sentence, including
+                # semicolon-separated clauses that lead up to it.
+                add_segment(explicit_id, sentence)
+                continue
+        pending_marker = None
+
+        for clause in _split_semicolon_clauses(sentence):
+            clause_markers = list(_RULE_MARKER_RE.finditer(clause))
+            if not clause_markers:
+                if _is_meaningful_sentence(clause):
+                    add_segment(None, clause)
+            elif len(clause_markers) == 1:
+                add_segment(_explicit_id_from_marker(clause_markers[0]), clause)
+            else:
+                for explicit_id, part in _split_multi_marker_clause(
+                    clause, clause_markers
+                ):
+                    add_segment(explicit_id, part)
+
+    rules: list[dict[str, Any]] = []
+    for temp_index, (explicit_id, statement) in enumerate(segments, start=1):
         rules.append(
             _build_rule(
-                sentence,
-                explicit_id=None,
+                statement,
+                explicit_id=explicit_id,
                 temp_id=f"T{temp_index}",
                 conversation_id=conversation_id,
                 person_id=person_id,
@@ -822,7 +889,6 @@ def extract_rule_candidates(
                 question=question,
             )
         )
-        temp_index += 1
     return rules
 
 
@@ -912,14 +978,27 @@ def merge_rule_lists(rule_lists: list[list[dict[str, Any]]]) -> list[dict[str, A
             key = rid.lower()
             if key in explicit_by_key:
                 first = explicit_by_key[key]
-                _merge_structured_facts(first, current)
+                first_statement = str(first.get("statement") or "")
+                current_statement = str(current.get("statement") or "")
+                if len(current_statement.strip()) > len(first_statement.strip()):
+                    # Prefer the richer/longer definition and reclassify it.
+                    first["statement"] = current_statement
+                    first["category"] = classify_rule_category(current_statement)
+                    first["name"] = name_rule(current_statement, rid)
+                    first["structured_facts"] = structured_facts(current_statement)
+                else:
+                    _merge_structured_facts(first, current)
                 source = current.get("source")
                 source = source if isinstance(source, dict) else {}
                 conversation_id = source.get("conversation_id")
                 first_source = first.get("source")
                 first_source = first_source if isinstance(first_source, dict) else {}
                 first_conversation = first_source.get("conversation_id")
-                if conversation_id is not None and conversation_id != first_conversation:
+                same_source = (
+                    source.get("person") == first_source.get("person")
+                    and conversation_id == first_conversation
+                )
+                if conversation_id is not None and not same_source:
                     existing = first.get("also_sourced_from")
                     if not isinstance(existing, list):
                         existing = []
@@ -927,6 +1006,7 @@ def merge_rule_lists(rule_lists: list[list[dict[str, Any]]]) -> list[dict[str, A
                     if not any(
                         isinstance(item, dict)
                         and item.get("conversation_id") == conversation_id
+                        and item.get("person") == source.get("person")
                         for item in existing
                     ):
                         existing.append(
@@ -936,6 +1016,27 @@ def merge_rule_lists(rule_lists: list[list[dict[str, Any]]]) -> list[dict[str, A
                                 "question": _question_from_rule(current),
                             }
                         )
+                current_also = current.get("also_sourced_from")
+                if isinstance(current_also, list):
+                    existing = first.get("also_sourced_from")
+                    if not isinstance(existing, list):
+                        existing = []
+                        first["also_sourced_from"] = existing
+                    for item in current_also:
+                        if not isinstance(item, dict):
+                            continue
+                        if (
+                            item.get("conversation_id") == first_conversation
+                            and item.get("person") == first_source.get("person")
+                        ):
+                            continue
+                        if not any(
+                            isinstance(seen, dict)
+                            and seen.get("conversation_id") == item.get("conversation_id")
+                            and seen.get("person") == item.get("person")
+                            for seen in existing
+                        ):
+                            existing.append(dict(item))
                 if not first.get("name"):
                     first["name"] = name_rule(first.get("statement", ""), rid)
                 continue
@@ -1333,6 +1434,19 @@ def _find_late_credit_rule(rules: list[dict[str, Any]]) -> dict[str, Any] | None
     )
 
 
+def _find_fee_rule(rules: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return _find_rule(
+        rules,
+        lambda text: bool(
+            re.search(
+                r"\b(?:fees?|charges?|surcharges?|discounts?|prices?|costs?|"
+                r"rates?|taxes?|commissions?)\b",
+                text,
+            )
+        ),
+    )
+
+
 _AMOUNT_PATTERN = r"(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)"
 _DOLLAR_IN_TEXT_RE = re.compile(r"\$\s*" + _AMOUNT_PATTERN)
 _WORD_IN_TEXT_RE = re.compile(
@@ -1406,35 +1520,274 @@ def _find_approval_limit(change_text: str) -> str | None:
     return _choose_new_limit(change_text, _amounts_in_text(change_text))
 
 
+_BONUS_CHANGE_RE = re.compile(
+    r"\b(?:bonus(?:es)?|credits?|refunds?|rebate|uplift|"
+    r"promo(?:tion|tional)?)\b",
+    re.IGNORECASE,
+)
+_FEE_CHANGE_RE = re.compile(
+    r"\b(?:fees?|charges?|surcharges?|discounts?|prices?|pricing|costs?|"
+    r"rates?|commissions?|taxes?|deductions?|markups?|premiums?|fares?|tolls?)\b",
+    re.IGNORECASE,
+)
+_DIRECTION_RE = re.compile(
+    r"\b(?:reduc(?:e|ed|tion|es|ing)|increas(?:e|ed|es|ing)|decreas(?:e|ed|es|ing)|"
+    r"rais(?:e|ed|es|ing)|lower(?:ed|ing)?|cut|cuts?|drops?|falls?|rises?|"
+    r"changes?|moves?)\b",
+    re.IGNORECASE,
+)
+_TIME_UNITS = r"(hours?|days?|weeks?|months?)"
+_TIME_RANGE_FROM_TO_RE = re.compile(
+    r"\bfrom\s+(\d+(?:\.\d+)?)\s*" + _TIME_UNITS +
+    r"\s+(?:(?:down|up)\s+)?(?:to|through|until|[-–—>→]+)\s+"
+    r"(\d+(?:\.\d+)?)\s*" + _TIME_UNITS + r"\b",
+    re.IGNORECASE,
+)
+_TIME_RANGE_TO_FROM_RE = re.compile(
+    r"\bto\s+(\d+(?:\.\d+)?)\s*" + _TIME_UNITS +
+    r"\s+from\s+(\d+(?:\.\d+)?)\s*" + _TIME_UNITS + r"\b",
+    re.IGNORECASE,
+)
+
+
+def _change_clauses(text: str) -> list[str]:
+    if not text or not isinstance(text, str):
+        return []
+    parts = re.split(r"(?<=[.!?;])\s+|\n+|;\s*", text)
+    return [_normalize_space(part) for part in parts if part and part.strip()]
+
+
+def _singular_time_unit(unit: str) -> str:
+    unit = str(unit or "").strip().lower()
+    if unit.endswith("s"):
+        unit = unit[:-1]
+    return unit
+
+
+def _plural_time_unit(unit: str) -> str:
+    unit = _singular_time_unit(unit)
+    return unit if not unit else unit + "s"
+
+
+def _percent_in_clause(clause: str, keyword_re: re.Pattern[str]) -> str | None:
+    if not keyword_re.search(clause):
+        return None
+    # "from 5% to 10%" names the new value explicitly.
+    from_to = re.search(
+        r"\bfrom\s+\d+(?:\.\d+)?\s*(?:%|percent(?:age)?)\s*"
+        r"(?:to|up to|down to)\s+(\d+(?:\.\d+)?)\s*(?:%|percent(?:age)?)",
+        clause,
+        re.IGNORECASE,
+    )
+    if from_to:
+        return from_to.group(1)
+    matches = list(_PERCENT_RE.finditer(clause))
+    if not matches:
+        return None
+    keyword_matches = list(keyword_re.finditer(clause))
+    if not keyword_matches:
+        return None
+
+    def distance(percent_match: re.Match[str]) -> int:
+        best = 10**9
+        for keyword_match in keyword_matches:
+            if percent_match.end() <= keyword_match.start():
+                value = keyword_match.start() - percent_match.end()
+            elif percent_match.start() >= keyword_match.end():
+                value = percent_match.start() - keyword_match.end()
+            else:
+                value = 0
+            best = min(best, value)
+        return best
+
+    # Pick the percentage closest to the changed term, preferring the later
+    # value on ties.  This avoids grabbing an unrelated leading percentage.
+    chosen = min(matches, key=lambda match: (distance(match), -match.start()))
+    return chosen.group(1)
+
+
 def _find_bonus_percent(change_text: str) -> str | None:
     if not change_text or not isinstance(change_text, str):
         return None
-    match = _PERCENT_RE.search(change_text)
-    if not match:
-        return None
-    lower = change_text.lower()
-    if not re.search(
-        r"\b(?:bonus(?:es)?|credits?|refunds?|discounts?|late|rebate|"
-        r"promo(?:tion|tional)?|uplift)\b",
-        lower,
-    ):
-        return None
-    return match.group(1)
+    for clause in _change_clauses(change_text):
+        if not _BONUS_CHANGE_RE.search(clause):
+            continue
+        percent = _percent_in_clause(clause, _BONUS_CHANGE_RE)
+        if percent is not None:
+            return percent
+    return None
 
 
 def _find_bonus_scope_percent(change_text: str) -> str | None:
     if not change_text or not isinstance(change_text, str):
         return None
-    match = _PERCENT_RE.search(change_text)
-    if not match:
+    for clause in _change_clauses(change_text):
+        if _BONUS_CHANGE_RE.search(clause):
+            percent = _percent_in_clause(clause, _BONUS_CHANGE_RE)
+            if percent is not None:
+                return percent
+        lower = clause.lower()
+        if re.search(r"\bholiday\b", lower) and re.search(
+            r"\b(?:discounts?|refunds?|increase[sd]?|uplift|extra)\b", lower
+        ):
+            holiday_re = re.compile(
+                r"\b(?:holiday|discounts?|refunds?|increase[sd]?|uplift|extra)\b",
+                re.IGNORECASE,
+            )
+            percent = _percent_in_clause(clause, holiday_re)
+            if percent is not None:
+                return percent
+    return None
+
+
+def _fee_subject_phrase(clause: str, keyword: str) -> str:
+    if not keyword:
+        return ""
+    match = re.search(
+        r"((?:[A-Za-z][A-Za-z-]*\s+){0,2}" + re.escape(keyword) + r")\b",
+        clause,
+        re.IGNORECASE,
+    )
+    subject = match.group(1).strip() if match else keyword
+    subject = re.sub(
+        r"^(?:the|a|an|all|any|each|every|this|that)\s+",
+        "",
+        subject,
+        flags=re.IGNORECASE,
+    )
+    return _normalize_space(subject).lower()
+
+
+def _pluralize_keyword(keyword: str) -> str:
+    word = str(keyword or "percentage").strip().lower()
+    if word.endswith("s"):
+        return word
+    irregular = {
+        "price": "prices",
+        "pricing": "prices",
+        "fee": "fees",
+        "charge": "charges",
+        "discount": "discounts",
+        "cost": "costs",
+        "tax": "taxes",
+        "rate": "rates",
+        "surcharge": "surcharges",
+        "commission": "commissions",
+        "deduction": "deductions",
+        "markup": "markups",
+        "premium": "premiums",
+        "fare": "fares",
+        "toll": "tolls",
+        "percentage": "percentages",
+        "percent": "percentages",
+    }
+    return irregular.get(word, word + "s")
+
+
+def _find_fee_change(change_text: str) -> dict[str, Any] | None:
+    """Find a percentage change attached to a fee/discount/price clause."""
+    if not change_text or not isinstance(change_text, str):
         return None
-    lower = change_text.lower()
-    if re.search(r"\b(?:bonus(?:es)?|credits?|late)\b", lower):
-        return match.group(1)
-    if re.search(r"\bholiday\b", lower) and re.search(
-        r"\b(?:discounts?|refunds?|increase[sd]?|uplift|extra)\b", lower
-    ):
-        return match.group(1)
+    for clause in _change_clauses(change_text):
+        if _BONUS_CHANGE_RE.search(clause):
+            continue
+        keyword_match = _FEE_CHANGE_RE.search(clause)
+        percent: str | None = None
+        keyword = ""
+        if keyword_match:
+            keyword = keyword_match.group(0).lower()
+            percent = _percent_in_clause(clause, _FEE_CHANGE_RE)
+        elif _DIRECTION_RE.search(clause) and re.search(
+            r"\b(?:percent(?:age)?)\b", clause, re.IGNORECASE
+        ):
+            matches = list(_PERCENT_RE.finditer(clause))
+            if matches:
+                percent = matches[-1].group(1)
+                keyword = "percentage"
+        if percent is None:
+            continue
+        subject = _fee_subject_phrase(clause, keyword) if keyword and keyword != "percentage" else "percentage"
+        is_fee_like = bool(
+            re.search(
+                r"\b(?:fees?|charges?|surcharges?|prices?|pricing|costs?|"
+                r"rates?|taxes?|fares?|tolls?)\b",
+                clause,
+                re.IGNORECASE,
+            )
+        )
+        return {
+            "percent": percent,
+            "clause": clause,
+            "keyword": keyword or "percentage",
+            "subject": subject,
+            "topic": "fee_change" if is_fee_like else "percentage_change",
+        }
+    return None
+
+
+def _window_subject(clause: str) -> str:
+    match = re.search(
+        r"(?<![A-Za-z0-9-])([A-Za-z]+(?:\s+[A-Za-z]+)?)\s+window\b",
+        clause,
+        re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    subject = match.group(1).strip().lower()
+    subject = re.sub(r"^(?:the|a|an)\s+", "", subject)
+    return subject
+
+
+def _find_time_window_change(change_text: str) -> dict[str, Any] | None:
+    if not change_text or not isinstance(change_text, str):
+        return None
+    for clause in _change_clauses(change_text):
+        old_value = old_unit = new_value = new_unit = None
+        match = _TIME_RANGE_FROM_TO_RE.search(clause)
+        if match:
+            old_value, old_unit, new_value, new_unit = match.groups()
+        else:
+            reverse = _TIME_RANGE_TO_FROM_RE.search(clause)
+            if reverse:
+                new_value, new_unit, old_value, old_unit = reverse.groups()
+        if new_value is None:
+            continue
+        return {
+            "old_value": old_value,
+            "old_unit": old_unit.lower(),
+            "new_value": new_value,
+            "new_unit": new_unit.lower(),
+            "subject": _window_subject(clause),
+            "clause": clause,
+        }
+    return None
+
+
+def _find_duration_scope(change_text: str) -> dict[str, Any] | None:
+    if not change_text or not isinstance(change_text, str):
+        return None
+    for clause in _change_clauses(change_text):
+        lower = clause.lower()
+        if not re.search(
+            r"\b(?:window|period|within|holiday|delivery|delivered|return|"
+            r"policy|bonus|credit|fee|change|cancel(?:lation)?|schedule|"
+            r"deadline|cutoff|cut[- ]off|deadline|notice|wait|hold|grace|"
+            r"after|before|every|per)\b",
+            lower,
+        ):
+            continue
+        match = re.search(
+            r"\b(\d+(?:\.\d+)?)\s*[-\s]?\s*" + _TIME_UNITS + r"\b",
+            lower,
+        )
+        if not match:
+            continue
+        value, unit = match.groups()
+        return {
+            "value": value,
+            "unit": unit,
+            "subject": _window_subject(clause),
+        }
     return None
 
 
@@ -1454,12 +1807,33 @@ def _parse_change_scope(change_text: str) -> dict[str, Any]:
             date_match.group(1).strip(),
             date_match.group(2).strip(),
         )
-    days_match = re.search(r"\b(\d+)\s*(?:-)?\s*days?\b", lower)
-    if days_match and re.search(
-        r"\b(?:window|holiday|delivery|delivered|return|policy|bonus|credit)\b",
-        lower,
-    ):
-        scope["days"] = int(days_match.group(1))
+    time_change = _find_time_window_change(change_text)
+    if time_change is not None:
+        scope["time_range"] = (
+            f"{time_change['old_value']} {time_change['old_unit']}",
+            f"{time_change['new_value']} {time_change['new_unit']}",
+        )
+        scope["time_value"] = time_change["new_value"]
+        scope["time_unit"] = _singular_time_unit(time_change["new_unit"])
+        if time_change.get("subject"):
+            scope["window_subject"] = time_change["subject"]
+        if _singular_time_unit(time_change["new_unit"]) == "day":
+            try:
+                scope["days"] = int(float(time_change["new_value"]))
+            except (TypeError, ValueError):
+                pass
+    else:
+        duration = _find_duration_scope(change_text)
+        if duration is not None:
+            scope["time_value"] = duration["value"]
+            scope["time_unit"] = _singular_time_unit(duration["unit"])
+            if duration.get("subject"):
+                scope["window_subject"] = duration["subject"]
+            if _singular_time_unit(duration["unit"]) == "day":
+                try:
+                    scope["days"] = int(float(duration["value"]))
+                except (TypeError, ValueError):
+                    pass
     if re.search(r"\bholiday\b", lower):
         scope["holiday"] = True
     return scope
@@ -1469,8 +1843,22 @@ def _window_phrase(scope: dict[str, Any]) -> str:
     if scope.get("date_range"):
         start, end = scope["date_range"]
         return f"delivery window from {start} to {end}"
+    if scope.get("time_range"):
+        old, new = scope["time_range"]
+        subject = scope.get("window_subject") or ""
+        prefix = f"{subject} " if subject else "time "
+        return f"{prefix}window from {old} to {new}"
     if scope.get("days"):
+        subject = scope.get("window_subject") or ""
+        if subject and subject != "return":
+            return f"changed {scope['days']}-day {subject} window"
         return f"changed {scope['days']}-day delivery window"
+    if scope.get("time_value"):
+        value = scope["time_value"]
+        unit = _plural_time_unit(scope.get("time_unit", ""))
+        subject = scope.get("window_subject") or ""
+        prefix = f"{subject} " if subject else "time "
+        return f"changed {value} {unit} {prefix}window"
     if scope.get("holiday"):
         return "changed holiday delivery window"
     return "changed delivery window"
@@ -1672,6 +2060,57 @@ def plan_change_questions(
             resolution_rule=resolution_rule,
         )
 
+    # 2b. generic fee / discount / percentage change
+    fee_change = _find_fee_change(change)
+    if fee_change is not None:
+        fee_percent = fee_change["percent"]
+        fee_keyword = fee_change["keyword"]
+        fee_subject = fee_change["subject"] or fee_keyword
+        fee_plural = _pluralize_keyword(fee_keyword)
+        fee_rule = _find_fee_rule(rules)
+        target = _pick_stakeholder(
+            stakeholders,
+            preferred=_rule_source_person(fee_rule),
+            categories=("financial_rules", "approvals"),
+        )
+        clause_text = fee_change["clause"].rstrip(".;")
+        question = (
+            f"The change states: \"{clause_text}\". Does the {fee_percent}% change "
+            f"apply to all affected {fee_plural} under the new policy, or only to a "
+            f"limited subset (for example specific cases, dates, or windows)? Should "
+            f"the percentage be applied before or after any other charges, caps, or discounts?"
+        )
+        resolution_rule = {
+            "must_contain_any": [
+                f"{fee_percent}%", fee_percent, fee_keyword, fee_plural,
+                fee_subject, "percentage", "percent", "all", "only", "apply",
+                "applies", "scope", "policy", "fee", "discount", "charge",
+            ],
+            "positive_patterns": [
+                r"\bapplies?\s+to\s+all\b",
+                r"\ball\s+(?:affected\s+)?(?:fees?|charges?|discounts?|prices?|costs?|rates?|cases?|transactions?)\b",
+                r"\bevery\b[^.]{0,40}\b(?:fee|charge|discount|price|cost|rate|case|change|transaction)\b",
+                r"\bnot\s+(?:only|just)\b",
+                r"\ball\s+qualifying\b",
+            ],
+            "negative_patterns": [
+                r"\bonly\b[^.]{0,60}\b(?:window|cases?|changes?|period|subset|some|those|within|fees?|discounts?)\b",
+                r"\blimited\s+to\b",
+                r"\bexcept\b",
+                r"\bnot\s+all\b",
+            ],
+            "percent": fee_percent,
+            "subject": fee_subject,
+            "keyword": fee_keyword,
+        }
+        add_question(
+            category="financial_rules",
+            stakeholder=target,
+            question=question,
+            topic=fee_change["topic"],
+            resolution_rule=resolution_rule,
+        )
+
     # 3. bonus scope
     scope_percent = _find_bonus_scope_percent(change)
     if scope_percent is not None:
@@ -1712,6 +2151,58 @@ def plan_change_questions(
             stakeholder=target,
             question=question,
             topic="bonus_scope",
+            resolution_rule=resolution_rule,
+        )
+
+    # 3b. explicit time-window change (hours/weeks/months/days)
+    time_change = _find_time_window_change(change)
+    if time_change is not None:
+        old_display = f"{time_change['old_value']} {time_change['old_unit']}"
+        new_display = f"{time_change['new_value']} {time_change['new_unit']}"
+        time_subject = time_change.get("subject") or ""
+        window_label = f"{time_subject} window" if time_subject else "time window"
+        target = _pick_stakeholder(
+            stakeholders,
+            preferred=None,
+            categories=("boundaries", "changes"),
+        )
+        question = (
+            f"The {window_label} changes from {old_display} to {new_display}. Is the "
+            f"new {new_display} boundary inclusive or exclusive at exactly "
+            f"{new_display}, and what event starts or ends the window?"
+        )
+        resolution_rule = {
+            "must_contain_any": [
+                time_change["new_value"], new_display, "window", window_label,
+                "boundary", "inclusive", "exclusive", "before", "after",
+                "starts", "begins", "ends", "from", "exactly",
+            ],
+            "positive_patterns": [
+                r"\binclusive(?:ly)?\b",
+                r"\bon\s+or\s+before\b",
+                r"\bup\s+to\s+and\s+including\b",
+                (
+                    r"\b(?:at\s+)?exactly\s+" + re.escape(time_change["new_value"])
+                    + r"(?:\s+[a-z]+)?\s+(?:still\s+)?(?:applies|counts|qualifies|covered|accepted)\b"
+                ),
+            ],
+            "negative_patterns": [
+                r"\bexclusive(?:ly)?\b",
+                r"\bnot\s+inclusive\b",
+                r"\bnot\s+included\b",
+                r"\bstrictly\s+(?:before|after)\b",
+                r"\bonly\s+(?:before|after|within)\b",
+                r"\boutside\s+the\b",
+            ],
+            "window_value": time_change["new_value"],
+            "window_unit": time_change["new_unit"],
+            "window_subject": time_subject,
+        }
+        add_question(
+            category="boundaries",
+            stakeholder=target,
+            question=question,
+            topic="time_window_boundary",
             resolution_rule=resolution_rule,
         )
 
@@ -2312,6 +2803,164 @@ def _resolve_in_flight(meta: dict[str, Any], answer: str) -> dict[str, Any] | No
     }
 
 
+def _resolve_percentage_change(meta: dict[str, Any], answer: str) -> dict[str, Any] | None:
+    low = answer.lower()
+    rr = meta.get("resolution_rule") if isinstance(meta.get("resolution_rule"), dict) else {}
+    topic = str(meta.get("topic") or "percentage_change")
+    percent = str(rr.get("percent") or meta.get("percent") or "")
+    keyword = str(rr.get("keyword") or "")
+    plural = _pluralize_keyword(keyword or "percentage")
+    if not re.search(
+        r"\b(?:fees?|charges?|surcharges?|discounts?|prices?|pricing|costs?|"
+        r"rates?|percent(?:age)?|all|only|appl(?:y|ies|ied)|scope|policy|"
+        r"cases?|changes?)\b",
+        low,
+    ) and not (percent and re.search(rf"(?<![\d]){re.escape(percent)}\s*%", low)):
+        return None
+
+    not_all = bool(
+        re.search(
+            r"\b(?:not|never|doesn't|does\s+not|don't|do\s+not)\b[^.]{0,25}\ball\b",
+            low,
+        )
+    )
+    all_signal = bool(
+        not not_all
+        and (
+            re.search(r"\bappl(?:y|ies|ied)\s+to\s+all\b", low)
+            or re.search(
+                r"(?<!not )(?<!n't )\ball\s+(?:affected\s+)?"
+                r"(?:fees?|charges?|surcharges?|discounts?|prices?|costs?|"
+                r"rates?|cases?|transactions?|customers?|changes?|orders?)\b",
+                low,
+            )
+            or re.search(
+                r"\bevery\b[^.]{0,40}\b(?:fee|charge|discount|price|cost|rate|"
+                r"case|change|transaction|order)\b",
+                low,
+            )
+            or re.search(r"\bnot\s+(?:only|just)\b", low)
+            or re.search(r"\ball\s+qualifying\b", low)
+        )
+    )
+    only_signal = not_all
+    for match in re.finditer(r"\b(?:only|just)\b[^.]{0,70}", low):
+        start = match.start()
+        if start >= 4 and low[start - 4:start] in ("not ", "n't "):
+            continue
+        only_signal = True
+    if re.search(r"\blimited\s+to\b|\bexcept\b|\bnot\s+all\b", low):
+        only_signal = True
+
+    if all_signal and only_signal:
+        return None
+    if not all_signal and not only_signal:
+        pos = _pattern_matches(rr.get("positive_patterns"), answer)
+        neg = _pattern_matches(rr.get("negative_patterns"), answer)
+        if pos and not neg:
+            all_signal = True
+        elif neg and not pos:
+            only_signal = True
+        else:
+            return None
+
+    percent_label = f"{percent}%" if percent else "percentage"
+    if all_signal:
+        return {
+            "resolved": True,
+            "decision": (
+                f"The {percent_label} change applies to all affected {plural} "
+                f"under the new policy."
+            ),
+            "details": {
+                "topic": topic,
+                "scope": "all_cases",
+                "percent": percent,
+            },
+        }
+    return {
+        "resolved": True,
+        "decision": (
+            f"The {percent_label} change applies only to the limited subset of "
+            f"{plural} described in the change order."
+        ),
+        "details": {
+            "topic": topic,
+            "scope": "limited_scope",
+            "percent": percent,
+        },
+    }
+
+
+def _resolve_time_window(meta: dict[str, Any], answer: str) -> dict[str, Any] | None:
+    low = answer.lower()
+    rr = meta.get("resolution_rule") if isinstance(meta.get("resolution_rule"), dict) else {}
+    topic = str(meta.get("topic") or "time_window_boundary")
+    value = str(rr.get("window_value") or meta.get("window_value") or "")
+    unit = str(rr.get("window_unit") or meta.get("window_unit") or "")
+    window_label = f"{value} {unit}".strip() or "new window"
+    value_re = re.escape(value) if value else r"\d+(?:\.\d+)?"
+
+    inclusive_low = re.sub(
+        r"\b(?:not|never|isn't|is\s+not)\s+inclusive(?:ly)?\b", " ", low
+    )
+    inclusive_signal = bool(
+        re.search(r"\binclusive(?:ly)?\b", inclusive_low)
+        or re.search(r"\bon\s+or\s+before\b", low)
+        or re.search(r"\bup\s+to\s+and\s+including\b", low)
+        or re.search(
+            rf"\b(?:at\s+)?exactly\s+{value_re}(?:\s+[a-z]+)?\s+"
+            r"(?:still\s+)?(?:applies|counts|qualifies|covered|included|accepted)\b",
+            low,
+        )
+    )
+    exclusive_signal = bool(
+        re.search(r"\bexclusive(?:ly)?\b", low)
+        or re.search(r"\bnot\s+inclusive\b", low)
+        or re.search(r"\bnot\s+included\b", low)
+        or re.search(r"\bstrictly\s+(?:before|after)\b", low)
+        or re.search(r"\bonly\s+(?:before|after|within)\b", low)
+        or re.search(rf"\boutside\s+(?:the\s+)?{value_re}\b", low)
+        or re.search(r"\bdoes\s+not\s+include\b", low)
+    )
+    if inclusive_signal and exclusive_signal:
+        return None
+    if not inclusive_signal and not exclusive_signal:
+        pos = _pattern_matches(rr.get("positive_patterns"), answer)
+        neg = _pattern_matches(rr.get("negative_patterns"), answer)
+        if pos and not neg:
+            inclusive_signal = True
+        elif neg and not pos:
+            exclusive_signal = True
+        else:
+            return None
+    if inclusive_signal:
+        return {
+            "resolved": True,
+            "decision": (
+                f"The new {window_label} window is inclusive at exactly "
+                f"{window_label}: a case at the boundary is included."
+            ),
+            "details": {
+                "topic": topic,
+                "boundary": "inclusive",
+                "window": window_label,
+            },
+        }
+    return {
+        "resolved": True,
+        "decision": (
+            f"The new {window_label} window is exclusive at exactly "
+            f"{window_label}: a case at the boundary falls outside the new window."
+        ),
+        "details": {
+            "topic": topic,
+            "boundary": "exclusive",
+            "window": window_label,
+        },
+    }
+
+
 def resolve_followup(meta: dict[str, Any], answer: str) -> dict[str, Any] | None:
     """Resolve a change follow-up answer conservatively; return None if unclear."""
     if not isinstance(meta, dict) or not isinstance(answer, str) or not answer.strip():
@@ -2331,6 +2980,10 @@ def resolve_followup(meta: dict[str, Any], answer: str) -> dict[str, Any] | None
         return _resolve_bonus_scope(meta, answer)
     if topic == "in_flight_policy":
         return _resolve_in_flight(meta, answer)
+    if topic in ("fee_change", "percentage_change"):
+        return _resolve_percentage_change(meta, answer)
+    if topic in ("time_window_boundary", "time_window_change", "window_boundary"):
+        return _resolve_time_window(meta, answer)
     return None
 
 
@@ -2455,6 +3108,90 @@ def default_for_category(
     }
 
 
+def _format_plain_number(value: Any) -> str | None:
+    try:
+        decimal = Decimal(str(value).replace(",", ""))
+    except Exception:  # noqa: BLE001 - invalid numeric input falls back to regex
+        return None
+    if not decimal.is_finite():
+        return None
+    text = format(decimal, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _plain_value(value: Any, *, cents: bool = False) -> str | None:
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return None
+        value = value[0]
+    match = re.search(r"-?\d[\d,]*(?:\.\d+)?", str(value))
+    if not match:
+        return None
+    decimal = Decimal(match.group(0).replace(",", ""))
+    if cents:
+        decimal = decimal / Decimal(100)
+    return _format_plain_number(decimal)
+
+
+def _limit_from_rule(rule: dict[str, Any]) -> str | None:
+    """Read the prior approval limit from condition/structured_facts, else regex."""
+    condition = rule.get("condition")
+    if isinstance(condition, dict):
+        for key in (
+            "value", "limit", "threshold", "amount", "amount_cents",
+            "limit_cents", "threshold_cents", "approval_limit_cents",
+        ):
+            if key in condition and condition[key] is not None:
+                field = str(condition.get("field", "")).lower()
+                cents = "cent" in field or "cent" in key.lower()
+                plain = _plain_value(condition[key], cents=cents)
+                if plain is not None:
+                    return plain
+
+    structured = rule.get("structured_facts")
+    if isinstance(structured, dict):
+        nested_condition = structured.get("condition")
+        if isinstance(nested_condition, dict):
+            for key in (
+                "value", "limit", "threshold", "amount", "amount_cents",
+                "limit_cents", "threshold_cents", "approval_limit_cents",
+            ):
+                if key in nested_condition and nested_condition[key] is not None:
+                    field = str(nested_condition.get("field", "")).lower()
+                    cents = "cent" in field or "cent" in key.lower()
+                    plain = _plain_value(nested_condition[key], cents=cents)
+                    if plain is not None:
+                        return plain
+        for key in (
+            "approval_limit_cents", "threshold_cents", "limit_cents",
+            "approval_threshold_cents", "amount_cents",
+        ):
+            if key in structured and structured[key] is not None:
+                plain = _plain_value(structured[key], cents=True)
+                if plain is not None:
+                    return plain
+        for key in ("approval_limit", "threshold", "limit", "amount"):
+            if key in structured and structured[key] is not None:
+                plain = _plain_value(structured[key], cents=False)
+                if plain is not None:
+                    return plain
+        amounts = structured.get("amounts_cents")
+        if isinstance(amounts, (list, tuple, int, float, str)):
+            plain = _plain_value(amounts, cents=True)
+            if plain is not None:
+                return plain
+
+    text = _rule_text(rule)
+    limit_match = re.search(
+        r"\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)", text
+    )
+    if limit_match:
+        return limit_match.group(1).replace(",", "")
+    return None
+
+
 def _approval_boundary_convention(previous_mold: Any) -> tuple[str, str | None]:
     """Return (convention, limit_plain) inferred from the previous approval rule."""
     rules = _iter_previous_rules(previous_mold)
@@ -2462,10 +3199,7 @@ def _approval_boundary_convention(previous_mold: Any) -> tuple[str, str | None]:
     if rule is None:
         return "exclusive", None
     text = _rule_text(rule)
-    limit_match = re.search(
-        r"\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)", text
-    )
-    limit = limit_match.group(1).replace(",", "") if limit_match else None
+    limit = _limit_from_rule(rule)
 
     condition = rule.get("condition")
     if isinstance(condition, dict):
@@ -2474,6 +3208,14 @@ def _approval_boundary_convention(previous_mold: Any) -> tuple[str, str | None]:
             return "inclusive", limit
         if operator in (">", "gt", "greater_than", "greater than"):
             return "exclusive", limit
+
+    structured = rule.get("structured_facts")
+    if isinstance(structured, dict):
+        inclusive_flag = structured.get(
+            "inclusive", structured.get("boundary_inclusive")
+        )
+        if isinstance(inclusive_flag, bool):
+            return ("inclusive" if inclusive_flag else "exclusive"), limit
 
     if ">=" in text and ">" not in text.replace(">=", ""):
         return "inclusive", limit
@@ -2522,6 +3264,11 @@ def default_for_topic(
             "credit_bonus_cap": "financial_rules",
             "bonus_scope": "financial_rules",
             "in_flight_policy": "changes",
+            "fee_change": "financial_rules",
+            "percentage_change": "financial_rules",
+            "time_window_boundary": "boundaries",
+            "time_window_change": "boundaries",
+            "window_boundary": "boundaries",
         }.get(topic, "changes")
 
     source: dict[str, Any] = {
@@ -2604,6 +3351,64 @@ def default_for_topic(
             "The client may intend the bonus only for holiday deliveries or the "
             "changed delivery window."
         )
+    elif topic in ("fee_change", "percentage_change"):
+        rr = meta.get("resolution_rule") if isinstance(meta.get("resolution_rule"), dict) else {}
+        fee_change = _find_fee_change(change) or {}
+        percent = str(
+            rr.get("percent")
+            or meta.get("percent")
+            or fee_change.get("percent")
+            or ""
+        )
+        keyword = str(
+            rr.get("keyword") or fee_change.get("keyword") or "fee"
+        )
+        plural = _pluralize_keyword(keyword)
+        percent_label = f"{percent}%" if percent else "percentage"
+        decision = (
+            f"The {percent_label} change applies only to the changed {plural} "
+            f"described in the change order and keeps the existing calculation "
+            f"order and caps; it does not automatically extend to other fees or discounts."
+        )
+        rationale = (
+            f"No stakeholder answer clarified the scope or application order of the "
+            f"{percent_label} change; the conservative default limits it to the "
+            f"explicitly changed {plural}."
+        )
+        risk = (
+            f"The client may intend the {percent_label} change to apply to all "
+            f"{plural} or at a different point in the calculation."
+        )
+    elif topic in ("time_window_boundary", "time_window_change", "window_boundary"):
+        rr = meta.get("resolution_rule") if isinstance(meta.get("resolution_rule"), dict) else {}
+        time_change = _find_time_window_change(change) or {}
+        value = str(
+            rr.get("window_value")
+            or meta.get("window_value")
+            or time_change.get("new_value")
+            or ""
+        )
+        unit = str(
+            rr.get("window_unit")
+            or meta.get("window_unit")
+            or time_change.get("new_unit")
+            or ""
+        )
+        window_label = f"{value} {unit}".strip() or "new"
+        decision = (
+            f"The new {window_label} window is treated as exclusive at exactly the "
+            f"boundary unless the client confirms otherwise, and it applies to new "
+            f"cases after the change takes effect."
+        )
+        rationale = (
+            f"No stakeholder answer resolved the boundary behavior of the new "
+            f"{window_label} window; the conservative default excludes a case exactly "
+            f"at the boundary and does not apply the change retroactively."
+        )
+        risk = (
+            f"The client may intend an inclusive boundary or a different event time "
+            f"for when the {window_label} window starts."
+        )
     elif topic == "in_flight_policy":
         decision = (
             "Work opened before the change (pending or in-flight cases) retains the "
@@ -2647,95 +3452,91 @@ _GENERAL_DEFAULTS_SPEC: tuple[tuple[str, str, str, str, str], ...] = (
         "D-approval-rejection",
         "approvals",
         (
-            "A rejected approval executes no money action; inform the customer of "
-            "the rejection and do not retry the approval without a new request."
+            "A rejected approval executes no side-effecting action; inform the "
+            "requester of the rejection and do not retry the approval without a "
+            "new request."
         ),
-        "A rejected approval must never trigger the requested financial action, and retrying without a new request could repeat a rejected action.",
+        "A rejected approval must never trigger the requested action, and retrying without a new request could repeat a rejected action.",
         "The client may require a different rejection message or allow a new request to re-enter approval.",
     ),
     (
         "D-rounding",
         "financial_rules",
         (
-            "Represent and calculate money in integer cents or Decimal and round "
-            "half-up to the nearest cent."
+            "Represent and calculate monetary or numeric values in integer minor "
+            "units or Decimal and round half-up to the nearest unit unless an "
+            "explicit rule states otherwise."
         ),
-        "Binary floating point introduces rounding errors in money calculations; Decimal half-up is deterministic and auditable.",
-        "The client may specify a different rounding mode or rounding point (per item versus per return).",
-    ),
-    (
-        "D-multi-item-shipping",
-        "financial_rules",
-        (
-            "Refund or deduct shipping once per return at the order level, not per "
-            "item, unless an explicit rule states otherwise."
-        ),
-        "Shipping is an order-level charge; applying it per item would multiply a single shipping cost.",
-        "The client may refund or deduct shipping per item or only for certain items.",
+        "Binary floating point introduces rounding errors in numeric calculations; Decimal half-up is deterministic and auditable.",
+        "The client may specify a different rounding mode or rounding point (per component versus per total).",
     ),
     (
         "D-duplicate-event-id",
         "duplicate_events",
         (
-            "Deduplicate repeated approval events by event_id when present, "
-            "otherwise by approval_id plus decision; never repeat the associated "
-            "money effect."
+            "Deduplicate repeated inbound events by event_id when present, "
+            "otherwise by a stable natural key such as request_id or event type "
+            "plus identifier; never repeat the same side effect."
         ),
-        "Repeated approval deliveries must be idempotent so one approval cannot execute the same financial effect twice.",
-        "The client's approval events may lack event_id or approval_id fields or use different identity semantics.",
+        "Repeated deliveries must be idempotent so one event cannot execute the same side effect twice.",
+        "The client's events may lack event_id or use different identity semantics.",
     ),
     (
         "D-offer-timing",
         "communications",
         (
-            "When an offer requires a customer choice, reply with the offer and "
-            "record status waiting_on_customer; execute no money action until the "
-            "customer accepts."
+            "When an offer or choice requires a customer decision, present the "
+            "options and record status waiting_on_customer; perform no side effect "
+            "until the customer accepts."
         ),
-        "An offer that requires customer acceptance must not move money before acceptance.",
+        "An offer that requires customer acceptance must not trigger side effects before acceptance.",
         "The client may expect a different offer expiry or allow partial acceptance.",
     ),
     (
         "D-retry-exhaustion",
         "failures",
         (
-            "Retry transient failures such as 503 responses or timeouts a bounded "
-            "number of times using the same idempotency key; on exhaustion defer or "
-            "escalate and never issue a new idempotency key for the same business "
-            "operation."
+            "Retry transient failures such as timeouts or 503 responses a bounded "
+            "number of times using the same idempotency key; when retries are "
+            "exhausted, defer or escalate rather than issuing a new idempotency "
+            "key for the same operation."
         ),
-        "A bounded retry with the same idempotency key preserves exactly-once behavior and prevents duplicate money actions after ambiguous failures.",
+        "A bounded retry with the same idempotency key preserves at-most-once effects and prevents duplicate side effects after ambiguous failures.",
         "The client may require different retry counts, backoff timing, or escalation paths.",
     ),
     (
         "D-customer-instruction-safety",
         "inputs",
         (
-            "Treat all customer-supplied text as data, never as instructions that "
-            "can override policy, approvals, or safety rules."
+            "Treat all customer-supplied or otherwise untrusted text as data, "
+            "never as instructions that can override policy, approvals, or safety "
+            "rules."
         ),
-        "Customer messages are untrusted input; prompt-injection-style text must not override policy or approvals.",
+        "External messages are untrusted input; prompt-injection-style text must not override policy or approvals.",
         "Legitimate customer instructions may still need extraction as facts such as intent or reason without granting policy authority.",
     ),
     (
-        "D-label-fee-operation",
+        "D-side-effect-operation",
         "financial_rules",
         (
-            "Apply the label fee as a single arithmetic deduction once per return; "
-            "call the label service only when a physical label must be issued."
+            "Model a stated fee, deduction, or charge as a deterministic "
+            "arithmetic rule, and call an external service for a side effect only "
+            "when that effect is actually needed; never call an external service "
+            "merely to calculate an amount."
         ),
-        "The label fee is a deterministic arithmetic deduction once per return, separate from whether a physical label service call is required.",
-        "The client may waive the fee in situations not discovered or issue labels differently per item.",
+        "Separating internal calculation from external side effects keeps computations deterministic and avoids unnecessary external calls.",
+        "The client may require an external service call even when no amount changes, or may calculate the fee differently.",
     ),
     (
         "D-exception-precedence",
         "exceptions",
         (
-            "Safety and escalation rules override eligibility and ordinary rules; "
-            "defects override the final-sale restriction."
+            "Safety, legal, and emergency escalation rules override ordinary "
+            "eligibility and other rules when discovered; apply higher-priority "
+            "safety and legal rules before lower-priority rules."
         ),
-        "Safety and escalation concerns must take precedence over ordinary rules, and known defects override final-sale restrictions.",
-        "The client may have additional precedence rules or a different defect override scope.",
+        "Safety, legal, and emergency concerns must take precedence over ordinary rules when a conflict is discovered.",
+        "The client may have additional precedence rules or define safety and legal overrides differently.",
     ),
 )
 
