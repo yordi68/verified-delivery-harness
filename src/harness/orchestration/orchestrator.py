@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, TypeVar
 from harness.builders.placeholder import PlaceholderBuilder
 from harness.config import Settings
 from harness.deployment.manager import DeploymentManager
+from harness.discovery.interviewer import DiscoveryEngine
 from harness.evidence.ledger import EvidenceLedger
 from harness.integrations.world import WorldClientError, world_client_from_order
 from harness.orchestration.stages import ensure_transition
@@ -45,12 +46,14 @@ class Orchestrator:
         manager: DeploymentManager,
         evidence: EvidenceLedger,
         builder: PlaceholderBuilder | None = None,
+        discovery: DiscoveryEngine | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.manager = manager
         self.evidence = evidence
         self.builder = builder or PlaceholderBuilder(settings, db)
+        self.discovery = discovery or DiscoveryEngine(settings, db, evidence)
         self._wakeup = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
@@ -279,48 +282,7 @@ class Orchestrator:
         raise WorldClientError(redact_text(f"{label} failed after retries: {last_exc}")) from last_exc
 
     async def _discover(self, order: dict[str, Any]) -> dict[str, Any]:
-        order_id = order["order_id"]
-        if order["kind"] == "change":
-            await self.evidence.record_conversation_event(
-                run_id=order["run_id"],
-                order_id=order_id,
-                event="change_order_received",
-                data={"request_text": order.get("request_text")},
-                virtual_now=order.get("virtual_now"),
-            )
-            return {"mode": "change", "questions_asked": 0, "warnings": []}
-
-        warnings: list[str] = []
-        world = order.get("world") or {}
-        if not world.get("mcp_url"):
-            return {"mode": "placeholder", "questions_asked": 0, "warnings": ["no world mcp_url provided"]}
-
-        try:
-            client = world_client_from_order(order, role="factory", timeout_seconds=self.settings.world_call_timeout_seconds)
-
-            brief = await self._with_retries("world_brief", client.world_brief)
-            await self.evidence.record_conversation_event(
-                run_id=order["run_id"],
-                order_id=order_id,
-                event="world_brief",
-                data=brief,
-                virtual_now=order.get("virtual_now"),
-            )
-            clock = await self._with_retries("world_clock", client.world_clock)
-            await self.evidence.record_conversation_event(
-                run_id=order["run_id"],
-                order_id=order_id,
-                event="world_clock",
-                data=clock,
-                virtual_now=order.get("virtual_now"),
-            )
-        except WorldClientError as exc:
-            message = redact_text(str(exc))[:500]
-            warnings.append(message)
-            logger.warning("discovery_world_error", extra={"order_id": order_id, "error": message})
-
-        # Placeholder discovery: no stakeholder questions yet (Sprint 3 adds the interviewer).
-        return {"mode": "placeholder", "questions_asked": 0, "warnings": warnings}
+        return await self.discovery.discover(order)
 
     async def _notify_world(
         self,
