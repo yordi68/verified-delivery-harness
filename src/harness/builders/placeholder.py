@@ -38,21 +38,37 @@ class PlaceholderBuilder:
         repo_path = self.settings.products_dir / product_id
         repo_path.mkdir(parents=True, exist_ok=True)
 
-        mold_content = {
-            "product_id": product_id,
-            "version": version,
-            "placeholder": True,
-            "order_id": order["order_id"],
-            "run_id": order["run_id"],
-            "kind": order["kind"],
-            "client_name": order.get("client_name"),
-            "request_text": order.get("request_text"),
-            "rules": [],
-            "note": "Placeholder mold from Sprint 1-2; replaced by discovery/mold generation in later sprints.",
-            "created_at": utcnow(),
-        }
+        mold_row = await self.db.get_mold(product_id, version)
+        using_discovery_mold = mold_row is not None
+        if mold_row is not None:
+            mold_content = mold_row["content"]
+        else:
+            mold_content = {
+                "product_id": product_id,
+                "version": version,
+                "placeholder": True,
+                "order_id": order["order_id"],
+                "run_id": order["run_id"],
+                "kind": order["kind"],
+                "client_name": order.get("client_name"),
+                "request_text": order.get("request_text"),
+                "rules": [],
+                "note": "Placeholder mold from Sprint 1-2; replaced by discovery/mold generation in later sprints.",
+                "created_at": utcnow(),
+            }
         commit_sha, repo_url = await asyncio.to_thread(
-            self._write_and_commit, repo_path, order, product_id, version, mold_content
+            self._write_and_commit,
+            repo_path,
+            order,
+            product_id,
+            version,
+            mold_content,
+            using_discovery_mold,
+        )
+        notes = (
+            f"Release {version} from mold {version} for order {order['order_id']}"
+            if using_discovery_mold
+            else f"Placeholder release {version} from mold {version} for order {order['order_id']}"
         )
         release = await self.db.create_candidate_release(
             product_id=product_id,
@@ -61,7 +77,7 @@ class PlaceholderBuilder:
             run_id=order["run_id"],
             commit_sha=commit_sha,
             repo_url=repo_url,
-            notes=f"Placeholder release {version} for order {order['order_id']}",
+            notes=notes,
         )
         logger.info(
             "candidate_built",
@@ -95,6 +111,7 @@ class PlaceholderBuilder:
         product_id: str,
         version: str,
         mold_content: dict[str, Any],
+        using_discovery_mold: bool = False,
     ) -> tuple[str, str]:
         (repo_path / "mold").mkdir(parents=True, exist_ok=True)
         (repo_path / "app").mkdir(parents=True, exist_ok=True)
@@ -109,8 +126,13 @@ class PlaceholderBuilder:
                 f"# product-{product_id}\n\nGenerated product workspace for {order.get('client_name') or product_id}.\n",
                 encoding="utf-8",
             )
+        subject = (
+            f"feat: release {version} from mold {version}"
+            if using_discovery_mold
+            else f"feat: placeholder release {version}"
+        )
         message = (
-            f"feat: placeholder release {version}\n\n"
+            f"{subject}\n\n"
             f"Issue: #1\n"
             f"Run: {order['run_id']}\n"
             f"Order: {order['order_id']}\n"
