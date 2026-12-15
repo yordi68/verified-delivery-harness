@@ -718,6 +718,14 @@ async def test_new_product_world_ask_failure_records_warning_and_continues(
 
 async def _save_previous_mold(db: Database) -> dict[str, Any]:
     previous = _previous_mold()
+    for cid in previous.get("conversation_refs") or []:
+        await db._write(
+            "INSERT OR IGNORE INTO conversations "
+            "(id, run_id, order_id, person_id, question, answer, virtual_now, created_at) "
+            "VALUES (?, 'run-1', 'order-1', 'ada', 'seed', 'seed', '2026-12-14T08:00:00Z', "
+            "'2026-12-14T08:00:00.000Z')",
+            (int(cid),),
+        )
     await db.save_mold(product_id="scheduling-desk", version="1.0.0", content=previous)
     return previous
 

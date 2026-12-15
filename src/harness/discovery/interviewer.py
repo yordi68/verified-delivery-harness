@@ -299,13 +299,14 @@ class DiscoveryEngine:
             result.append(cloned)
         return result
 
-    def _sync_traceability(
+    async def _sync_traceability(
         self,
         mold: dict[str, Any],
         warnings: list[str],
         order: dict[str, Any],
     ) -> None:
-        problems = validate_mold_traceability(mold)
+        known_ids = {int(row["id"]) for row in await self.db.list_conversations()}
+        problems = validate_mold_traceability(mold, known_conversation_ids=known_ids)
         if not problems:
             return
         discovery = mold.get("discovery")
@@ -697,7 +698,7 @@ class DiscoveryEngine:
         if clock_cid is not None:
             refs.add(clock_cid)
         mold["conversation_refs"] = sorted(int(cid) for cid in refs)
-        self._sync_traceability(mold, warnings, order)
+        await self._sync_traceability(mold, warnings, order)
         row = await self.db.save_mold(
             product_id=order["product_id"],
             version=version,
@@ -973,7 +974,7 @@ class DiscoveryEngine:
             defaults=change_defaults,
             now=None,
         )
-        self._sync_traceability(mold, warnings, order)
+        await self._sync_traceability(mold, warnings, order)
         row = await self.db.save_mold(
             product_id=order["product_id"],
             version=version,

@@ -4598,7 +4598,24 @@ def build_change_mold(
         new_warnings.append(
             f"Previous mold unavailable for change order {order_id}; constructed minimal change mold from defaults and change conversation"
         )
-    unresolved_count = len(unresolved_followups) + len([item for item in unresolved_topics if isinstance(item, dict)])
+    unresolved_keys: set[tuple[str, str | None]] = set()
+    for clarification in unresolved_followups:
+        unresolved_keys.add(
+            (
+                str(clarification.get("topic") or clarification.get("category") or "followup"),
+                clarification.get("question"),
+            )
+        )
+    for topic_item in unresolved_topics:
+        if not isinstance(topic_item, dict):
+            continue
+        unresolved_keys.add(
+            (
+                str(topic_item.get("topic") or topic_item.get("key") or topic_item.get("category") or "followup"),
+                topic_item.get("question"),
+            )
+        )
+    unresolved_count = len(unresolved_keys)
     if unresolved_count:
         new_warnings.append(
             f"{unresolved_count} change follow-up topic(s) were unresolved; explicit marked defaults recorded"
