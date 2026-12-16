@@ -1,0 +1,167 @@
+{
+  "ok": true,
+  "run_id": "run-contract-1797418676-a04d24",
+  "product_id": "halden-trail",
+  "release_v1": {
+    "commit_sha": "b9fa3441b23f4c84a78f7b303183b8367db1c9e9",
+    "notes": "Release 1.0.0 from mold 1.0.0 for order contract-1797418676-a04d24-new",
+    "product_id": "halden-trail",
+    "repo_url": "https://github.com/your-org/verified-delivery-harness",
+    "version": "1.0.0",
+    "webhook_url": "https://forge.yautomations.com/hooks/halden-trail"
+  },
+  "release_v2": {
+    "product_id": "halden-trail",
+    "version": "2.0.0",
+    "repo_url": "https://github.com/your-org/verified-delivery-harness",
+    "commit_sha": "bf92ccc517faefc484cfb00190d4125f7a4609e6"
+  },
+  "metrics": {
+    "describe_ms": 206.2,
+    "submit_order_ms": 32.4,
+    "initial_lifecycle_seconds": 7.74,
+    "initial_states_seen": [
+      "discovering",
+      "building",
+      "testing",
+      "deploying",
+      "live"
+    ],
+    "deliver_ms": 166.0,
+    "change_lifecycle_seconds": 3.71,
+    "change_states_seen": [
+      "discovering",
+      "testing",
+      "deploying",
+      "live"
+    ]
+  },
+  "checks": [
+    {
+      "name": "auth_missing",
+      "ok": true,
+      "detail": "status=401",
+      "duration_ms": 81
+    },
+    {
+      "name": "auth_bearer_only_rejected",
+      "ok": true,
+      "detail": "status=401",
+      "duration_ms": 15
+    },
+    {
+      "name": "auth_bad_signature",
+      "ok": true,
+      "detail": "status=401",
+      "duration_ms": 14
+    },
+    {
+      "name": "auth_stale_timestamp",
+      "ok": true,
+      "detail": "status=401",
+      "duration_ms": 15
+    },
+    {
+      "name": "auth_tampered_body",
+      "ok": true,
+      "detail": "status=401",
+      "duration_ms": 15
+    },
+    {
+      "name": "auth_replay_webhook_id",
+      "ok": true,
+      "detail": "first=400 replay=401",
+      "duration_ms": 40
+    },
+    {
+      "name": "describe",
+      "ok": true,
+      "detail": "missing=[] ms=206.2",
+      "duration_ms": 206
+    },
+    {
+      "name": "submit_order",
+      "ok": true,
+      "detail": "product_id=halden-trail ms=32.4",
+      "duration_ms": 32
+    },
+    {
+      "name": "submit_order_duplicate",
+      "ok": true,
+      "detail": "first={'accepted': True, 'product_id': 'halden-trail', 'message': 'Order contract-1797418676-a04d24-new accepted for product halden-trail'} duplicate={'accepted': True, 'product_id': 'halden-trail', 'message': 'Order contract-1797418676-a04d24-new accepted for product halden-trail'} ms=88.3",
+      "duration_ms": 88
+    },
+    {
+      "name": "order_status_live",
+      "ok": true,
+      "detail": "states=['discovering', 'building', 'testing', 'deploying', 'live'] release_version=1.0.0 release={'commit_sha': 'b9fa3441b23f4c84a78f7b303183b8367db1c9e9', 'notes': 'Release 1.0.0 from mold 1.0.0 for order contract-1797418676-a04d24-new', 'product_id': 'halden-trail', 'repo_url': 'https://github.com/your-org/verified-delivery-harness', 'version': '1.0.0', 'webhook_url': 'https://forge.yautomations.com/hooks/halden-trail'} slow_status=False",
+      "duration_ms": 7742
+    },
+    {
+      "name": "mark_build_complete",
+      "ok": true,
+      "detail": "matching_releases=1",
+      "duration_ms": null
+    },
+    {
+      "name": "deliver",
+      "ok": true,
+      "detail": "response={'request_id': 'contract-1797418676-a04d24-req-1', 'status': 'handled', 'served_by_version': '1.0.0', 'summary': 'Placeholder app halden-trail v1.0.0 handled ticket.created for request contract-1797418676-a04d24-req-1'} ms=166.0",
+      "duration_ms": 165
+    },
+    {
+      "name": "deliver_duplicate",
+      "ok": true,
+      "detail": "first={'request_id': 'contract-1797418676-a04d24-req-1', 'status': 'handled', 'served_by_version': '1.0.0', 'summary': 'Placeholder app halden-trail v1.0.0 handled ticket.created for request contract-1797418676-a04d24-req-1'} second={'request_id': 'contract-1797418676-a04d24-req-1', 'status': 'handled', 'served_by_version': '1.0.0', 'summary': 'Placeholder app halden-trail v1.0.0 handled ticket.created for request contract-1797418676-a04d24-req-1'} ms=14.6",
+      "duration_ms": 14
+    },
+    {
+      "name": "deliver_distinct_request",
+      "ok": true,
+      "detail": "response={'request_id': 'contract-1797418676-a04d24-req-2', 'status': 'handled', 'served_by_version': '1.0.0', 'summary': 'Placeholder app halden-trail v1.0.0 handled ticket.created for request contract-1797418676-a04d24-req-2'} ms=38.9",
+      "duration_ms": 38
+    },
+    {
+      "name": "deliver_rejected_no_release",
+      "ok": true,
+      "detail": "response={'request_id': 'contract-1797418676-a04d24-req-rejected', 'status': 'rejected', 'summary': 'unknown product: contract-1797418676-a04d24-missing-product'} ms=17.2",
+      "duration_ms": 17
+    },
+    {
+      "name": "submit_change_order",
+      "ok": true,
+      "detail": "response={'accepted': True, 'product_id': 'halden-trail', 'message': 'Order contract-1797418676-a04d24-change accepted for product halden-trail'} ms=13.1",
+      "duration_ms": 13
+    },
+    {
+      "name": "deliver_during_change",
+      "ok": true,
+      "detail": "response={'request_id': 'contract-1797418676-a04d24-req-during', 'status': 'handled', 'served_by_version': '1.0.0', 'summary': 'Placeholder app halden-trail v1.0.0 handled ticket.created for request contract-1797418676-a04d24-req-during'} ms=86.3",
+      "duration_ms": 86
+    },
+    {
+      "name": "change_order_live",
+      "ok": true,
+      "detail": "states=['discovering', 'testing', 'deploying', 'live'] release_version=2.0.0 release={'product_id': 'halden-trail', 'version': '2.0.0', 'repo_url': 'https://github.com/your-org/verified-delivery-harness', 'commit_sha': 'bf92ccc517faefc484cfb00190d4125f7a4609e6'}",
+      "duration_ms": 3709
+    },
+    {
+      "name": "report_change_live",
+      "ok": true,
+      "detail": "matching_changes=1",
+      "duration_ms": null
+    },
+    {
+      "name": "deliver_after_change",
+      "ok": true,
+      "detail": "response={'request_id': 'contract-1797418676-a04d24-req-after', 'status': 'handled', 'served_by_version': '2.0.0', 'summary': 'Placeholder app halden-trail v2.0.0 handled ticket.created for request contract-1797418676-a04d24-req-after'} ms=162.7",
+      "duration_ms": 162
+    },
+    {
+      "name": "order_status_unknown",
+      "ok": true,
+      "detail": "tool error: Error executing tool order_status",
+      "duration_ms": null
+    }
+  ]
+}

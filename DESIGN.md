@@ -84,8 +84,9 @@ The suite has **327 passing tests**. Unit tests cover auth verification, redacti
 
 ## Verification status
 
-- Current deployed baseline: `86b7f9b`; the pending release-gate/git-remote/models update is in the working tree and not deployed yet as of this doc update.
-- Local `scripts/local_check.sh`: `ok: true` on deployed baseline `86b7f9b` and the pending release-gate/git-remote/models update.
-- Official Sim Hours contract check: previously passed all 11 rules on `6c697b6`; not yet re-run on `86b7f9b` or the pending commit. The stale local `var/contract-vps-current.json` (`ok: false`) is to be replaced with a fresh report after deploy/clean.
+- Deployed code baseline: `943d9ac` (code+docs, 327 tests), deployed via CI/CD to VPS image `forge-harness:943d9ac31da3`. The VPS git remote publishing env is configured; the docs/evidence report commit redeploys the same code as `943d9ac` (only reports/docs change).
+- Local `scripts/local_check.sh`: `ok: true` locally (workspace evidence only; not an official Sim Hours contract check).
+- Fresh in-container VPS localhost contract check against deployed `943d9ac`: **21/21 checks passed** (`ok: true`; 6 auth + 15 contract/lifecycle; `run_id` `run-contract-1797418676-a04d24`, `product_id` `halden-trail`; releases `1.0.0` at `b9fa3441b23f4c84a78f7b303183b8367db1c9e9` and `2.0.0` at `bf92ccc517faefc484cfb00190d4125f7a4609e6`; initial lifecycle 7.74s, change lifecycle 3.71s, describe 206.2ms, submit_order 32.4ms, deliver 166.0ms; secret-prefix scan clean). Tracked at `reports/contract-check-vps-943d9ac.json`, replacing the stale `ok: false` local report. `/work` was archived and reset fresh empty after the report; VPS health is 200.
+- Official Sim Hours **UI** contract check: previously passed all 11 rules on `6c697b6` (screenshot); not rerun on `943d9ac`. The in-container VPS localhost check above is not the official UI check.
 - Live Halden Trail scenario run: not started yet.
 - Final artifacts (`RELEASES.md`, `RESULTS.md`, `CLAIMS.md`, root evidence dirs): not produced yet (Final deliverables).
