@@ -6,7 +6,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-SECRET="${SIMHOURS_REGISTRATION_SECRET:-local-contract-check-secret}"
+SECRET="${SIMHOURS_REGISTRATION_SECRET:-whsec_Zm9yZ2UtbG9jYWwtY29udHJhY3QtY2hlY2sta2V5LTAx}"
 PORT="${HARNESS_PORT:-8123}"
 WORKDIR="${SIMHOURS_WORKDIR:-$(mktemp -d "${TMPDIR:-/tmp}/forge-local-check.XXXXXX")}"
 
