@@ -21,6 +21,17 @@ class ServiceError(ValueError):
     """Validation or lookup error surfaced as an MCP tool error."""
 
 
+def _release_version(release: Any) -> str | None:
+    """Extract the public release version string from an internal release record."""
+    if isinstance(release, dict):
+        version = release.get("version")
+    elif isinstance(release, str):
+        version = release
+    else:
+        return None
+    return version if isinstance(version, str) and version else None
+
+
 class HarnessService:
     def __init__(
         self,
@@ -75,38 +86,45 @@ class HarnessService:
         except ValueError as exc:
             raise ServiceError(str(exc)) from exc
 
+        product_id = order["product_id"]
+        # One canonical response for both the first submission and retries with the
+        # same order_id so the tool is strictly idempotent on its answer.
+        response = {
+            "accepted": True,
+            "product_id": product_id,
+            "message": f"Order {order['order_id']} accepted for product {product_id}",
+        }
         if created:
             self.orchestrator.notify()
-            message = f"Order {parsed.order_id} accepted for product {order['product_id']}"
             logger.info(
                 "order_accepted",
                 extra={
                     "order_id": parsed.order_id,
                     "run_id": parsed.run_id,
                     "kind": parsed.kind,
-                    "product_id": order["product_id"],
+                    "product_id": product_id,
                 },
             )
         else:
-            message = f"Order {parsed.order_id} already accepted; returning existing product {order['product_id']}"
             logger.info("order_duplicate", extra={"order_id": parsed.order_id})
 
-        return {
-            "accepted": True,
-            "product_id": order["product_id"],
-            "message": message,
-        }
+        return response
 
     async def order_status(self, order_id: str) -> dict[str, Any]:
         order = await self.db.get_order(order_id)
         if order is None:
             raise ServiceError(f"unknown order_id: {order_id}")
-        return {
-            "state": order["state"],
-            "stage": order["stage"],
-            "note": order["note"] or "",
-            "release": order.get("release"),
-        }
+        status: dict[str, Any] = {"state": order["state"]}
+        stage = order.get("stage")
+        if isinstance(stage, str) and stage:
+            status["stage"] = stage
+        note = order.get("note")
+        if isinstance(note, str) and note:
+            status["note"] = note
+        version = _release_version(order.get("release"))
+        if version:
+            status["release"] = version
+        return status
 
     async def deliver(self, raw: dict[str, Any]) -> dict[str, Any]:
         try:

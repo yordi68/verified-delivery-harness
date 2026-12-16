@@ -52,6 +52,62 @@ class ContractCheckError(AssertionError):
     pass
 
 
+def _contains_none(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, dict):
+        return any(_contains_none(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_none(item) for item in value)
+    return False
+
+
+def _validate_order_status_output(status: Any) -> str:
+    """Return a contract violation description, or '' when the output is valid."""
+    if not isinstance(status, dict) or "state" not in status:
+        return f"malformed order_status: {status!r}"
+    if _contains_none(status):
+        return f"order_status contains null value: {status!r}"
+    if "stage" in status and (not isinstance(status["stage"], str) or not status["stage"]):
+        return f"order_status stage must be a non-empty string: {status!r}"
+    if "note" in status and (not isinstance(status["note"], str) or not status["note"]):
+        return f"order_status note must be a non-empty string: {status!r}"
+    if "release" in status and (not isinstance(status["release"], str) or not status["release"]):
+        return f"order_status release must be a version string: {status!r}"
+    return ""
+
+
+def _validate_deliver_output(
+    response: Any,
+    *,
+    request_id: str,
+    expect_version: str | None = None,
+    forbid_version: bool = False,
+) -> str:
+    """Return a contract violation description, or '' when the output is valid."""
+    if not isinstance(response, dict):
+        return f"malformed deliver response: {response!r}"
+    if _contains_none(response):
+        return f"deliver response contains null value: {response!r}"
+    if response.get("request_id") != request_id:
+        return f"deliver request_id mismatch: {response!r}"
+    if response.get("status") not in {"handled", "deferred", "rejected"}:
+        return f"deliver status invalid: {response!r}"
+    if "summary" in response:
+        summary = response["summary"]
+        if not isinstance(summary, str) or len(summary) > 2000:
+            return f"deliver summary must be a string <= 2000 chars: {response!r}"
+    if forbid_version and "served_by_version" in response:
+        return f"rejected deliver must omit served_by_version: {response!r}"
+    if "served_by_version" in response:
+        version = response["served_by_version"]
+        if not isinstance(version, str) or not version:
+            return f"deliver served_by_version must be a non-empty string: {response!r}"
+    if expect_version is not None and response.get("served_by_version") != expect_version:
+        return f"deliver served_by_version mismatch: {response!r}"
+    return ""
+
+
 @dataclass
 class CheckRecord:
     name: str
@@ -392,6 +448,7 @@ async def run_contract_check(
 
             # 2. submit_order (new product)
             product_id: str | None = None
+            accepted: Any = None
             try:
                 accepted, ms = await client.raw_call("submit_order", new_order, timeout=10.0)
                 report.metrics["submit_order_ms"] = round(ms, 1)
@@ -399,6 +456,7 @@ async def run_contract_check(
                 report.product_id = product_id
                 ok = (
                     isinstance(accepted, dict)
+                    and not _contains_none(accepted)
                     and accepted.get("accepted") is True
                     and isinstance(product_id, str)
                     and bool(product_id)
@@ -409,15 +467,21 @@ async def run_contract_check(
             except Exception as exc:
                 add("submit_order", False, str(exc)[:300])
 
-            # 3. duplicate submit_order is one order
+            # 3. duplicate submit_order is idempotent on order_id: exact same answer
             try:
                 duplicate, ms = await client.raw_call("submit_order", new_order, timeout=10.0)
                 ok = (
                     isinstance(duplicate, dict)
-                    and duplicate.get("accepted") is True
-                    and duplicate.get("product_id") == product_id
+                    and isinstance(accepted, dict)
+                    and not _contains_none(duplicate)
+                    and duplicate == accepted
                 )
-                add("submit_order_duplicate", ok, f"ms={ms:.1f}", int(ms))
+                add(
+                    "submit_order_duplicate",
+                    ok,
+                    f"first={accepted} duplicate={duplicate} ms={ms:.1f}",
+                    int(ms),
+                )
             except Exception as exc:
                 add("submit_order_duplicate", False, str(exc)[:300])
 
@@ -428,19 +492,25 @@ async def run_contract_check(
                 seen_states: list[str] = []
                 status_error = ""
                 slow_status = False
+                release_v1_version: str | None = None
                 while time.perf_counter() - started < lifecycle_timeout:
                     try:
                         status, ms = await client.raw_call("order_status", {"order_id": order_id}, timeout=5.0)
                         if ms > 5000:
                             slow_status = True
-                        if not isinstance(status, dict) or "state" not in status:
-                            status_error = f"malformed order_status: {status!r}"
+                        output_error = _validate_order_status_output(status)
+                        if output_error:
+                            status_error = output_error
                             break
                         state = status["state"]
                         if not seen_states or seen_states[-1] != state:
                             seen_states.append(state)
                         if state == "live":
-                            release_v1 = status.get("release")
+                            release = status.get("release")
+                            if not isinstance(release, str) or not release:
+                                status_error = f"live order_status missing release version: {status!r}"
+                            else:
+                                release_v1_version = release
                             break
                         if state == "failed":
                             status_error = f"order failed: {status.get('note')}"
@@ -452,19 +522,34 @@ async def run_contract_check(
                 lifecycle_s = time.perf_counter() - started
                 report.metrics["initial_lifecycle_seconds"] = round(lifecycle_s, 2)
                 report.metrics["initial_states_seen"] = seen_states
+                if release_v1_version and active_world.state_file.exists():
+                    world_state = active_world.read_state()
+                    matching = [
+                        r
+                        for r in world_state.get("releases", [])
+                        if r.get("order_id") == order_id and isinstance(r.get("release"), dict)
+                    ]
+                    if len(matching) == 1:
+                        release_v1 = dict(matching[0]["release"])
                 ok_release = (
                     isinstance(release_v1, dict)
                     and release_v1.get("product_id") == product_id
                     and bool(release_v1.get("version"))
+                    and release_v1.get("version") == release_v1_version
                     and bool(release_v1.get("commit_sha"))
                     and bool(release_v1.get("repo_url"))
                 )
                 report.release_v1 = release_v1
                 add(
                     "order_status_live",
-                    release_v1 is not None and ok_release and not status_error and not slow_status,
+                    isinstance(release_v1_version, str)
+                    and bool(release_v1_version)
+                    and ok_release
+                    and not status_error
+                    and not slow_status,
                     status_error
-                    or f"states={seen_states} release={release_v1} slow_status={slow_status}",
+                    or f"states={seen_states} release_version={release_v1_version} "
+                    f"release={release_v1} slow_status={slow_status}",
                     int(lifecycle_s * 1000),
                 )
             else:
@@ -497,37 +582,82 @@ async def run_contract_check(
                 try:
                     first, ms = await client.raw_call("deliver", deliver_args, timeout=delivery_timeout)
                     report.metrics["deliver_ms"] = round(ms, 1)
+                    output_error = _validate_deliver_output(
+                        first,
+                        request_id=deliver_args["request_id"],
+                        expect_version=release_v1.get("version"),
+                    )
                     ok = (
-                        isinstance(first, dict)
-                        and first.get("request_id") == deliver_args["request_id"]
-                        and first.get("status") in {"handled", "deferred", "rejected"}
-                        and first.get("served_by_version") == release_v1.get("version")
+                        not output_error
                         and isinstance(first.get("summary"), str)
+                        and first.get("status") in {"handled", "deferred", "rejected"}
                         and ms <= delivery_timeout * 1000
                     )
-                    add("deliver", ok, f"response={first} ms={ms:.1f}", int(ms))
+                    add("deliver", ok, output_error or f"response={first} ms={ms:.1f}", int(ms))
                 except Exception as exc:
                     add("deliver", False, str(exc)[:300])
                     first = None
                 if first is not None:
                     try:
                         second, ms2 = await client.raw_call("deliver", deliver_args, timeout=delivery_timeout)
-                        add("deliver_duplicate", second == first, f"first={first} second={second} ms={ms2:.1f}", int(ms2))
+                        add(
+                            "deliver_duplicate",
+                            isinstance(second, dict)
+                            and not _contains_none(second)
+                            and second == first,
+                            f"first={first} second={second} ms={ms2:.1f}",
+                            int(ms2),
+                        )
                     except Exception as exc:
                         add("deliver_duplicate", False, str(exc)[:300])
                     changed = {**deliver_args, "request_id": f"{prefix}-req-2"}
                     try:
                         other, ms2 = await client.raw_call("deliver", changed, timeout=delivery_timeout)
+                        other_error = _validate_deliver_output(
+                            other,
+                            request_id=changed["request_id"],
+                            expect_version=release_v1.get("version"),
+                        )
                         add(
                             "deliver_distinct_request",
-                            other.get("served_by_version") == release_v1.get("version")
-                            and other.get("request_id") == changed["request_id"]
-                            and other.get("status") in {"handled", "deferred", "rejected"},
-                            f"response={other}",
+                            not other_error
+                            and other.get("status") in {"handled", "deferred", "rejected"}
+                            and ms2 <= delivery_timeout * 1000,
+                            other_error or f"response={other} ms={ms2:.1f}",
                             int(ms2),
                         )
                     except Exception as exc:
                         add("deliver_distinct_request", False, str(exc)[:300])
+
+                # Rejected/no-release deliveries omit served_by_version and contain no nulls.
+                try:
+                    rejected_args = {
+                        "product_id": f"{prefix}-missing-product",
+                        "request_id": f"{prefix}-req-rejected",
+                        "kind": "ticket.created",
+                        "virtual_now": "2026-12-14T09:00:00Z",
+                        "payload": {"message": "Delivery to a product with no live release."},
+                    }
+                    rejected, ms = await client.raw_call("deliver", rejected_args, timeout=delivery_timeout)
+                    rejected_error = _validate_deliver_output(
+                        rejected,
+                        request_id=rejected_args["request_id"],
+                        forbid_version=True,
+                    )
+                    ok = (
+                        not rejected_error
+                        and rejected.get("status") == "rejected"
+                        and isinstance(rejected.get("summary"), str)
+                        and ms <= delivery_timeout * 1000
+                    )
+                    add(
+                        "deliver_rejected_no_release",
+                        ok,
+                        rejected_error or f"response={rejected} ms={ms:.1f}",
+                        int(ms),
+                    )
+                except Exception as exc:
+                    add("deliver_rejected_no_release", False, str(exc)[:300])
 
                 # 7. change order while busy; old version keeps serving, new version goes live
                 change_payload = {
@@ -563,19 +693,21 @@ async def run_contract_check(
                         "payload": {"message": "Delivery arriving during the change-over."},
                     }
                     during, ms = await client.raw_call("deliver", during_args, timeout=delivery_timeout)
+                    during_error = _validate_deliver_output(during, request_id=during_args["request_id"])
                     add(
                         "deliver_during_change",
-                        isinstance(during, dict)
+                        not during_error
                         and during.get("status") in {"handled", "deferred", "rejected"}
-                        and during.get("request_id") == during_args["request_id"]
-                        and isinstance(during.get("served_by_version"), str),
-                        f"response={during}",
+                        and isinstance(during.get("served_by_version"), str)
+                        and ms <= delivery_timeout * 1000,
+                        during_error or f"response={during} ms={ms:.1f}",
                         int(ms),
                     )
                 except Exception as exc:
                     add("deliver_during_change", False, str(exc)[:300])
 
                 release_v2: dict[str, Any] | None = None
+                release_v2_version: str | None = None
                 started = time.perf_counter()
                 change_error = ""
                 seen_change_states: list[str] = []
@@ -584,14 +716,19 @@ async def run_contract_check(
                         status, _ms = await client.raw_call(
                             "order_status", {"order_id": change_order_id}, timeout=5.0
                         )
-                        if not isinstance(status, dict):
-                            change_error = f"malformed order_status: {status!r}"
+                        output_error = _validate_order_status_output(status)
+                        if output_error:
+                            change_error = output_error
                             break
                         state = status["state"]
                         if not seen_change_states or seen_change_states[-1] != state:
                             seen_change_states.append(state)
                         if state == "live":
-                            release_v2 = status.get("release")
+                            release = status.get("release")
+                            if not isinstance(release, str) or not release:
+                                change_error = f"live change order_status missing release version: {status!r}"
+                            else:
+                                release_v2_version = release
                             break
                         if state == "failed":
                             change_error = f"change failed: {status.get('note')}"
@@ -603,29 +740,64 @@ async def run_contract_check(
                 change_s = time.perf_counter() - started
                 report.metrics["change_lifecycle_seconds"] = round(change_s, 2)
                 report.metrics["change_states_seen"] = seen_change_states
+                changes: list[dict[str, Any]] = []
+                if active_world.state_file.exists():
+                    world_state = active_world.read_state()
+                    changes = [
+                        c for c in world_state.get("changes_live", []) if c.get("order_id") == change_order_id
+                    ]
+                    if len(changes) == 1:
+                        change_record = changes[0]
+                        version_value = change_record.get("version")
+                        commit_value = change_record.get("commit_sha")
+                        if (
+                            isinstance(release_v2_version, str)
+                            and release_v2_version
+                            and isinstance(version_value, str)
+                            and version_value
+                            and isinstance(commit_value, str)
+                            and commit_value
+                        ):
+                            repo_url = release_v1.get("repo_url") if isinstance(release_v1, dict) else ""
+                            release_v2 = {
+                                "product_id": product_id,
+                                "version": version_value,
+                                "repo_url": repo_url if isinstance(repo_url, str) else "",
+                                "commit_sha": commit_value,
+                            }
                 report.release_v2 = release_v2
                 ok_change_release = (
                     isinstance(release_v2, dict)
+                    and isinstance(release_v2_version, str)
+                    and bool(release_v2_version)
                     and release_v2.get("product_id") == product_id
                     and bool(release_v2.get("version"))
+                    and release_v2.get("version") == release_v2_version
+                    and isinstance(release_v1, dict)
                     and release_v2.get("version") != release_v1.get("version")
                     and bool(release_v2.get("commit_sha"))
                     and release_v2.get("commit_sha") != release_v1.get("commit_sha")
+                    and len(changes) == 1
+                    and changes[0].get("version") == release_v2_version
                 )
                 add(
                     "change_order_live",
-                    release_v2 is not None and ok_change_release and not change_error,
-                    change_error or f"states={seen_change_states} release={release_v2}",
+                    isinstance(release_v2_version, str)
+                    and bool(release_v2_version)
+                    and ok_change_release
+                    and not change_error,
+                    change_error
+                    or f"states={seen_change_states} release_version={release_v2_version} release={release_v2}",
                     int(change_s * 1000),
                 )
 
                 if release_v2 and active_world.state_file.exists():
-                    world_state = active_world.read_state()
-                    changes = [c for c in world_state.get("changes_live", []) if c.get("order_id") == change_order_id]
                     ok_report = (
                         len(changes) == 1
-                        and changes[0].get("version") == release_v2.get("version")
+                        and changes[0].get("version") == release_v2_version
                         and changes[0].get("commit_sha") == release_v2.get("commit_sha")
+                        and isinstance(release_v1, dict)
+                        and changes[0].get("commit_sha") != release_v1.get("commit_sha")
                     )
                     add("report_change_live", ok_report, f"matching_changes={len(changes)}")
 
@@ -638,12 +810,17 @@ async def run_contract_check(
                     }
                     try:
                         after, ms = await client.raw_call("deliver", after_args, timeout=delivery_timeout)
+                        after_error = _validate_deliver_output(
+                            after,
+                            request_id=after_args["request_id"],
+                            expect_version=release_v2.get("version"),
+                        )
                         add(
                             "deliver_after_change",
-                            isinstance(after, dict)
-                            and after.get("served_by_version") == release_v2.get("version")
-                            and after.get("status") in {"handled", "deferred", "rejected"},
-                            f"response={after}",
+                            not after_error
+                            and after.get("status") in {"handled", "deferred", "rejected"}
+                            and ms <= delivery_timeout * 1000,
+                            after_error or f"response={after} ms={ms:.1f}",
                             int(ms),
                         )
                     except Exception as exc:

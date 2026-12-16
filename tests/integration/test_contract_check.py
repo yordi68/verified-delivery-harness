@@ -66,6 +66,7 @@ async def test_contract_check_end_to_end(tmp_path, mode):
                 "deliver",
                 "deliver_duplicate",
                 "deliver_distinct_request",
+                "deliver_rejected_no_release",
                 "submit_change_order",
                 "deliver_during_change",
                 "change_order_live",

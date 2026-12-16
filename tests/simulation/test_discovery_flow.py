@@ -80,7 +80,14 @@ async def test_discovery_flow_new_product_and_change_order(tmp_path):
                 assert isinstance(product_id, str) and product_id
                 status_v1 = await _wait_for_state(client, new_order_id, {"live", "failed"})
                 assert status_v1["state"] == "live", status_v1
-                assert status_v1["release"]["version"] == "1.0.0"
+                assert status_v1["release"] == "1.0.0"
+                world_state_v1 = world.read_state()
+                releases_v1 = [
+                    r["release"] for r in world_state_v1["releases"] if r.get("order_id") == new_order_id
+                ]
+                assert len(releases_v1) == 1
+                release_v1 = releases_v1[0]
+                assert release_v1["version"] == "1.0.0"
 
                 accepted_change = await client.call_tool(
                     "submit_order",
@@ -100,8 +107,18 @@ async def test_discovery_flow_new_product_and_change_order(tmp_path):
                 assert accepted_change["product_id"] == product_id
                 status_v2 = await _wait_for_state(client, change_order_id, {"live", "failed"})
                 assert status_v2["state"] == "live", status_v2
-                assert status_v2["release"]["version"] == "2.0.0"
-                assert status_v2["release"]["commit_sha"] != status_v1["release"]["commit_sha"]
+                assert status_v2["release"] == "2.0.0"
+                world_state_v2 = world.read_state()
+                changes_v2 = [
+                    c for c in world_state_v2["changes_live"] if c.get("order_id") == change_order_id
+                ]
+                assert len(changes_v2) == 1
+                release_v2 = {
+                    "version": changes_v2[0]["version"],
+                    "commit_sha": changes_v2[0]["commit_sha"],
+                }
+                assert release_v2["version"] == "2.0.0"
+                assert release_v2["commit_sha"] != release_v1["commit_sha"]
         finally:
             server.stop()
 
@@ -332,7 +349,7 @@ async def test_discovery_flow_new_product_and_change_order(tmp_path):
             check=True,
         ).stdout.strip().splitlines()
         commits = dict(line.split("\x00", 1) for line in log)
-        for release in (status_v1["release"], status_v2["release"]):
+        for release in (release_v1, release_v2):
             assert release["commit_sha"] in commits
             assert commits[release["commit_sha"]] == (
                 f"feat: release {release['version']} from mold {release['version']}"

@@ -23,6 +23,53 @@ from harness.storage.database import Database, utcnow
 logger = logging.getLogger("harness.traffic")
 
 ALLOWED_STATUSES = {"handled", "deferred", "rejected"}
+DELIVERY_SUMMARY_MAX_CHARS = 2000
+
+
+def build_delivery_response(
+    *,
+    request_id: str,
+    status: str,
+    served_by_version: str | None = None,
+    summary: Any = None,
+) -> dict[str, Any]:
+    """Build the public ``deliver`` output, omitting unset optional fields."""
+    response: dict[str, Any] = {"request_id": request_id, "status": status}
+    if isinstance(served_by_version, str) and served_by_version:
+        response["served_by_version"] = served_by_version
+    if summary is not None:
+        text = summary if isinstance(summary, str) else str(summary)
+        if text:
+            response["summary"] = text[:DELIVERY_SUMMARY_MAX_CHARS]
+    return response
+
+
+def _stored_delivery_response(row: dict[str, Any], request_id: str) -> dict[str, Any] | None:
+    """Return a contract-shaped response for a stored delivery, normalizing legacy rows."""
+    stored = row.get("response")
+    if not isinstance(stored, dict):
+        return None
+    status = stored.get("status")
+    if status not in ALLOWED_STATUSES:
+        fallback_status = row.get("status")
+        if fallback_status in ALLOWED_STATUSES:
+            status = fallback_status
+        else:
+            return None
+    stored_request_id = stored.get("request_id")
+    if not isinstance(stored_request_id, str) or not stored_request_id:
+        stored_request_id = request_id
+    served_by = stored.get("served_by_version")
+    if not isinstance(served_by, str) or not served_by:
+        row_served = row.get("served_by_version")
+        served_by = row_served if isinstance(row_served, str) else None
+    summary = stored.get("summary") if "summary" in stored else row.get("summary")
+    return build_delivery_response(
+        request_id=stored_request_id,
+        status=status,
+        served_by_version=served_by,
+        summary=summary,
+    )
 
 
 class TrafficRouter:
@@ -61,22 +108,32 @@ class TrafficRouter:
         if not reserved:
             assert existing is not None
             if existing.get("completed_at") and existing.get("response") is not None:
-                logger.info(
-                    "delivery_duplicate",
-                    extra={"request_id": request_id, "product_id": product_id, "served_by": existing.get("served_by_version")},
-                )
-                return existing["response"]
+                stored = _stored_delivery_response(existing, request_id)
+                if stored is not None:
+                    logger.info(
+                        "delivery_duplicate",
+                        extra={
+                            "request_id": request_id,
+                            "product_id": product_id,
+                            "served_by": stored.get("served_by_version"),
+                        },
+                    )
+                    return stored
             # Same request_id arrived while the first attempt is still running.
             completed = await self._wait_for_completion(request_id)
             if completed is not None and completed.get("response") is not None:
-                logger.info("delivery_duplicate_awaited", extra={"request_id": request_id, "product_id": product_id})
-                return completed["response"]
-            return {
-                "request_id": request_id,
-                "status": "rejected",
-                "served_by_version": None,
-                "summary": "duplicate delivery is still in progress",
-            }
+                stored = _stored_delivery_response(completed, request_id)
+                if stored is not None:
+                    logger.info(
+                        "delivery_duplicate_awaited",
+                        extra={"request_id": request_id, "product_id": product_id},
+                    )
+                    return stored
+            return build_delivery_response(
+                request_id=request_id,
+                status="rejected",
+                summary="duplicate delivery is still in progress",
+            )
 
         assert existing is not None
         started = time.perf_counter()
@@ -174,17 +231,19 @@ class TrafficRouter:
     ) -> dict[str, Any]:
         request_id = reserved_row["request_id"]
         duration_ms = int((time.perf_counter() - started) * 1000)
-        response = {
-            "request_id": request_id,
-            "status": response_status,
-            "served_by_version": served_by_version,
-            "summary": summary,
-        }
-        await self.db.complete_delivery(
+        response = build_delivery_response(
             request_id=request_id,
             status=response_status,
             served_by_version=served_by_version,
             summary=summary,
+        )
+        canonical_version = response.get("served_by_version")
+        canonical_summary = response.get("summary")
+        await self.db.complete_delivery(
+            request_id=request_id,
+            status=response_status,
+            served_by_version=canonical_version,
+            summary=canonical_summary,
             response=response,
             duration_ms=duration_ms,
         )
@@ -197,8 +256,8 @@ class TrafficRouter:
                 "kind": reserved_row.get("kind"),
                 "virtual_now": reserved_row.get("virtual_now"),
                 "status": response_status,
-                "served_by_version": served_by_version,
-                "summary": summary,
+                "served_by_version": canonical_version,
+                "summary": canonical_summary,
                 "payload": payload,
                 "received_at": reserved_row.get("received_at"),
                 "completed_at": utcnow(),
@@ -211,7 +270,7 @@ class TrafficRouter:
                 "request_id": request_id,
                 "product_id": reserved_row["product_id"],
                 "status": response_status,
-                "served_by_version": served_by_version,
+                "served_by_version": canonical_version,
                 "duration_ms": duration_ms,
             },
         )

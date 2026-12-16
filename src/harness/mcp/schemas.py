@@ -48,13 +48,13 @@ class DeliverInput(BaseModel):
 
 class OrderStatusOutput(BaseModel):
     state: Literal["queued", "discovering", "building", "testing", "deploying", "live", "failed"]
-    stage: str
-    note: str
-    release: dict[str, Any] | None = None
+    stage: str | None = None
+    note: str | None = None
+    release: str | None = None
 
 
 class DeliverOutput(BaseModel):
     request_id: str
     status: Literal["handled", "deferred", "rejected"]
-    served_by_version: str | None
-    summary: str
+    served_by_version: str | None = None
+    summary: str | None = Field(default=None, max_length=2000)

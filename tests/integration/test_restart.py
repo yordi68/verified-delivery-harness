@@ -57,7 +57,7 @@ async def test_state_and_deliveries_survive_process_restart(tmp_path):
                 status = await _wait_for_state(client, "persist-new", {"live", "failed"})
                 assert status["state"] == "live", status
                 release = status["release"]
-                assert release["version"] == "1.0.0"
+                assert release == "1.0.0"
 
                 deliver_args = {
                     "product_id": "persist-prod",
@@ -100,8 +100,9 @@ async def test_state_and_deliveries_survive_process_restart(tmp_path):
                 assert fresh["served_by_version"] == "1.0.0"
                 assert fresh["request_id"] == "persist-req-2"
 
-                # Duplicate order after restart is still one order and one release.
+                # Duplicate order after restart is still one order and one release, with the same answer.
                 dup_order = await client.call_tool("submit_order", payload, timeout=10)
+                assert dup_order == accepted
                 assert dup_order["accepted"] is True
                 assert dup_order["product_id"] == "persist-prod"
 
@@ -150,7 +151,7 @@ async def test_interrupted_order_resumes_from_persisted_state(tmp_path):
             async with FrontDoorClient(server.mcp_url, TEST_SECRET) as client:
                 status = await _wait_for_state(client, "resume-1", {"live", "failed"})
                 assert status["state"] == "live", status
-                assert status["release"]["version"] == "1.0.0"
+                assert status["release"] == "1.0.0"
 
                 delivered = await client.call_tool(
                     "deliver",
@@ -207,6 +208,7 @@ async def test_concurrent_duplicate_submit_orders_create_one_order(tmp_path):
                     c2.call_tool("submit_order", payload, timeout=10),
                 )
                 assert first["accepted"] is True and second["accepted"] is True
+                assert first == second
                 assert first["product_id"] == second["product_id"] == "concurrent-prod"
                 status = await _wait_for_state(c1, "concurrent-1", {"live", "failed"})
                 assert status["state"] == "live", status

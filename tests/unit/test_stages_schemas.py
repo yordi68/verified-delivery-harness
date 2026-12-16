@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from harness.orchestration.stages import ALLOWED_TRANSITIONS, ORDER_STATES, InvalidTransition, ensure_transition
-from harness.mcp.schemas import DeliverInput, SubmitOrderInput
+from harness.mcp.schemas import DeliverInput, DeliverOutput, OrderStatusOutput, SubmitOrderInput
 from harness.runtime.idempotency import business_idempotency_key
 
 
@@ -100,6 +100,32 @@ def test_deliver_input_accepts_any_payload():
         {"product_id": "p", "request_id": "req-1", "kind": "ticket.created", "payload": [1, 2, 3]}
     )
     assert parsed.payload == [1, 2, 3]
+
+
+def test_order_status_output_schema_matches_contract():
+    queued = OrderStatusOutput.model_validate({"state": "queued"})
+    assert queued.stage is None
+    assert queued.note is None
+    assert queued.release is None
+    live = OrderStatusOutput.model_validate({"state": "live", "release": "1.0.0"})
+    assert live.release == "1.0.0"
+    with pytest.raises(ValidationError):
+        OrderStatusOutput.model_validate({"state": "live", "release": {"version": "1.0.0"}})
+
+
+def test_deliver_output_schema_matches_contract():
+    rejected = DeliverOutput.model_validate({"request_id": "req-1", "status": "rejected"})
+    assert rejected.served_by_version is None
+    assert rejected.summary is None
+    handled = DeliverOutput.model_validate(
+        {"request_id": "req-2", "status": "handled", "served_by_version": "1.0.0", "summary": "ok"}
+    )
+    assert handled.served_by_version == "1.0.0"
+    assert handled.summary == "ok"
+    with pytest.raises(ValidationError):
+        DeliverOutput.model_validate(
+            {"request_id": "req-3", "status": "handled", "summary": "x" * 2001}
+        )
 
 
 def test_business_idempotency_key_is_stable_and_distinct():
