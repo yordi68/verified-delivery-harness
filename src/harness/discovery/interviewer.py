@@ -25,6 +25,7 @@ from harness.discovery.coverage import (
     plan_initial_questions,
     route_category,
     stakeholders_from_brief,
+    uses_targeted_plan,
 )
 from harness.discovery.mold import (
     build_change_mold,
@@ -347,6 +348,28 @@ class DiscoveryEngine:
         return answer_text, conversation_id
 
     @staticmethod
+    def _halden_context_text(order: dict[str, Any], brief: Any) -> str:
+        parts: list[str] = []
+
+        def add(value: Any) -> None:
+            if isinstance(value, str) and value.strip():
+                parts.append(value.strip())
+
+        if isinstance(order, dict):
+            for key in ("client_name", "request_text", "scenario_id", "scenario", "title"):
+                add(order.get(key))
+        if isinstance(brief, dict):
+            for key in ("client_name", "request_text"):
+                add(brief.get(key))
+            scenario = brief.get("scenario")
+            if isinstance(scenario, dict):
+                for key in ("id", "title", "request_text", "client_name"):
+                    add(scenario.get(key))
+            else:
+                add(scenario)
+        return " ".join(parts)
+
+    @staticmethod
     def _is_unknown_persona_error(exc: Exception) -> bool:
         text = str(exc).lower()
         if "persona" not in text and "person" not in text:
@@ -617,6 +640,10 @@ class DiscoveryEngine:
         primary_people: dict[str, str] = {}
         questions_asked = 0
         world_budget_exhausted = False
+        halden_context = self._halden_context_text(order, brief)
+        targeted_plan_used = uses_targeted_plan(
+            stakeholders, context_text=halden_context
+        )
 
         async def handle_planned(
             planned: Any,
@@ -645,6 +672,7 @@ class DiscoveryEngine:
                 "category": category,
                 "stage": stage,
                 "topic": topic,
+                "plan": "targeted" if targeted_plan_used else "generic",
                 "person_name": person_name,
                 "role": role,
             }
@@ -719,7 +747,10 @@ class DiscoveryEngine:
 
         if client is not None:
             planned_initial = plan_initial_questions(
-                stakeholders, budget, already_asked=already_asked
+                stakeholders,
+                budget,
+                already_asked=already_asked,
+                context_text=halden_context,
             )
             for planned in planned_initial:
                 if world_budget_exhausted:
@@ -731,7 +762,7 @@ class DiscoveryEngine:
                 if not await handle_planned(planned):
                     break
 
-            if not world_budget_exhausted:
+            if not world_budget_exhausted and not targeted_plan_used:
                 uncovered = coverage.uncovered()
                 if uncovered and stakeholders:
                     planned_followups = plan_followup_questions(

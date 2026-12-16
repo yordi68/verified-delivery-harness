@@ -16,6 +16,7 @@ from .coverage import (
     CATEGORIES,
     CATEGORY_LABELS,
     Stakeholder,
+    is_redirect_sentence,
     is_refusal,
     route_category,
 )
@@ -239,7 +240,7 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\boriginal condition\b", 4),
         (r"\boriginal packaging\b", 4),
         (r"\bwithin\s+\d+\s+days?\b", 4),
-        (r"\bdays?\s+\d+\s*(?:to|through|thru|-|–|—)\s*\d+\b", 6),
+        (r"\bdays?\s+\d+\s*(?:to|through|thru|-|–|—)\s*(?:days?\s+)?\d+\b", 6),
         (r"\border number\b", 4),
         (r"\bmatching email\b", 4),
         (r"\bidentif(?:y|ies|ication|ied)\b", 4),
@@ -667,6 +668,28 @@ _RULE_MARKER_RE = re.compile(
     r"\(\s*[Rr](\d+)\s*\)|(?<![A-Za-z0-9])[Rr](\d+)(?![A-Za-z0-9])"
 )
 
+# "unless R3 applies", "see R4", "subject to R9" refer to another rule
+# rather than declaring a new rule id.
+_CROSS_REFERENCE_BEFORE_RE = re.compile(
+    r"\b(?:unless|see|per|under|according\s+to|subject\s+to|"
+    r"except(?:\s+for)?|as\s+in|from|after|before)\s*[\(\[]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _rule_marker_matches(sentence: str) -> list[re.Match[str]]:
+    matches: list[re.Match[str]] = []
+    for marker in _RULE_MARKER_RE.finditer(sentence):
+        prefix = sentence[:marker.start()]
+        if _CROSS_REFERENCE_BEFORE_RE.search(prefix):
+            # "Under R5, ..." at the start of a sentence labels the rule being
+            # stated; other prepositions ("unless R3 applies") are references.
+            if prefix.strip().lower() == "under":
+                matches.append(marker)
+            continue
+        matches.append(marker)
+    return matches
+
 _FILLER_SENTENCE_RE = re.compile(
     r"^(?:hi|hello|hey|thanks|thank you|cheers|sure|ok|okay|great|"
     r"got it|understood|of course|no problem|you're welcome|happy to help|"
@@ -704,6 +727,8 @@ def _is_filler_sentence(sentence: str) -> bool:
     plain = re.sub(r"[^a-z0-9' ]+", " ", lower)
     plain = re.sub(r"\s+", " ", plain).strip()
     if not plain:
+        return True
+    if is_redirect_sentence(sentence):
         return True
     return bool(_FILLER_SENTENCE_RE.match(plain))
 
@@ -825,15 +850,32 @@ def extract_rule_candidates(
 
     segments: list[tuple[str | None, str]] = []
     pending_marker: str | None = None
+    active_prefix_marker: str | None = None
 
     def add_segment(explicit_id: str | None, statement: str) -> None:
         cleaned = _normalize_space(statement).strip(" ;,")
         if cleaned and re.search(r"[A-Za-z0-9]", cleaned):
             segments.append((explicit_id, cleaned))
 
+    def append_to_active_prefix(sentence: str) -> bool:
+        if active_prefix_marker is None or not segments:
+            return False
+        last_id, last_statement = segments[-1]
+        if last_id != active_prefix_marker:
+            return False
+        combined = _normalize_space(f"{last_statement} {sentence}").strip(" ;,")
+        segments[-1] = (last_id, combined)
+        return True
+
     for sentence in split_sentences(text):
-        markers = list(_RULE_MARKER_RE.finditer(sentence))
+        markers = _rule_marker_matches(sentence)
         if not markers:
+            if active_prefix_marker is not None:
+                if not re.search(r"[A-Za-z0-9]", sentence) or _is_filler_sentence(sentence):
+                    continue
+                if append_to_active_prefix(sentence):
+                    continue
+                active_prefix_marker = None
             if not _is_meaningful_sentence(sentence):
                 continue
             if pending_marker is not None:
@@ -842,6 +884,9 @@ def extract_rule_candidates(
             else:
                 add_segment(None, sentence)
             continue
+
+        # Any marked sentence starts a new rule and ends prefix attachment.
+        active_prefix_marker = None
 
         # A marker-only sentence (e.g. "R5:") can introduce the next sentence.
         if len(markers) == 1:
@@ -862,8 +907,17 @@ def extract_rule_candidates(
                 continue
         pending_marker = None
 
+        leading_prefix_id: str | None = None
+        if len(markers) == 1:
+            marker = markers[0]
+            prefix = sentence[:marker.start()]
+            prefix = re.sub(r"^[\s\"'(\[]*", "", prefix)
+            prefix = re.sub(r"[\s:.\-]*$", "", prefix)
+            if prefix.lower() in ("", "rule"):
+                leading_prefix_id = _explicit_id_from_marker(marker)
+
         for clause in _split_semicolon_clauses(sentence):
-            clause_markers = list(_RULE_MARKER_RE.finditer(clause))
+            clause_markers = _rule_marker_matches(clause)
             if not clause_markers:
                 if _is_meaningful_sentence(clause):
                     add_segment(None, clause)
@@ -874,6 +928,8 @@ def extract_rule_candidates(
                     clause, clause_markers
                 ):
                     add_segment(explicit_id, part)
+        if leading_prefix_id is not None:
+            active_prefix_marker = leading_prefix_id
 
     rules: list[dict[str, Any]] = []
     for temp_index, (explicit_id, statement) in enumerate(segments, start=1):

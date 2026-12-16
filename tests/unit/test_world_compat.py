@@ -434,6 +434,211 @@ async def test_discovery_new_and_change_use_real_style_view_and_ask_person(
     assert validate_mold_traceability(change_row["content"]) == []
 
 
+HALDEN_TARGETED_ANSWERS = {
+    "How do you measure success?": (
+        "We measure success by at least 70% of routine tickets closed without a "
+        "person and zero policy breaches."
+    ),
+    "Which tickets should come to your team?": (
+        "R11 Escalations. Injury or safety incidents, legal threats, open payment "
+        "disputes, and customers with more than 3 returns in the last 90 days always "
+        "go to a person."
+    ),
+    "Which refunds need your approval?": (
+        "R10 Approvals. Any single refund or credit above $250 waits for approval in "
+        "#refund-approvals. $250 exactly does not."
+    ),
+    "What fees are deducted from a refund (return label, shipping), and when is shipping refunded?": (
+        "R5 Shipping. When the return is our error the label is free and original "
+        "shipping is refunded. Otherwise the $8 label fee is deducted once per return "
+        "and shipping is not refunded."
+    ),
+    "How is a refund capped when part of an order line was already refunded or credited?": (
+        "R6 Refund cap. A refund or credit never exceeds what was paid for the "
+        "returned items less anything already refunded."
+    ),
+    "Where does refund money go: the original payment method, store credit, or something else?": (
+        "Refunds go to the original payment method."
+    ),
+    "What is the return window for a full refund, and how do you count the days from delivery?": (
+        "R1 Return window. Unused items in original condition within 30 days of "
+        "delivery get a full refund. Day of delivery is day 0."
+    ),
+    "How do we handle late returns?": (
+        "R2 Late returns. Unused items returned on day 31 to day 60 get store credit "
+        "or an exchange, not a refund. After day 60, no return unless R3 applies."
+    ),
+    "How do you handle defective or damaged items, and for how long are they covered?": (
+        "R3 Defects. Defects in normal use are covered for 1 year, replacement first, "
+        "then refund if out of stock or declined."
+    ),
+    "Can final-sale items be returned?": (
+        "R4 Final sale. Final-sale items cannot be returned unless defective."
+    ),
+    "What happens when an item comes back without parts or accessories it was sold with?": (
+        "R7 Missing parts. Missing parts get a 15% deduction on that item."
+    ),
+    "How are gifts handled when the recipient returns them?": (
+        "R8 Gifts. Gift recipients get store credit only."
+    ),
+    "What do we do when the customer gives no order number or the email does not match an order?": (
+        "R9 Identification. A return needs an order number or matching email."
+    ),
+    "How is one part of a kit refunded when only that part is returned (rule R12)?": (
+        "R12 Kits. Kits are allocated proportionally."
+    ),
+    "How should replies read?": (
+        "Replies are plain and short, name the clause, and sign 'Halden Trail Support'."
+    ),
+    "What errors should we expect?": (
+        "The help desk sometimes returns 503, so retry with the same idempotency key."
+    ),
+    "How do approvals or other decisions reach the software, and can events arrive twice?": (
+        "Approval decisions arrive as approval.decided deliveries and can arrive twice. "
+        "Approvals go to #refund-approvals."
+    ),
+    "What should the app do when the same request or event arrives twice?": (
+        "Put idempotency keys on every money call and deduplicate approval.decided "
+        "deliveries so the same event arriving twice is handled once."
+    ),
+    "Which systems and tools will the software use, and are we in test mode?": (
+        "Test mode only. The help desk is the system of record for tickets and the "
+        "payment service is authoritative for refunds; call payments for refunds and "
+        "teamchat for approvals."
+    ),
+    "What errors, retries, duplicate events or idempotency rules should the software expect?": (
+        "Retry 503 errors with the same idempotency key and deduplicate duplicate "
+        "events by event_id."
+    ),
+    "Which systems are authoritative for each fact and action, and which service should the application call for updates?": (
+        "The help desk is authoritative for tickets and the payment service is "
+        "authoritative for refunds; call payments for refunds and teamchat for approvals."
+    ),
+    "What work happens on a schedule or without a customer message, and how often does it run?": (
+        "Ask me about errors, retries, duplicate events, or idempotency."
+    ),
+}
+
+
+class TargetedRealStyleWorld(RealStyleWorld):
+    async def ask_person(self, persona_id: str, question: str) -> Any:
+        assert persona_id in {"rosa", "tomas", "ivy", "sam"}
+        assert len(question) <= 500
+        self.asked.append((persona_id, question))
+        return {
+            "data": {
+                "reply": HALDEN_TARGETED_ANSWERS.get(question, "I don't know.")
+            }
+        }
+
+
+async def test_halden_real_view_targeted_discovery_scenario(
+    settings: Settings, db: Database, evidence: EvidenceLedger
+):
+    fake = TargetedRealStyleWorld()
+    engine = DiscoveryEngine(
+        settings, db, evidence, client_factory=lambda _order: fake
+    )
+
+    details = await engine.discover(_order(order_id="order-halden-targeted"))
+
+    assert details["mode"] == "discovery"
+    assert details["warnings"] == []
+    assert details["questions_asked"] == len(fake.asked) == 22
+    assert 0 < details["questions_asked"] <= 24 <= 60
+
+    stakeholders = stakeholders_from_brief(normalize_world_view(REAL_VIEW))
+    planned = plan_initial_questions(stakeholders, QuestionBudget())
+    assert len(planned) == 22
+    assert fake.asked == [(q.person_id, q.question) for q in planned]
+
+    # Every suggested question is asked verbatim first for its persona.
+    for persona in REAL_VIEW["personas"]:
+        suggested = persona["suggested_questions"]
+        asked = [question for pid, question in fake.asked if pid == persona["id"]]
+        assert asked[: len(suggested)] == suggested
+        assert len(asked) == len(set(asked))
+
+    # Single-topic ownership: R6/refund method -> Tomas, R12 -> Ivy,
+    # channels/duplicates -> Sam, R11/success -> Rosa.
+    by_topic = {q.topic: q for q in planned}
+    assert len(by_topic) == len(planned)
+    for topic, owner in {
+        "success": "rosa",
+        "r11": "rosa",
+        "r10": "tomas",
+        "r5": "tomas",
+        "r6": "tomas",
+        "refund_method": "tomas",
+        "r1": "ivy",
+        "r2": "ivy",
+        "r3": "ivy",
+        "r4": "ivy",
+        "r7": "ivy",
+        "r8": "ivy",
+        "r9": "ivy",
+        "r12": "ivy",
+        "reply": "ivy",
+        "r503": "sam",
+        "approval_events": "sam",
+        "duplicate_events": "sam",
+        "test_mode_tools": "sam",
+        "idempotency_retries": "sam",
+        "systems_ownership": "sam",
+        "scheduled_work": "sam",
+    }.items():
+        assert by_topic[topic].person_id == owner
+        assert by_topic[topic].category is None
+        assert by_topic[topic].stage == "role_specific"
+
+    records = _records(settings, "run-real", "order-halden-targeted")
+    ask_records = [record for record in records if record["event"] == "world_ask"]
+    assert len(ask_records) == 22
+    assert all(record["data"]["stage"] == "role_specific" for record in ask_records)
+    assert all(record["data"]["plan"] == "targeted" for record in ask_records)
+    assert all("followup_for" not in record["data"] for record in ask_records)
+    assert not any("clarify" in record["question"].lower() for record in ask_records)
+
+    row = await db.get_mold("halden-trail", "1.0.0")
+    assert row is not None
+    mold = row["content"]
+    assert validate_mold_traceability(mold) == []
+    by_id = {rule["id"]: rule for rule in mold["rules"]}
+    assert {f"R{index}" for index in range(1, 13)} <= set(by_id)
+    for rule_id, snippet in {
+        "R1": "within 30 days",
+        "R2": "day 31 to day 60",
+        "R3": "1 year",
+        "R4": "Final-sale items cannot be returned unless defective",
+        "R5": "$8 label fee",
+        "R6": "never exceeds",
+        "R7": "15% deduction",
+        "R8": "Gift recipients get store credit only",
+        "R9": "order number or matching email",
+        "R10": "#refund-approvals",
+        "R11": "safety incidents",
+        "R12": "allocated proportionally",
+    }.items():
+        assert snippet in by_id[rule_id]["statement"]
+    all_statements = " ".join(rule["statement"] for rule in mold["rules"])
+    assert "Ask me about" not in all_statements
+    for fact in (
+        "original payment method",
+        "plain and short",
+        "503",
+        "idempotency key",
+        "approval.decided",
+        "arrive twice",
+        "Test mode",
+        "authoritative",
+        "teamchat",
+    ):
+        assert fact in all_statements
+    assert details["coverage"]["pending"] == 0
+    assert details["coverage"]["partial"] == 0
+    assert details["coverage"]["categories"]["scheduled_work"]["status"] == "defaulted"
+
+
 def _records(settings: Settings, run_id: str, order_id: str) -> list[dict[str, Any]]:
     path = settings.conversations_dir / run_id / f"{order_id}.jsonl"
     return [

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -30,6 +31,8 @@ from harness.runtime.world_tools import (
     WorldTools,
     WorldTransientError,
 )
+
+logger = logging.getLogger("harness.delivery")
 
 # Core service tools that only the real Halden world exposes to the app token.
 # The local contract-check simulator has only a small subset, so this check
@@ -50,6 +53,15 @@ REQUIRED_HALDEN_TOOLS = frozenset(
 # Tests can inject a fake WorldTools factory here for handle_inbound_webhook.
 WORLD_TOOLS_FACTORY: Callable[..., WorldTools] | None = None
 ENABLE_BACKGROUND_RETRY = True
+
+# Response goal for a foreground delivery: comfortably below the TrafficRouter
+# HTTP timeout (default 50s) and the 60s scenario delivery deadline.  Work that
+# cannot finish inside the budget persists partial effects and returns a valid
+# deferred response; the durable reconciler finishes it in the background.
+DEFAULT_DELIVERY_BUDGET_SECONDS = 38.0
+DEFAULT_RECONCILE_INTERVAL_SECONDS = 2.0
+DEFAULT_RECONCILE_BUDGET_SECONDS = 15.0
+DEFAULT_WEBHOOK_BUDGET_SECONDS = 8.0
 
 _BG_LOCK = threading.Lock()
 _WEBHOOK_BG_KEYS: set[tuple[str, str, str]] = set()
@@ -364,6 +376,19 @@ def _extract_approval_payload(payload: Any) -> dict[str, Any]:
 # context
 
 
+def _is_halden_like_pctx(pctx: Mapping[str, Any] | None) -> bool:
+    if not isinstance(pctx, Mapping):
+        return False
+    parts = [
+        str(pctx.get("client_name") or ""),
+        str(pctx.get("request_text") or ""),
+    ]
+    for change in pctx.get("change_orders") or []:
+        if isinstance(change, Mapping):
+            parts.append(str(change.get("request_text") or ""))
+    return "halden" in " ".join(parts).lower()
+
+
 @dataclass
 class HandlerContext:
     db_path: str | None
@@ -380,6 +405,31 @@ class HandlerContext:
     change_orders: list[dict[str, Any]] = field(default_factory=list)
     active_version: str | None = None
     factory: Callable[..., WorldTools] | None = None
+    deadline: float | None = None
+    clock: Callable[[], float] = field(default=time.monotonic)
+
+    def remaining_seconds(self) -> float | None:
+        if self.deadline is None:
+            return None
+        return max(0.0, float(self.deadline) - float(self.clock()))
+
+    def ensure_budget(self, margin: float = 0.05) -> float | None:
+        remaining = self.remaining_seconds()
+        if remaining is not None and remaining <= margin:
+            raise WorldTransientError("delivery budget exhausted", code="budget")
+        return remaining
+
+
+def _context_is_halden(ctx: HandlerContext | None) -> bool:
+    if ctx is None:
+        return False
+    return _is_halden_like_pctx(
+        {
+            "client_name": ctx.client_name,
+            "request_text": ctx.request_text,
+            "change_orders": ctx.change_orders,
+        }
+    )
 
 
 def _context_from_pctx(
@@ -391,6 +441,8 @@ def _context_from_pctx(
     env_version: str,
     env_order_id: str = "",
     factory: Callable[..., WorldTools] | None = None,
+    clock: Callable[[], float] | None = None,
+    deadline: float | None = None,
 ) -> HandlerContext:
     return HandlerContext(
         db_path=state.path,
@@ -407,6 +459,8 @@ def _context_from_pctx(
         change_orders=list(pctx.get("change_orders") or []),
         active_version=pctx.get("active_version"),
         factory=factory,
+        deadline=deadline,
+        clock=clock or time.monotonic,
     )
 
 
@@ -415,7 +469,16 @@ def _context_from_pctx(
 
 
 def _read(ctx: HandlerContext, tool: str, args: dict[str, Any]) -> Any:
-    return _run_coro(ctx.tools.call_tool(tool, args))
+    remaining = ctx.ensure_budget()
+    coro: Awaitable[Any]
+    if remaining is not None:
+        try:
+            coro = ctx.tools.call_tool(tool, args, budget_seconds=max(0.05, remaining))
+        except TypeError:
+            coro = ctx.tools.call_tool(tool, args)
+    else:
+        coro = ctx.tools.call_tool(tool, args)
+    return _run_coro(coro)
 
 
 def _mutation(
@@ -428,8 +491,11 @@ def _mutation(
     wait_seconds: float = 4.0,
 ) -> tuple[bool, Any, dict[str, Any] | None]:
     """Execute a world mutation once locally, caching business results too."""
-    deadline = time.monotonic() + wait_seconds
+    wait_until = ctx.clock() + max(0.0, wait_seconds)
+    if ctx.deadline is not None:
+        wait_until = min(wait_until, float(ctx.deadline))
     while True:
+        ctx.ensure_budget()
         status, row = ctx.state.claim_effect(
             key,
             product_id=ctx.product_id,
@@ -452,9 +518,11 @@ def _mutation(
                 }
             return True, resp, None
         if status == "busy":
-            if time.monotonic() >= deadline:
+            now = ctx.clock()
+            if now >= wait_until:
                 raise WorldTransientError("world action still in progress", code="busy")
-            time.sleep(0.1)
+            ctx.ensure_budget()
+            time.sleep(min(0.1, max(0.01, wait_until - now)))
             continue
         # claimed
         try:
@@ -1222,6 +1290,329 @@ def _deferred_transient(ticket_id: str, *, summary: str | None = None) -> dict[s
     }
 
 
+def _decision_from_approval(approval: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(approval, Mapping):
+        return None
+    status = str(approval.get("status") or "").strip().lower()
+    if status.startswith("approved"):
+        return "approved"
+    if status.startswith("rejected"):
+        return "rejected"
+    if status == "pending":
+        return None
+    req = approval.get("request")
+    if isinstance(req, Mapping):
+        return _normalize_decision(req.get("decision"))
+    return None
+
+
+def _approval_id_for_ticket(row: Mapping[str, Any] | None) -> str:
+    if not isinstance(row, Mapping):
+        return ""
+    req = row.get("request") if isinstance(row.get("request"), Mapping) else {}
+    resp = row.get("response") if isinstance(row.get("response"), Mapping) else {}
+    plan = req.get("plan") if isinstance(req.get("plan"), Mapping) else {}
+    return _first_str(resp.get("approval_id"), req.get("approval_id"), plan.get("approval_id"))
+
+
+def _ticket_id_for_effect(row: Mapping[str, Any] | None, key: str = "") -> str:
+    if not isinstance(row, Mapping):
+        return ""
+    req = row.get("request") if isinstance(row.get("request"), Mapping) else {}
+    resp = row.get("response") if isinstance(row.get("response"), Mapping) else {}
+    plan = req.get("plan") if isinstance(req.get("plan"), Mapping) else {}
+    value = _first_str(
+        req.get("ticket_id"),
+        resp.get("ticket_id"),
+        plan.get("ticket_id"),
+        plan.get("ticket_id"),
+    )
+    if value:
+        return value
+    parts = str(key or "").split(":")
+    return parts[-1] if len(parts) >= 4 else ""
+
+
+def _meta_for_approval_retry(
+    approval: Mapping[str, Any],
+    decision: str,
+    *,
+    fallback: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    req = approval.get("request") if isinstance(approval.get("request"), Mapping) else {}
+    base = req.get("decision_meta") if isinstance(req.get("decision_meta"), Mapping) else {}
+    meta = dict(fallback or {})
+    meta.update({str(k): v for k, v in base.items()})
+    meta.setdefault("type", "approval.decided")
+    meta["decision"] = decision
+    by = _first_str(meta.get("by"), req.get("decision_by"))
+    if by:
+        meta["by"] = by
+    event_id = _first_str(meta.get("event_id"), req.get("decision_event_id"))
+    if event_id:
+        meta["event_id"] = event_id
+    return meta
+
+
+def _approval_event_result(
+    result: Mapping[str, Any],
+    approval_id: str,
+    decision: str,
+) -> dict[str, Any]:
+    return {
+        "status": "handled" if not result.get("retryable") else "deferred",
+        "summary": str(result.get("summary") or f"Approval {approval_id} {decision}.")[:2000],
+        "retryable": bool(result.get("retryable")),
+        "approval_id": approval_id,
+        "decision": decision,
+    }
+
+
+def _repair_ticket_effect_from_approval(
+    ctx: HandlerContext,
+    ticket_key: str,
+    approval: Mapping[str, Any],
+    decision: str,
+    ticket_id: str,
+) -> None:
+    approval_id = str(approval.get("approval_id") or "")
+    req = approval.get("request") if isinstance(approval.get("request"), Mapping) else {}
+    stored_result = req.get("result") if isinstance(req.get("result"), Mapping) else {}
+    summary = str(
+        stored_result.get("summary") or f"Approval {approval_id} was {decision} for {ticket_id}."
+    )
+    state_name = "with_person" if decision == "rejected" else "completed"
+    try:
+        ctx.state.update_effect(
+            ticket_key,
+            status="done",
+            response={
+                "status": "handled",
+                "summary": summary[:2000],
+                "state": state_name,
+                "approval_id": approval_id,
+                "decision": decision,
+                "ticket_id": ticket_id,
+                "completed_at": _utcnow_iso(),
+            },
+        )
+    except Exception:
+        pass
+
+
+def _resume_approval_completion(
+    ctx: HandlerContext,
+    ticket_key: str,
+    existing_row: Mapping[str, Any] | None,
+    approval: Mapping[str, Any],
+    request_id: str | None,
+    ticket_id: str = "",
+) -> dict[str, Any]:
+    approval_id = str(approval.get("approval_id") or "")
+    decision = _decision_from_approval(approval)
+    row = existing_row if isinstance(existing_row, Mapping) else {}
+    resp = row.get("response") if isinstance(row.get("response"), Mapping) else {}
+    if not ticket_id:
+        ticket_id = _ticket_id_for_effect(row)
+    if decision is None:
+        return _duplicate_ticket_result(resp)
+    status_value = str(approval.get("status") or "").strip().lower()
+    if status_value in {"approved", "rejected"}:
+        _repair_ticket_effect_from_approval(ctx, ticket_key, approval, decision, ticket_id)
+        req = approval.get("request") if isinstance(approval.get("request"), Mapping) else {}
+        stored_result = req.get("result") if isinstance(req.get("result"), Mapping) else {}
+        summary = str(
+            stored_result.get("summary") or f"Approval {approval_id} was {decision} for {ticket_id}."
+        )
+        return {
+            "status": "handled",
+            "summary": summary[:2000],
+            "retryable": False,
+            "approval_id": approval_id,
+            "decision": decision,
+        }
+    meta = _meta_for_approval_retry(approval, decision)
+    try:
+        result = process_approval_decision(
+            ctx,
+            approval_id,
+            decision,
+            event_meta=meta,
+            delivery_id=request_id or approval_id,
+        )
+    except Exception:
+        result = {
+            "status": "deferred",
+            "summary": f"Approval {approval_id} is {decision}, but completion failed temporarily; no duplicate action will be taken and completion will retry.",
+            "retryable": True,
+        }
+    summary = str(result.get("summary") or "")
+    if result.get("retryable"):
+        return {
+            "status": "deferred",
+            "summary": summary[:2000]
+            or "World services are temporarily unavailable; no duplicate action was taken and completion will retry.",
+            "retryable": True,
+            "ticket_id": ticket_id,
+            "approval_id": approval_id,
+            "decision": decision,
+        }
+    try:
+        ctx.state.complete_retry_events_for_approval(
+            approval_id, _approval_event_result(result, approval_id, decision)
+        )
+    except Exception:
+        pass
+    return {
+        "status": "handled",
+        "summary": summary[:2000],
+        "retryable": False,
+        "approval_id": approval_id,
+        "decision": decision,
+    }
+
+
+def _handle_done_ticket_effect(
+    ctx: HandlerContext,
+    ticket_key: str,
+    row: Mapping[str, Any] | None,
+    request_id: str | None,
+    ticket_id: str = "",
+) -> dict[str, Any]:
+    resp = (row or {}).get("response") if isinstance((row or {}).get("response"), Mapping) else {}
+    state_name = str(resp.get("state") or "")
+    if state_name == "approval_pending":
+        approval_id = _approval_id_for_ticket(row)
+        approval = ctx.state.get_approval(approval_id) if approval_id else None
+        if approval is not None and _decision_from_approval(approval) is not None:
+            return _resume_approval_completion(
+                ctx, ticket_key, row, approval, request_id, ticket_id=ticket_id
+            )
+    return _duplicate_ticket_result(resp)
+
+
+def _ensure_ticket_retry_row(
+    state: AppState,
+    *,
+    product_id: str,
+    run_id: str,
+    order_id: str,
+    ticket_id: str,
+    request_id: str,
+    kind: str,
+    virtual_now: Any,
+) -> None:
+    if not product_id or not ticket_id:
+        return
+    key = _ticket_claim_key(product_id, run_id, ticket_id)
+    try:
+        existing = state.get_effect(key)
+        if existing is not None:
+            if existing.get("status") == "processing":
+                req = existing.get("request") if isinstance(existing.get("request"), Mapping) else {}
+                owner = req.get("owner_pid")
+                if (
+                    isinstance(owner, int)
+                    and not isinstance(owner, bool)
+                    and owner != os.getpid()
+                    and not _pid_alive(owner)
+                ):
+                    state.update_effect(key, status="retry")
+            return
+        status, _row = state.claim_effect(
+            key,
+            product_id=product_id,
+            run_id=run_id,
+            order_id=order_id,
+            delivery_id=request_id,
+            operation="ticket",
+            request_data={
+                "ticket_id": ticket_id,
+                "kind": kind,
+                "virtual_now": virtual_now,
+                "owner_pid": os.getpid(),
+                "stage": "retry_read",
+            },
+            stale_seconds=45.0,
+        )
+        if status == "claimed":
+            state.update_effect(key, status="retry")
+    except Exception:
+        return
+
+
+def _resume_saved_plan_without_read(
+    ctx: HandlerContext,
+    ticket_key: str,
+    existing: Mapping[str, Any],
+    plan: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    ticket_id: str,
+    request_id: str,
+    kind: str,
+    virtual_now: Any,
+) -> dict[str, Any]:
+    req_json = existing.get("request") if isinstance(existing.get("request"), Mapping) else {}
+    content_hash = str(req_json.get("content_hash") or "")
+    base_request = {
+        "ticket_id": ticket_id,
+        "content_hash": content_hash,
+        "kind": kind,
+        "virtual_now": virtual_now,
+        "owner_pid": os.getpid(),
+    }
+    status, row = ctx.state.claim_effect(
+        ticket_key,
+        product_id=ctx.product_id,
+        run_id=ctx.run_id,
+        order_id=ctx.origin_order_id,
+        delivery_id=request_id,
+        operation="ticket",
+        request_data=base_request,
+        stale_seconds=45.0,
+    )
+    if status == "done":
+        return _handle_done_ticket_effect(ctx, ticket_key, row, request_id, ticket_id=ticket_id)
+    if status == "busy":
+        done = _wait_effect_done(ctx.state, ticket_key, 1.5)
+        if done is not None and done.get("status") == "done":
+            return _handle_done_ticket_effect(ctx, ticket_key, done, request_id, ticket_id=ticket_id)
+        return {
+            "status": "handled",
+            "summary": f"Ticket {ticket_id} is already being handled; no repeat.",
+            "retryable": False,
+        }
+    if status != "claimed" or row is None:
+        return _deferred_transient(ticket_id)
+    rj = row.get("request") if isinstance(row.get("request"), Mapping) else {}
+    latest_plan = rj.get("plan") if isinstance(rj.get("plan"), Mapping) else None
+    if not isinstance(latest_plan, dict) or latest_plan.get("ticket_id") != ticket_id:
+        latest_plan = plan
+    if rj.get("owner_pid") != os.getpid():
+        try:
+            ctx.state.update_effect(ticket_key, request_patch={"owner_pid": os.getpid()})
+        except Exception:
+            pass
+    return _execute_ticket_plan(
+        ctx,
+        ticket_key,
+        latest_plan,
+        request,
+        {"ticket_id": ticket_id},
+        request_id,
+    )
+
+
+def _mark_ticket_retry(ctx: HandlerContext, ticket_key: str) -> None:
+    try:
+        row = ctx.state.get_effect(ticket_key)
+        if row is not None and row.get("status") != "done":
+            ctx.state.fail_effect(ticket_key, status="retry")
+    except Exception:
+        pass
+
+
 def _handle_ticket(ctx: HandlerContext, request: dict[str, Any]) -> dict[str, Any]:
     ticket_id = _extract_ticket_id(request)
     if not ticket_id:
@@ -1236,20 +1627,134 @@ def _handle_ticket(ctx: HandlerContext, request: dict[str, Any]) -> dict[str, An
     request_id = _first_str(request.get("request_id"), "unknown")
     ticket_key = _ticket_claim_key(ctx.product_id, ctx.run_id, ticket_id)
     try:
-        raw_ticket = _read(ctx, "helpdesk_get_ticket", {"ticket_id": ticket_id})
+        existing = ctx.state.get_effect(ticket_key)
+        if existing is not None:
+            estatus = str(existing.get("status") or "")
+            req_json = existing.get("request") if isinstance(existing.get("request"), Mapping) else {}
+            resp_json = existing.get("response") if isinstance(existing.get("response"), Mapping) else {}
+            if estatus == "done":
+                state_name = str(resp_json.get("state") or "")
+                if state_name == "approval_pending":
+                    approval_id = _approval_id_for_ticket(existing)
+                    approval = ctx.state.get_approval(approval_id) if approval_id else None
+                    if approval is not None and _decision_from_approval(approval) is not None:
+                        return _resume_approval_completion(
+                            ctx, ticket_key, existing, approval, request_id, ticket_id=ticket_id
+                        )
+                    return _duplicate_ticket_result(resp_json)
+                if state_name != "awaiting_offer":
+                    return _duplicate_ticket_result(resp_json)
+            elif estatus == "processing":
+                owner_pid = req_json.get("owner_pid")
+                if (
+                    isinstance(owner_pid, int)
+                    and not isinstance(owner_pid, bool)
+                    and owner_pid != os.getpid()
+                    and not _pid_alive(owner_pid)
+                ):
+                    ctx.state.update_effect(ticket_key, status="retry")
+                    saved_plan = req_json.get("plan")
+                    if isinstance(saved_plan, dict) and saved_plan.get("ticket_id") == ticket_id:
+                        return _resume_saved_plan_without_read(
+                            ctx,
+                            ticket_key,
+                            existing,
+                            saved_plan,
+                            request,
+                            ticket_id=ticket_id,
+                            request_id=request_id,
+                            kind=kind,
+                            virtual_now=virtual_now,
+                        )
+            elif estatus == "retry":
+                saved_plan = req_json.get("plan")
+                if isinstance(saved_plan, dict) and saved_plan.get("ticket_id") == ticket_id:
+                    return _resume_saved_plan_without_read(
+                        ctx,
+                        ticket_key,
+                        existing,
+                        saved_plan,
+                        request,
+                        ticket_id=ticket_id,
+                        request_id=request_id,
+                        kind=kind,
+                        virtual_now=virtual_now,
+                    )
+        try:
+            raw_ticket = _read(ctx, "helpdesk_get_ticket", {"ticket_id": ticket_id})
+        except WorldTransientError:
+            _ensure_ticket_retry_row(
+                ctx.state,
+                product_id=ctx.product_id,
+                run_id=ctx.run_id,
+                order_id=ctx.origin_order_id,
+                ticket_id=ticket_id,
+                request_id=request_id,
+                kind=kind,
+                virtual_now=virtual_now,
+            )
+            return _deferred_transient(ticket_id, summary="Help desk is temporarily unavailable; no action taken yet. Please retry.")
+        except WorldBusinessError as exc:
+            return {
+                "status": "handled",
+                "summary": f"Ticket {ticket_id} could not be read ({exc.code}); no action taken.",
+                "retryable": False,
+            }
+        ticket = _normalize_ticket(raw_ticket, ticket_id, payload)
+        text = str(ticket.get("text") or "")
+        content_hash = _content_hash(text)
+        merged_into = str(ticket.get("merged_into") or "").strip()
+        return _handle_ticket_loaded(
+            ctx,
+            request,
+            ticket=ticket,
+            text=text,
+            ticket_key=ticket_key,
+            content_hash=content_hash,
+            merged_into=merged_into,
+            kind=kind,
+            virtual_now=virtual_now,
+            request_id=request_id,
+            ticket_id=ticket_id,
+        )
     except WorldTransientError:
-        return _deferred_transient(ticket_id, summary="Help desk is temporarily unavailable; no action taken yet. Please retry.")
+        _mark_ticket_retry(ctx, ticket_key)
+        return _deferred_transient(ticket_id)
     except WorldBusinessError as exc:
+        existing = ctx.state.get_effect(ticket_key)
+        if existing is not None and existing.get("status") != "done":
+            summary = (
+                f"Ticket {ticket_id} could not be completed automatically ({exc.code}); "
+                "no unsafe money action was taken."
+            )
+            return _finish_claim(
+                ctx,
+                ticket_key,
+                status="deferred",
+                summary=summary,
+                state_name="needs_review",
+            )
         return {
-            "status": "handled",
-            "summary": f"Ticket {ticket_id} could not be read ({exc.code}); no action taken.",
+            "status": "deferred",
+            "summary": f"Ticket {ticket_id} could not be completed automatically ({exc.code}); no unsafe money action was taken.",
             "retryable": False,
         }
-    ticket = _normalize_ticket(raw_ticket, ticket_id, payload)
-    text = str(ticket.get("text") or "")
-    content_hash = _content_hash(text)
-    merged_into = str(ticket.get("merged_into") or "").strip()
 
+
+def _handle_ticket_loaded(
+    ctx: HandlerContext,
+    request: dict[str, Any],
+    *,
+    ticket: dict[str, Any],
+    text: str,
+    ticket_key: str,
+    content_hash: str,
+    merged_into: str,
+    kind: str,
+    virtual_now: Any,
+    request_id: str,
+    ticket_id: str,
+) -> dict[str, Any]:
     try:
         existing = ctx.state.get_effect(ticket_key)
         if existing is not None and existing.get("status") == "done":
@@ -1423,7 +1928,7 @@ def _handle_ticket(ctx: HandlerContext, request: dict[str, Any]) -> dict[str, An
             request_id,
         )
     except WorldTransientError:
-        ctx.state.fail_effect(ticket_key, status="retry")
+        _mark_ticket_retry(ctx, ticket_key)
         return _deferred_transient(ticket_id)
     except WorldBusinessError as exc:
         existing = ctx.state.get_effect(ticket_key)
@@ -2085,8 +2590,22 @@ def _request_approval_and_defer(
     existing = ctx.state.get_approval(approval_id)
     if existing is not None and existing.get("status") in {"approved", "rejected"}:
         result = (existing.get("request") or {}).get("result") or {}
-        summary = str(result.get("summary") or f"Approval {approval_id} was already decided.")
-        return {"status": "handled", "summary": summary[:2000], "retryable": False}
+        summary = str(
+            result.get("summary")
+            or f"Approval {approval_id} was {existing.get('status')} for {ticket_id}."
+        )
+        return _finish_claim(
+            ctx,
+            ticket_key,
+            status="handled",
+            summary=summary,
+            state_name="with_person" if existing.get("status") == "rejected" else "completed",
+            extra={
+                "approval_id": approval_id,
+                "ticket_id": ticket_id,
+                "decision": str(existing.get("status") or ""),
+            },
+        )
     if existing is None:
         ctx.state.save_approval_pending(
             approval_id,
@@ -2114,7 +2633,18 @@ def _request_approval_and_defer(
     if latest is not None and latest.get("status") in {"approved", "rejected"}:
         result = (latest.get("request") or {}).get("result") or {}
         summary = str(result.get("summary") or pending_summary)
-        return {"status": "handled", "summary": summary[:2000], "retryable": False}
+        return _finish_claim(
+            ctx,
+            ticket_key,
+            status="handled",
+            summary=summary,
+            state_name="with_person" if latest.get("status") == "rejected" else "completed",
+            extra={
+                "approval_id": approval_id,
+                "ticket_id": ticket_id,
+                "decision": str(latest.get("status") or ""),
+            },
+        )
     return _finish_claim(
         ctx,
         ticket_key,
@@ -2451,8 +2981,10 @@ def process_approval_decision(
             "decision": decision,
         }
     if status == "busy":
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline:
+        deadline = ctx.clock() + 1.5
+        if ctx.deadline is not None:
+            deadline = min(deadline, float(ctx.deadline))
+        while ctx.clock() < deadline:
             latest = ctx.state.get_approval(approval_id)
             if latest is not None and latest.get("status") in {"approved", "rejected"}:
                 result = (latest.get("request") or {}).get("result") or {}
@@ -2463,7 +2995,10 @@ def process_approval_decision(
                     "retryable": False,
                     "duplicate": True,
                 }
-            time.sleep(0.1)
+            remaining = deadline - ctx.clock()
+            if remaining <= 0.01:
+                break
+            time.sleep(min(0.1, remaining))
         return {
             "status": "deferred",
             "summary": f"Approval {approval_id} decision is still being processed; no repeat, will retry.",
@@ -2472,6 +3007,37 @@ def process_approval_decision(
             "decision": decision,
         }
     if status == "done" and row is not None:
+        # Defensive repair: if a crash/manual replay left the ticket row in
+        # approval_pending after the approval itself became terminal, finish
+        # the local ticket summary without re-running any money mutation.
+        try:
+            req0 = row.get("request") or {}
+            plan0 = req0.get("plan") if isinstance(req0.get("plan"), dict) else {}
+            if plan0:
+                tid0 = str(plan0.get("ticket_id") or req0.get("ticket_id") or "")
+                tkey0 = _ticket_claim_key(
+                    str(plan0.get("product_id") or ctx.product_id),
+                    str(plan0.get("run_id") or ctx.run_id),
+                    tid0,
+                )
+                eff0 = ctx.state.get_effect(tkey0)
+                resp0 = eff0.get("response") if eff0 else None
+                if (
+                    eff0 is not None
+                    and eff0.get("status") == "done"
+                    and isinstance(resp0, dict)
+                    and resp0.get("state") == "approval_pending"
+                ):
+                    terminal_decision = (
+                        str(row.get("status"))
+                        if str(row.get("status")) in {"approved", "rejected"}
+                        else decision
+                    )
+                    _repair_ticket_effect_from_approval(
+                        ctx, tkey0, row, terminal_decision, tid0
+                    )
+        except Exception:
+            pass
         result = (row.get("request") or {}).get("result") or {}
         earlier = str(result.get("summary") or f"Approval {approval_id} was {row.get('status')}.")
         summary = f"Approval {approval_id} already {row.get('status')}; no repeat. Earlier: {earlier}"
@@ -2729,6 +3295,10 @@ class HaldenRuntime:
         db_path: str | Path | None = None,
         world_tools_factory: Callable[..., WorldTools] | None = None,
         enable_background_retry: bool = True,
+        delivery_budget_seconds: float | None = None,
+        clock: Callable[[], float] | None = None,
+        reconcile_interval_seconds: float | None = None,
+        reconcile_budget_seconds: float | None = None,
     ) -> None:
         self.product_id = product_id
         self.version = version
@@ -2737,10 +3307,62 @@ class HaldenRuntime:
         self.db_path = resolve_db_path(db_path)
         self._factory = world_tools_factory
         self.enable_background_retry = enable_background_retry
+        self._clock = clock or time.monotonic
+        if delivery_budget_seconds is None:
+            raw_budget = os.environ.get("HALDEN_DELIVERY_BUDGET_SECONDS", "").strip()
+            try:
+                delivery_budget_seconds = float(raw_budget) if raw_budget else DEFAULT_DELIVERY_BUDGET_SECONDS
+            except ValueError:
+                delivery_budget_seconds = DEFAULT_DELIVERY_BUDGET_SECONDS
+        self.delivery_budget_seconds = max(0.05, float(delivery_budget_seconds))
+        if reconcile_interval_seconds is None:
+            raw_interval = os.environ.get("HALDEN_RECONCILE_INTERVAL_SECONDS", "").strip()
+            try:
+                reconcile_interval_seconds = (
+                    float(raw_interval) if raw_interval else DEFAULT_RECONCILE_INTERVAL_SECONDS
+                )
+            except ValueError:
+                reconcile_interval_seconds = DEFAULT_RECONCILE_INTERVAL_SECONDS
+        self.reconcile_interval_seconds = max(0.05, float(reconcile_interval_seconds))
+        if reconcile_budget_seconds is None:
+            raw_reconcile_budget = os.environ.get("HALDEN_RECONCILE_BUDGET_SECONDS", "").strip()
+            try:
+                reconcile_budget_seconds = (
+                    float(raw_reconcile_budget)
+                    if raw_reconcile_budget
+                    else DEFAULT_RECONCILE_BUDGET_SECONDS
+                )
+            except ValueError:
+                reconcile_budget_seconds = DEFAULT_RECONCILE_BUDGET_SECONDS
+        self.reconcile_budget_seconds = max(0.1, float(reconcile_budget_seconds))
         self._cap_cache: dict[tuple[str, str], str] = {}
         self._cap_lock = threading.Lock()
         self._bg_lock = threading.Lock()
         self._bg_keys: set[tuple[str, ...]] = set()
+        self._reconciler = DurableReconciler(
+            self._resolve_db_path,
+            product_id=self.product_id,
+            context_loader=self._reconcile_context,
+            interval=self.reconcile_interval_seconds,
+            item_budget_seconds=self.reconcile_budget_seconds,
+            clock=self._clock,
+            name="halden-product-reconciler",
+        )
+
+    def _resolve_db_path(self) -> str | None:
+        return self.db_path or resolve_db_path(None)
+
+    def start_background_reconciler(self) -> None:
+        if not self.enable_background_retry:
+            return
+        self._reconciler.start()
+
+    def stop_background_reconciler(self) -> None:
+        self._reconciler.stop()
+
+    def reconcile_once(self, *, max_items: int | None = None) -> int:
+        """Run one durable reconciliation pass (used by background thread/tests)."""
+        return self._reconciler.run_once(max_items=max_items)
 
     def _tools(
         self,
@@ -2760,13 +3382,52 @@ class HaldenRuntime:
             factory=self._factory,
         )
 
+    def _reconcile_context(self, product_id: str) -> HandlerContext | None:
+        db_path = self._resolve_db_path()
+        if not db_path or not Path(db_path).is_file():
+            return None
+        state = AppState(db_path)
+        if not state.available:
+            return None
+        pctx = state.get_product_context(
+            product_id,
+            self.order_id if product_id == self.product_id else None,
+            self.run_id if product_id == self.product_id else None,
+        )
+        if not pctx:
+            return None
+        if not self._is_halden_like(pctx):
+            return None
+        world = pctx.get("world") or {}
+        if not world.get("mcp_url") or not world.get("app_token"):
+            return None
+        if self._ensure_capability(world, budget_seconds=5.0) != "active":
+            return None
+        tools = self._tools(
+            str(world["mcp_url"]),
+            str(world["app_token"]),
+            timeout_seconds=5.0,
+            total_budget_seconds=8.0,
+            backoff=(0.5, 1.5, 2.0),
+        )
+        return _context_from_pctx(
+            state=state,
+            pctx=pctx,
+            world=world,
+            tools=tools,
+            env_version=self.version if product_id == self.product_id else "",
+            env_order_id=self.order_id if product_id == self.product_id else "",
+            factory=self._factory,
+            clock=self._clock,
+        )
+
     def _load_context(
         self,
         *,
         state: AppState | None = None,
         pctx: dict[str, Any] | None = None,
     ) -> HandlerContext | None:
-        db_path = self.db_path or resolve_db_path(None)
+        db_path = self._resolve_db_path()
         if not db_path or not Path(db_path).is_file():
             return None
         if state is None:
@@ -2789,20 +3450,13 @@ class HaldenRuntime:
             env_version=self.version,
             env_order_id=self.order_id,
             factory=self._factory,
+            clock=self._clock,
         )
 
     def _is_halden_like(self, pctx: dict[str, Any]) -> bool:
-        parts = [
-            str(pctx.get("client_name") or ""),
-            str(pctx.get("request_text") or ""),
-        ]
-        for change in pctx.get("change_orders") or []:
-            if isinstance(change, dict):
-                parts.append(str(change.get("request_text") or ""))
-        combined = " ".join(parts).lower()
-        return "halden" in combined
+        return _is_halden_like_pctx(pctx)
 
-    def _ensure_capability(self, world: dict[str, Any]) -> str:
+    def _ensure_capability(self, world: dict[str, Any], *, budget_seconds: float | None = None) -> str:
         mcp_url = str(world.get("mcp_url") or "")
         token = str(world.get("app_token") or "")
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
@@ -2811,15 +3465,19 @@ class HaldenRuntime:
             cached = self._cap_cache.get(cache_key)
         if cached is not None:
             return cached
+        probe_budget = 10.0 if budget_seconds is None else min(10.0, max(0.05, float(budget_seconds)))
         tools = self._tools(
             mcp_url,
             token,
-            timeout_seconds=12.0,
-            total_budget_seconds=25.0,
+            timeout_seconds=min(5.0, probe_budget),
+            total_budget_seconds=probe_budget,
             backoff=(0.5, 1.0),
         )
         try:
-            listed = _run_coro(tools.list_tools())
+            try:
+                listed = _run_coro(tools.list_tools(budget_seconds=probe_budget))
+            except TypeError:
+                listed = _run_coro(tools.list_tools())
         except Exception:
             # Transient transport errors, auth failures and malformed probe
             # responses must not permanently disable the handler; re-probe on
@@ -2835,9 +3493,111 @@ class HaldenRuntime:
             self._cap_cache[cache_key] = state_value
         return state_value
 
+    def _request_is_approval_like(self, request: dict[str, Any]) -> bool:
+        kind = str(request.get("kind") or "").strip().lower()
+        payload = _json_payload(request.get("payload"))
+        root_type = ""
+        if isinstance(payload, dict):
+            root_type = str(payload.get("type") or payload.get("event_type") or "").lower()
+        return (
+            ("approval" in kind and ("decid" in kind or "decision" in kind))
+            or root_type.startswith("approval.decided")
+            or kind.startswith("approval.decided")
+        )
+
+    def _request_is_ticket_like(self, request: dict[str, Any]) -> bool:
+        kind = str(request.get("kind") or "").strip().lower()
+        payload = _json_payload(request.get("payload"))
+        root_type = ""
+        if isinstance(payload, dict):
+            root_type = str(payload.get("type") or payload.get("event_type") or "").lower()
+        if self._request_is_approval_like(request):
+            return False
+        if "refund.settled" in kind or root_type.startswith("refund.settled"):
+            return False
+        return (
+            "ticket" in kind
+            or bool(_extract_ticket_id(request))
+            or "ticket" in root_type
+        )
+
+    def _persist_approval_transient_retry(
+        self,
+        state: AppState,
+        *,
+        pctx: dict[str, Any],
+        request: dict[str, Any],
+        request_id: str,
+        summary: str,
+    ) -> bool:
+        """Persist an approval.decided delivery so the reconciler can retry it."""
+        try:
+            payload = _json_payload(request.get("payload"))
+            info = _extract_approval_payload(payload)
+            approval_id = str(info.get("approval_id") or "")
+            decision = info.get("decision")
+            if not approval_id or not decision:
+                return False
+            event_id = _first_str(info.get("event_id"), request_id)
+            event_key = f"deliver:{_comp(self.product_id)}:{_comp(event_id)}"
+            order_id = str(pctx.get("origin_order_id") or self.order_id or "")
+            status, _row = state.claim_event(
+                event_key,
+                product_id=self.product_id,
+                order_id=order_id,
+                delivery_id=request_id,
+                event_type="approval.decided",
+            )
+            if status not in {"claimed", "busy"}:
+                return False
+            if status == "claimed":
+                state.complete_event(
+                    event_key,
+                    {
+                        "status": "deferred",
+                        "summary": summary,
+                        "retryable": True,
+                        "approval_id": approval_id,
+                        "decision": str(decision),
+                        "event_id": event_id,
+                        "by": str(info.get("by") or ""),
+                        "subject": str(info.get("subject") or ""),
+                    },
+                    state="retry",
+                )
+            return True
+        except Exception:
+            return False
+
+    def _fast_local_duplicate(self, state: AppState, request: dict[str, Any]) -> dict[str, Any] | None:
+        if not self._request_is_ticket_like(request):
+            return None
+        ticket_id = _extract_ticket_id(request)
+        if not ticket_id:
+            return None
+        run_id = self.run_id
+        if not run_id:
+            pctx = state.get_product_context(self.product_id, self.order_id, self.run_id)
+            run_id = str((pctx or {}).get("run_id") or "")
+        key = _ticket_claim_key(self.product_id, run_id, ticket_id)
+        existing = state.get_effect(key)
+        if existing is None or existing.get("status") != "done":
+            return None
+        resp = existing.get("response") if isinstance(existing.get("response"), Mapping) else {}
+        state_name = str(resp.get("state") or "")
+        if state_name == "awaiting_offer":
+            return None
+        if state_name == "approval_pending":
+            approval_id = _approval_id_for_ticket(existing)
+            approval = state.get_approval(approval_id) if approval_id else None
+            if approval is not None and _decision_from_approval(approval) is not None:
+                return None
+        return _duplicate_ticket_result(resp)
+
     def handle_delivery(self, request: dict[str, Any]) -> dict[str, Any]:
         kind = str(request.get("kind") or "unknown")
         request_id = str(request.get("request_id") or "unknown")
+        deadline = self._clock() + self.delivery_budget_seconds
         fallback = {
             "status": "handled",
             "summary": (
@@ -2846,7 +3606,7 @@ class HaldenRuntime:
             ),
         }
         try:
-            db_path = self.db_path or resolve_db_path(None)
+            db_path = self._resolve_db_path()
             if not db_path or not Path(db_path).is_file():
                 return fallback
             state = AppState(db_path)
@@ -2860,13 +3620,61 @@ class HaldenRuntime:
             world = pctx.get("world") or {}
             if not world.get("mcp_url") or not world.get("app_token"):
                 return fallback
-            capability = self._ensure_capability(world)
+            fast_duplicate = self._fast_local_duplicate(state, request)
+            if fast_duplicate is not None:
+                return {
+                    "status": str(fast_duplicate.get("status") or "handled"),
+                    "summary": str(fast_duplicate.get("summary") or "")[:2000],
+                }
+            remaining = max(0.0, deadline - self._clock())
+            if remaining <= 0.05:
+                ticket_id = _extract_ticket_id(request)
+                summary = "Delivery deadline reached; no unsafe action was taken."
+                if ticket_id:
+                    _ensure_ticket_retry_row(
+                        state,
+                        product_id=self.product_id,
+                        run_id=str(pctx.get("run_id") or self.run_id or ""),
+                        order_id=str(pctx.get("origin_order_id") or self.order_id or ""),
+                        ticket_id=ticket_id,
+                        request_id=request_id,
+                        kind=kind,
+                        virtual_now=request.get("virtual_now"),
+                    )
+                    self._schedule_retry(None, request, {"ticket_id": ticket_id, "retryable": True})
+                return {"status": "deferred", "summary": summary}
+            capability = self._ensure_capability(world, budget_seconds=min(10.0, max(0.05, remaining - 0.05)))
             if capability == "inactive":
                 return fallback
             if capability == "transient":
                 summary = "World services are temporarily unavailable; no action was taken. Please retry."
+                if self._request_is_approval_like(request):
+                    persisted = self._persist_approval_transient_retry(
+                        state,
+                        pctx=pctx,
+                        request=request,
+                        request_id=request_id,
+                        summary=summary,
+                    )
+                    if persisted:
+                        self._schedule_retry(
+                            None,
+                            request,
+                            {"status": "deferred", "summary": summary, "retryable": True},
+                        )
+                    return {"status": "deferred", "summary": summary}
                 ticket_id = _extract_ticket_id(request)
-                if ticket_id:
+                if ticket_id and self._request_is_ticket_like(request):
+                    _ensure_ticket_retry_row(
+                        state,
+                        product_id=self.product_id,
+                        run_id=str(pctx.get("run_id") or self.run_id or ""),
+                        order_id=str(pctx.get("origin_order_id") or self.order_id or ""),
+                        ticket_id=ticket_id,
+                        request_id=request_id,
+                        kind=kind,
+                        virtual_now=request.get("virtual_now"),
+                    )
                     retry_result = {
                         "status": "deferred",
                         "summary": summary,
@@ -2878,6 +3686,8 @@ class HaldenRuntime:
             ctx = self._load_context(state=state, pctx=pctx)
             if ctx is None:
                 return fallback
+            ctx.deadline = deadline
+            ctx.clock = self._clock
             result = self._dispatch_active(ctx, request)
             if result.get("retryable"):
                 self._schedule_retry(ctx, request, result)
@@ -2886,6 +3696,12 @@ class HaldenRuntime:
                 "summary": str(result.get("summary") or "")[:2000],
             }
         except Exception:
+            try:
+                if self.enable_background_retry:
+                    self.start_background_reconciler()
+                    self._reconciler.wake()
+            except Exception:
+                pass
             return {
                 "status": "deferred",
                 "summary": "Temporary problem while handling the delivery; no unsafe action was taken.",
@@ -2943,74 +3759,12 @@ class HaldenRuntime:
     ) -> None:
         if not self.enable_background_retry:
             return
-        ticket_id = str(result.get("ticket_id") or _extract_ticket_id(request) or "")
-        approval_id = str(result.get("approval_id") or "")
-        decision = str(result.get("decision") or "")
-        if ticket_id:
-            bg_key = ("ticket", self.product_id, ticket_id)
-            payload = {"ticket_id": ticket_id}
-            request_id = str(request.get("request_id") or "retry")
-            kind = str(request.get("kind") or "ticket.created")
-            virtual_now = request.get("virtual_now")
-
-            def attempt() -> bool:
-                retry_ctx = self._load_context()
-                if retry_ctx is None:
-                    return True
-                retry_request = {
-                    "request_id": request_id,
-                    "kind": kind,
-                    "virtual_now": virtual_now,
-                    "payload": payload,
-                }
-                try:
-                    res = self._dispatch_active(retry_ctx, retry_request)
-                except Exception:
-                    return True
-                return not res.get("retryable")
-
-            self._spawn_bg(bg_key, attempt)
-            return
-        if approval_id and decision in {"approved", "rejected"}:
-            bg_key = ("approval", self.product_id, approval_id, decision)
-
-            def attempt_approval() -> bool:
-                retry_ctx = self._load_context()
-                if retry_ctx is None:
-                    return True
-                try:
-                    meta = {"event_id": f"retry:{approval_id}", "type": "approval.decided"}
-                    res = process_approval_decision(
-                        retry_ctx, approval_id, decision, event_meta=meta, delivery_id=approval_id
-                    )
-                except Exception:
-                    return True
-                return not res.get("retryable")
-
-            self._spawn_bg(bg_key, attempt_approval)
-
-    def _spawn_bg(self, key: tuple[str, ...], attempt: Callable[[], bool]) -> None:
-        with self._bg_lock:
-            if key in self._bg_keys:
-                return
-            self._bg_keys.add(key)
-
-        def worker() -> None:
-            try:
-                for delay in (2.0, 5.0, 10.0):
-                    if delay > 0:
-                        time.sleep(delay)
-                    try:
-                        finished = attempt()
-                    except Exception:
-                        finished = False
-                    if finished:
-                        return
-            finally:
-                with self._bg_lock:
-                    self._bg_keys.discard(key)
-
-        threading.Thread(target=worker, daemon=True, name="halden-ticket-retry").start()
+        # Durable state (retry ticket effect, *_pending approval, retry event)
+        # is already persisted by the handler. Wake the daemon reconciler
+        # instead of a finite per-delivery thread; it keeps retrying for as
+        # long as the world is unavailable and exits once rows are terminal.
+        self.start_background_reconciler()
+        self._reconciler.wake()
 
 
 # --------------------------------------------------------------------------
@@ -3024,19 +3778,21 @@ def _context_for_webhook(
     state: AppState,
     *,
     tools: WorldTools | None = None,
+    budget_seconds: float = DEFAULT_WEBHOOK_BUDGET_SECONDS,
 ) -> HandlerContext | None:
     world = pctx.get("world") or {}
     if not world.get("mcp_url") or not world.get("app_token"):
         return None
+    budget = max(0.1, float(budget_seconds))
     if tools is None:
         tools = _build_tools(
             str(world["mcp_url"]),
             str(world["app_token"]),
-            timeout_seconds=3.0,
-            total_budget_seconds=8.0,
+            timeout_seconds=min(3.0, budget),
+            total_budget_seconds=min(8.0, budget),
             backoff=(0.3, 0.6),
         )
-    return _context_from_pctx(
+    ctx = _context_from_pctx(
         state=state,
         pctx=pctx,
         world=world,
@@ -3044,6 +3800,527 @@ def _context_for_webhook(
         env_version="",
         factory=None,
     )
+    ctx.deadline = ctx.clock() + budget
+    return ctx
+
+
+class DurableReconciler:
+    """Persistent, idempotent background retry loop for Halden effect state.
+
+    Scans the shared SQLite database for approvals stuck in a decided-pending
+    state, retry-state events, and ticket effects that are retry / stale
+    processing / approval_pending.  All actual work reuses the handler's stable
+    business keys and DB claims, so multiple processes/threads can run this
+    loop safely without duplicating money or messages.
+    """
+
+    def __init__(
+        self,
+        db_path_source: Callable[[], str | None] | str | None,
+        *,
+        product_id: str | None = None,
+        factory: Callable[..., WorldTools] | None = None,
+        context_loader: Callable[[str], HandlerContext | None] | None = None,
+        interval: float = DEFAULT_RECONCILE_INTERVAL_SECONDS,
+        item_budget_seconds: float = DEFAULT_RECONCILE_BUDGET_SECONDS,
+        max_items: int = 8,
+        clock: Callable[[], float] | None = None,
+        name: str = "halden-reconciler",
+    ) -> None:
+        if callable(db_path_source):
+            self._db_path_provider: Callable[[], str | None] = db_path_source
+        else:
+            fixed = str(db_path_source) if db_path_source else None
+            self._db_path_provider = lambda: fixed
+        self.product_id = product_id
+        self._factory = factory
+        self._context_loader = context_loader
+        self._interval = max(0.05, float(interval))
+        self._item_budget = max(0.1, float(item_budget_seconds))
+        self._max_items = max(1, int(max_items))
+        self._clock = clock or time.monotonic
+        self._name = name
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._thread_stop: threading.Event | None = None
+        self._wake = threading.Event()
+        self._tick_lock = threading.Lock()
+
+    # ------------------------------------------------------------ lifecycle
+
+    def is_alive(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            stop_event = threading.Event()
+            self._thread_stop = stop_event
+            self._wake.clear()
+            thread = threading.Thread(
+                target=self._loop, args=(stop_event,), daemon=True, name=self._name
+            )
+            self._thread = thread
+            thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            thread = self._thread
+            stop_event = self._thread_stop
+            if stop_event is not None:
+                stop_event.set()
+            self._wake.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        with self._lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+                self._thread_stop = None
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def _loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                self.run_once(stop_event=stop_event)
+            except Exception as exc:
+                logger.warning(
+                    "reconcile_loop_error",
+                    extra={"reconciler": self._name, "error_type": type(exc).__name__},
+                )
+            if stop_event.is_set():
+                break
+            self._wake.wait(self._interval)
+            self._wake.clear()
+
+    # --------------------------------------------------------------- context
+
+    def _db_path(self) -> str | None:
+        try:
+            value = self._db_path_provider()
+        except Exception:
+            return None
+        return str(value) if value else None
+
+    def _default_context(self, product_id: str) -> HandlerContext | None:
+        db_path = self._db_path()
+        if not db_path or not Path(db_path).is_file():
+            return None
+        state = AppState(db_path)
+        if not state.available:
+            return None
+        pctx = state.get_product_context(product_id)
+        if not pctx:
+            pctx = state.get_product_webhook_context(product_id)
+        if not pctx:
+            return None
+        if not _is_halden_like_pctx(pctx):
+            return None
+        world = pctx.get("world") or {}
+        if not world.get("mcp_url") or not world.get("app_token"):
+            alt = state.get_product_webhook_context(product_id)
+            if alt:
+                alt_world = alt.get("world") or {}
+                if alt_world.get("mcp_url") and alt_world.get("app_token"):
+                    pctx = alt
+                    world = alt_world
+        if not world.get("mcp_url") or not world.get("app_token"):
+            return None
+        if not _is_halden_like_pctx(pctx):
+            return None
+        tools = _build_tools(
+            str(world["mcp_url"]),
+            str(world["app_token"]),
+            timeout_seconds=5.0,
+            total_budget_seconds=8.0,
+            backoff=(0.5, 1.5, 2.0),
+            factory=self._factory,
+        )
+        try:
+            try:
+                listed = _run_coro(tools.list_tools(budget_seconds=5.0))
+            except TypeError:
+                listed = _run_coro(tools.list_tools())
+        except Exception:
+            return None
+        names = {
+            str(tool.get("name"))
+            for tool in listed
+            if isinstance(tool, dict) and tool.get("name")
+        }
+        if not REQUIRED_HALDEN_TOOLS <= names:
+            return None
+        return _context_from_pctx(
+            state=state,
+            pctx=pctx,
+            world=world,
+            tools=tools,
+            env_version="",
+            factory=self._factory,
+        )
+
+    def _context_for(self, product_id: str | None) -> HandlerContext | None:
+        pid = product_id or self.product_id
+        if not pid:
+            return None
+        if self._context_loader is not None:
+            ctx = self._context_loader(pid)
+        else:
+            ctx = self._default_context(pid)
+        if ctx is not None and not _context_is_halden(ctx):
+            ctx = None
+        if ctx is not None:
+            ctx.clock = self._clock if ctx.clock is None else ctx.clock
+            ctx.deadline = ctx.clock() + self._item_budget
+        return ctx
+
+    # ------------------------------------------------------------ work pass
+
+    def run_once(
+        self, *, max_items: int | None = None, stop_event: threading.Event | None = None
+    ) -> int:
+        db_path = self._db_path()
+        if not db_path or not Path(db_path).is_file():
+            return 0
+
+        def stopping() -> bool:
+            return stop_event is not None and stop_event.is_set()
+
+        if stopping():
+            return 0
+        with self._tick_lock:
+            state = AppState(db_path)
+            if not state.available:
+                return 0
+            limit = max(1, int(max_items if max_items is not None else self._max_items))
+            processed = 0
+            attempted_approvals: set[str] = set()
+            ctx_cache: dict[str, HandlerContext | None] = {}
+
+            def context_for(pid: str | None) -> HandlerContext | None:
+                key = pid or self.product_id or ""
+                if not key:
+                    return None
+                if key not in ctx_cache:
+                    ctx_cache[key] = self._context_for(key)
+                ctx = ctx_cache.get(key)
+                if ctx is not None:
+                    ctx.deadline = ctx.clock() + self._item_budget
+                return ctx
+
+            # 1. Approval decisions that were persisted pending after a
+            #    transient world failure (covers old run state approved_pending).
+            try:
+                approvals = state.list_reconcilable_approvals(
+                    product_id=self.product_id, limit=limit
+                )
+            except Exception:
+                approvals = []
+            for approval in approvals:
+                if processed >= limit or stopping():
+                    break
+                approval_id = str(approval.get("approval_id") or "")
+                decision = _decision_from_approval(approval)
+                if not approval_id or not decision or approval_id in attempted_approvals:
+                    continue
+                pid = str(approval.get("product_id") or self.product_id or "")
+                ctx = context_for(pid)
+                if ctx is None:
+                    continue
+                meta = _meta_for_approval_retry(approval, decision)
+                delivery_id = str(
+                    meta.get("webhook_id") or approval.get("delivery_id") or approval_id
+                )
+                attempted_approvals.add(approval_id)
+                try:
+                    result = process_approval_decision(
+                        ctx,
+                        approval_id,
+                        decision,
+                        event_meta=meta,
+                        delivery_id=delivery_id,
+                    )
+                except Exception:
+                    result = {
+                        "status": "deferred",
+                        "summary": f"Approval {approval_id} completion will retry.",
+                        "retryable": True,
+                    }
+                processed += 1
+                if not result.get("retryable"):
+                    try:
+                        state.complete_retry_events_for_approval(
+                            approval_id,
+                            _approval_event_result(result, approval_id, decision),
+                        )
+                    except Exception:
+                        pass
+
+            # 2. Durable retry events (including early approval webhooks that
+            #    arrived before the pending approval row was saved).
+            try:
+                events = state.list_retry_events(product_id=self.product_id, limit=limit)
+            except Exception:
+                events = []
+            for event in events:
+                if processed >= limit or stopping():
+                    break
+                event_id = str(event.get("event_id") or "")
+                outer = event.get("result") if isinstance(event.get("result"), Mapping) else {}
+                inner = outer.get("result") if isinstance(outer.get("result"), Mapping) else {}
+                approval_id = str(inner.get("approval_id") or outer.get("approval_id") or "")
+                decision = _normalize_decision(inner.get("decision") or outer.get("decision"))
+                if not event_id or not approval_id or not decision:
+                    continue
+                approval = state.get_approval(approval_id)
+                if approval is None:
+                    # The ticket handler has not saved the approval row yet;
+                    # keep the event retryable for a later pass.
+                    continue
+                pid = str(
+                    event.get("product_id")
+                    or approval.get("product_id")
+                    or self.product_id
+                    or ""
+                )
+                approval_status = str(approval.get("status") or "")
+                if approval_status in {"approved", "rejected"}:
+                    try:
+                        state.complete_event(
+                            event_id,
+                            {
+                                "status": "handled",
+                                "summary": (
+                                    f"Approval {approval_id} already {approval_status}; no repeat."
+                                ),
+                                "retryable": False,
+                                "approval_id": approval_id,
+                                "decision": decision,
+                                "duplicate": True,
+                            },
+                            state="done",
+                        )
+                    except Exception:
+                        pass
+                    processed += 1
+                    continue
+                if approval_id in attempted_approvals:
+                    continue
+                try:
+                    ev_status, _ev_row = state.claim_event(
+                        event_id,
+                        product_id=event.get("product_id"),
+                        order_id=event.get("order_id"),
+                        delivery_id=event.get("delivery_id"),
+                        event_type=event.get("event_type"),
+                    )
+                except Exception:
+                    continue
+                if ev_status != "claimed":
+                    continue
+                ctx = context_for(pid)
+                if ctx is None:
+                    try:
+                        state.complete_event(
+                            event_id,
+                            {
+                                "status": "deferred",
+                                "summary": f"Approval {approval_id} completion will retry.",
+                                "retryable": True,
+                                "approval_id": approval_id,
+                                "decision": decision,
+                            },
+                            state="retry",
+                        )
+                    except Exception:
+                        pass
+                    continue
+                fallback_meta = {
+                    "type": str(event.get("event_type") or "approval.decided"),
+                    "event_id": event_id,
+                }
+                meta = _meta_for_approval_retry(approval, decision, fallback=fallback_meta)
+                attempted_approvals.add(approval_id)
+                try:
+                    result = process_approval_decision(
+                        ctx,
+                        approval_id,
+                        decision,
+                        event_meta=meta,
+                        delivery_id=str(event.get("delivery_id") or approval_id),
+                    )
+                except Exception:
+                    result = {
+                        "status": "deferred",
+                        "summary": f"Approval {approval_id} completion will retry.",
+                        "retryable": True,
+                    }
+                processed += 1
+                try:
+                    state.complete_event(
+                        event_id,
+                        _approval_event_result(result, approval_id, decision),
+                        state="retry" if result.get("retryable") else "done",
+                    )
+                except Exception:
+                    pass
+                if not result.get("retryable"):
+                    try:
+                        state.complete_retry_events_for_approval(
+                            approval_id,
+                            _approval_event_result(result, approval_id, decision),
+                        )
+                    except Exception:
+                        pass
+
+            # 3. Ticket effects that still need continuation.
+            try:
+                effects = state.list_reconcilable_ticket_effects(
+                    product_id=self.product_id, limit=limit
+                )
+            except Exception:
+                effects = []
+            for effect in effects:
+                if processed >= limit or stopping():
+                    break
+                effect_key = str(effect.get("idempotency_key") or "")
+                if not effect_key:
+                    continue
+                req_json = effect.get("request") if isinstance(effect.get("request"), Mapping) else {}
+                resp_json = effect.get("response") if isinstance(effect.get("response"), Mapping) else {}
+                ticket_id = _ticket_id_for_effect(effect, effect_key)
+                if not ticket_id:
+                    continue
+                pid = str(effect.get("product_id") or self.product_id or "")
+                status = str(effect.get("status") or "")
+                if status == "done":
+                    if str(resp_json.get("state") or "") != "approval_pending":
+                        continue
+                    approval_id = _approval_id_for_ticket(effect)
+                    approval = state.get_approval(approval_id) if approval_id else None
+                    if approval is None:
+                        continue
+                    decision = _decision_from_approval(approval)
+                    if not decision:
+                        continue
+                    ctx = context_for(pid)
+                    if ctx is None:
+                        continue
+                    approval_status = str(approval.get("status") or "")
+                    if approval_status in {"approved", "rejected"}:
+                        _repair_ticket_effect_from_approval(
+                            ctx, effect_key, approval, decision, ticket_id
+                        )
+                        processed += 1
+                        continue
+                    if approval_status in {"approved_processing", "rejected_processing"}:
+                        # Active claim by another worker; the approvals pass
+                        # handles stale processing claims once they expire.
+                        continue
+                    if approval_id in attempted_approvals:
+                        continue
+                    meta = _meta_for_approval_retry(approval, decision)
+                    attempted_approvals.add(approval_id)
+                    try:
+                        result = process_approval_decision(
+                            ctx,
+                            approval_id,
+                            decision,
+                            event_meta=meta,
+                            delivery_id=str(
+                                req_json.get("request_id")
+                                or effect.get("delivery_id")
+                                or approval_id
+                            ),
+                        )
+                    except Exception:
+                        result = {"retryable": True}
+                    processed += 1
+                    if not result.get("retryable"):
+                        try:
+                            state.complete_retry_events_for_approval(
+                                approval_id,
+                                _approval_event_result(result, approval_id, decision),
+                            )
+                        except Exception:
+                            pass
+                    continue
+
+                ctx = context_for(pid)
+                if ctx is None:
+                    continue
+                request = {
+                    "product_id": pid,
+                    "request_id": _first_str(
+                        req_json.get("request_id"),
+                        effect.get("delivery_id"),
+                        f"reconcile-{ticket_id}",
+                    ),
+                    "kind": str(req_json.get("kind") or "ticket.created"),
+                    "virtual_now": req_json.get("virtual_now"),
+                    "payload": {"ticket_id": ticket_id},
+                }
+                try:
+                    _handle_ticket(ctx, request)
+                except Exception:
+                    pass
+                processed += 1
+
+            return processed
+
+
+_GLOBAL_RECONCILERS: dict[str, DurableReconciler] = {}
+_GLOBAL_RECONCILERS_LOCK = threading.Lock()
+
+
+def _global_reconciler_key(db_path: str) -> str:
+    return str(Path(db_path).expanduser())
+
+
+def start_global_reconciler(
+    db_path: str | Path,
+    *,
+    interval: float | None = None,
+    factory: Callable[..., WorldTools] | None = None,
+) -> DurableReconciler | None:
+    if not db_path:
+        return None
+    key = _global_reconciler_key(str(db_path))
+    with _GLOBAL_RECONCILERS_LOCK:
+        existing = _GLOBAL_RECONCILERS.get(key)
+        if existing is not None and existing.is_alive():
+            return existing
+        rec_interval = interval
+        if rec_interval is None:
+            raw = os.environ.get("HALDEN_RECONCILE_INTERVAL_SECONDS", "").strip()
+            try:
+                rec_interval = float(raw) if raw else DEFAULT_RECONCILE_INTERVAL_SECONDS
+            except ValueError:
+                rec_interval = DEFAULT_RECONCILE_INTERVAL_SECONDS
+        reconciler = DurableReconciler(
+            key,
+            product_id=None,
+            factory=factory,
+            interval=rec_interval,
+            item_budget_seconds=DEFAULT_RECONCILE_BUDGET_SECONDS,
+            name="halden-global-reconciler",
+        )
+        _GLOBAL_RECONCILERS[key] = reconciler
+        reconciler.start()
+        return reconciler
+
+
+def stop_global_reconciler(db_path: str | Path, *, timeout: float = 2.0) -> None:
+    if not db_path:
+        return
+    key = _global_reconciler_key(str(db_path))
+    with _GLOBAL_RECONCILERS_LOCK:
+        reconciler = _GLOBAL_RECONCILERS.pop(key, None)
+    if reconciler is not None:
+        reconciler.stop(timeout=timeout)
 
 
 def _schedule_webhook_retry(
@@ -3055,43 +4332,12 @@ def _schedule_webhook_retry(
 ) -> None:
     if not ENABLE_BACKGROUND_RETRY:
         return
-    key = (product_id, approval_id, decision)
-    with _BG_LOCK:
-        if key in _WEBHOOK_BG_KEYS:
-            return
-        _WEBHOOK_BG_KEYS.add(key)
-
-    def worker() -> None:
-        try:
-            for delay in (2.0, 5.0, 10.0):
-                if delay > 0:
-                    time.sleep(delay)
-                try:
-                    state = AppState(db_path)
-                    if not state.available:
-                        continue
-                    pctx = state.get_product_webhook_context(product_id)
-                    if not pctx:
-                        continue
-                    ctx = _context_for_webhook(db_path, product_id, pctx, state)
-                    if ctx is None:
-                        continue
-                    result = process_approval_decision(
-                        ctx,
-                        approval_id,
-                        decision,
-                        event_meta=event_meta,
-                        delivery_id=str(event_meta.get("webhook_id") or approval_id),
-                    )
-                    if not result.get("retryable"):
-                        return
-                except Exception:
-                    continue
-        finally:
-            with _BG_LOCK:
-                _WEBHOOK_BG_KEYS.discard(key)
-
-    threading.Thread(target=worker, daemon=True, name="halden-webhook-retry").start()
+    # Persistable state is already in approvals/events; start (or wake) the
+    # durable daemon reconciler instead of a finite retry thread.  The DB
+    # approval/event claims serialise duplicate webhook deliveries/retries.
+    reconciler = start_global_reconciler(db_path)
+    if reconciler is not None:
+        reconciler.wake()
 
 
 def handle_inbound_webhook(
@@ -3280,6 +4526,8 @@ def handle_inbound_webhook(
                         "status": "deferred",
                         "summary": "processing error; safe no-op",
                         "retryable": True,
+                        "approval_id": approval_id,
+                        "decision": decision_value,
                     },
                     state="retry",
                 )

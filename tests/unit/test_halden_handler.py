@@ -4,8 +4,9 @@ import base64
 import copy
 import json
 import sqlite3
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1840,3 +1841,683 @@ def test_worker_tools_normalises_direct_and_error_envelopes():
         assert len(fake.calls_named("payments_label")) == 3  # 1 prior + first failure + 1 retry (backoff len 1)
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------
+# durable reconciliation, replay and deadline budget regressions
+
+
+def _wire_webhook_fake(monkeypatch, fake: FakeWorld) -> None:
+    monkeypatch.setattr(
+        delivery_handler,
+        "WORLD_TOOLS_FACTORY",
+        lambda url, token, **kw: WorldTools(
+            url,
+            token,
+            transport=fake.transport,
+            backoff=(0.0, 0.0, 0.0),
+            sleep_func=_noop_sleep,
+            total_budget_seconds=1000.0,
+            clock=lambda: 0.0,
+        ),
+    )
+
+
+def test_approval_reconciler_survives_long_outage_and_completes_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_handler, "ENABLE_BACKGROUND_RETRY", False)
+    fake = FakeWorld()
+    fake.add_order("ORD-102", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-102", "ORD-102", "Two-person tent, unused, delivered Nov 28, wants a refund.")
+    db = make_db(tmp_path)
+    runtime = make_runtime(db, fake)
+    first = deliver_ticket(runtime, request_id="req-e2", ticket_id="TK-102")
+    assert first["status"] == "deferred" and "ap-1" in first["summary"]
+    state = AppState(db)
+    assert state.get_approval("ap-1")["status"] == "pending"  # type: ignore[index]
+
+    _wire_webhook_fake(monkeypatch, fake)
+    body = approval_body("ap-1", "approved")
+    # Label succeeds, refund is temporarily unavailable for a prolonged outage.
+    fake.fail_always["payments_refund"] = "mcp_503"
+    status, payload = webhook_call(db, body=body, webhook_id="msg-outage-1")
+    assert status == 200 and payload["status"] == "deferred"
+    assert state.get_approval("ap-1")["status"] == "approved_pending"  # type: ignore[index]
+    event_key = "webhook:halden-prod:msg-outage-1"
+    event = state.get_event(event_key)
+    assert event is not None and event["result"]["state"] == "retry"
+    assert len(fake.labels) == 1 and fake.refunds == {}
+    label_world_calls = len(fake.calls_named("payments_label"))
+    assert label_world_calls == 1
+    refund_effect_key = "halden-prod:run-1:TK-102:L1:refund"
+    refund_effect = state.get_effect(refund_effect_key)
+    assert refund_effect is not None and refund_effect["status"] == "retry"
+    refund_calls = fake.calls_named("payments_refund")
+    assert refund_calls and all(c["idempotency_key"] == refund_effect_key for c in refund_calls)
+    assert len(fake.status_events) == 0 and len(fake.replies) == 0
+
+    # More retry rounds than the old finite (2s, 5s, 10s) background retry.
+    for _ in range(5):
+        runtime.reconcile_once()
+        state = AppState(db)
+        assert state.get_approval("ap-1")["status"] == "approved_pending"  # type: ignore[index]
+        assert state.get_event(event_key)["result"]["state"] == "retry"  # type: ignore[index]
+        assert fake.refunds == {}
+        assert len(fake.calls_named("payments_label")) == 1
+
+    # World recovers: the durable reconciler completes everything exactly once.
+    del fake.fail_always["payments_refund"]
+    processed = runtime.reconcile_once()
+    assert processed >= 1
+    state = AppState(db)
+    approval = state.get_approval("ap-1")
+    assert approval is not None and approval["status"] == "approved"
+    event = state.get_event(event_key)
+    assert event is not None and event["result"]["state"] == "done"
+    assert "Refunded $412.00" in event["result"]["result"]["summary"]
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-102")
+    assert ticket_effect is not None and ticket_effect["status"] == "done"
+    assert ticket_effect["response"]["status"] == "handled"
+    assert ticket_effect["response"]["state"] == "completed"
+    assert "Refunded $412.00" in ticket_effect["response"]["summary"]
+    assert len(fake.labels) == 1 and len(fake.calls_named("payments_label")) == 1
+    assert len(fake.refunds) == 1 and fake.line_refund_total("ORD-102", "L1") == 41200
+    refunder_keys = {c["idempotency_key"] for c in fake.calls_named("payments_refund")}
+    assert refunder_keys == {refund_effect_key}
+    assert len(fake.replies) == 1 and "$412.00" in fake.replies[0]["text"]
+    assert len(fake.status_events) == 1 and fake.status_events[0]["status"] == "solved"
+    assert fake.ticket_status["TK-102"] == "solved"
+    assert state.get_effect(refund_effect_key)["status"] == "done"  # type: ignore[index]
+
+    calls_after_done = len(fake.calls)
+    runtime.reconcile_once()
+    assert len(fake.calls) == calls_after_done
+
+    # Duplicate webhook (same id and a fresh id) is a pure no-op.
+    status, payload = webhook_call(db, body=body, webhook_id="msg-outage-1")
+    assert status == 200 and payload["status"] == "handled"
+    status, payload = webhook_call(db, body=body, webhook_id="msg-outage-2")
+    assert status == 200 and payload["status"] == "handled"
+    assert "already approved" in payload["summary"].lower()
+    assert len(fake.refunds) == 1 and len(fake.labels) == 1 and len(fake.replies) == 1
+    assert len(fake.status_events) == 1
+    assert len(fake.calls) == calls_after_done
+
+    # Replaying the ticket delivery after completion is a fast local no-op.
+    replay = deliver_ticket(runtime, request_id="again-TK-102", ticket_id="TK-102")
+    assert replay["status"] == "handled"
+    assert "already handled once" in replay["summary"] and "$412.00" in replay["summary"]
+    assert len(fake.calls) == calls_after_done
+    assert len(fake.refunds) == 1 and len(fake.labels) == 1
+
+
+def test_replay_ticket_resumes_approved_pending_approval_and_event(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_handler, "ENABLE_BACKGROUND_RETRY", False)
+    fake = FakeWorld()
+    fake.add_order("ORD-112", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-112", "ORD-112", "Unused tent, want a refund")
+    db = make_db(tmp_path)
+    runtime = make_runtime(db, fake)
+    assert deliver_ticket(runtime, request_id="req-112", ticket_id="TK-112")["status"] == "deferred"
+
+    _wire_webhook_fake(monkeypatch, fake)
+    body = approval_body("ap-1", "approved")
+    fake.fail_always["payments_refund"] = "mcp_503"
+    status, payload = webhook_call(db, body=body, webhook_id="msg-replay-1")
+    assert status == 200 and payload["status"] == "deferred"
+    state = AppState(db)
+    assert state.get_approval("ap-1")["status"] == "approved_pending"  # type: ignore[index]
+    event_key = "webhook:halden-prod:msg-replay-1"
+    assert state.get_event(event_key)["result"]["state"] == "retry"  # type: ignore[index]
+    assert len(fake.labels) == 1
+
+    # World recovers and a duplicate ticket delivery re-drives the pending
+    # approval completion instead of returning a stale deferred summary.
+    del fake.fail_always["payments_refund"]
+    replay = deliver_ticket(runtime, request_id="again-TK-112", ticket_id="TK-112")
+    assert replay["status"] == "handled"
+    assert "Refunded $412.00" in replay["summary"]
+    state = AppState(db)
+    assert state.get_approval("ap-1")["status"] == "approved"  # type: ignore[index]
+    assert state.get_event(event_key)["result"]["state"] == "done"  # type: ignore[index]
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-112")
+    assert ticket_effect is not None and ticket_effect["response"]["status"] == "handled"
+    assert len(fake.refunds) == 1 and len(fake.labels) == 1
+    assert len(fake.replies) == 1 and len(fake.status_events) == 1
+    calls_done = len(fake.calls)
+
+    status, payload = webhook_call(db, body=body, webhook_id="msg-replay-2")
+    assert status == 200 and payload["status"] == "handled"
+    assert len(fake.calls) == calls_done
+    assert len(fake.refunds) == 1
+
+
+def test_rejected_approval_reconciles_without_any_money_move(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_handler, "ENABLE_BACKGROUND_RETRY", False)
+    fake = FakeWorld()
+    fake.add_order("ORD-212", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-212", "ORD-212", "Unused tent, want a refund")
+    db = make_db(tmp_path)
+    runtime = make_runtime(db, fake)
+    assert deliver_ticket(runtime, request_id="req-212", ticket_id="TK-212")["status"] == "deferred"
+
+    _wire_webhook_fake(monkeypatch, fake)
+    fake.fail_always["helpdesk_set_status"] = "mcp_503"
+    body = approval_body("ap-1", "rejected", by="Tomás")
+    status, payload = webhook_call(db, body=body, webhook_id="msg-reject-outage")
+    assert status == 200 and payload["status"] == "deferred"
+    state = AppState(db)
+    assert state.get_approval("ap-1")["status"] == "rejected_pending"  # type: ignore[index]
+    assert fake.refunds == {} and fake.labels == {} and fake.credits == {}
+    note_calls = len(fake.calls_named("helpdesk_note"))
+    reply_calls = len(fake.calls_named("helpdesk_reply"))
+    assert note_calls >= 1 and reply_calls >= 1
+
+    for _ in range(4):
+        runtime.reconcile_once()
+        assert AppState(db).get_approval("ap-1")["status"] == "rejected_pending"  # type: ignore[index]
+        assert fake.refunds == {} and fake.labels == {} and fake.credits == {}
+
+    del fake.fail_always["helpdesk_set_status"]
+    runtime.reconcile_once()
+    state = AppState(db)
+    assert state.get_approval("ap-1")["status"] == "rejected"  # type: ignore[index]
+    event = state.get_event("webhook:halden-prod:msg-reject-outage")
+    assert event is not None and event["result"]["state"] == "done"
+    assert fake.ticket_status["TK-212"] == "with_person"
+    assert fake.refunds == {} and fake.labels == {} and fake.credits == {}
+    # Note and reply existed once locally and were not re-sent during retries.
+    assert len([n for n in fake.notes if "rejected" in n["text"].lower()]) == 1
+    assert len(fake.replies) == 1
+    assert len(fake.calls_named("helpdesk_note")) == note_calls
+    assert len(fake.calls_named("helpdesk_reply")) == reply_calls
+    assert len(fake.status_events) == 1
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-212")
+    assert ticket_effect is not None and ticket_effect["response"]["state"] == "with_person"
+
+
+class _GatedTransport:
+    """Delegate to FakeWorld but block one tool until released (no sleeps)."""
+
+    def __init__(self, fake: FakeWorld, block_tool: str | None) -> None:
+        self.fake = fake
+        self.block_tool = block_tool
+        self.blocked_calls = 0
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        if self.block_tool is not None and name == self.block_tool:
+            self.blocked_calls += 1
+            import asyncio
+
+            await asyncio.Event().wait()
+        return await self.fake.transport.call_tool(name, arguments)
+
+    async def list_tools(self) -> Any:
+        return await self.fake.transport.list_tools()
+
+
+def _gated_runtime(db: Path, transport: _GatedTransport, *, budget: float) -> HaldenRuntime:
+    def factory(mcp_url: str, token: str, **kwargs: Any) -> WorldTools:
+        return WorldTools(
+            mcp_url,
+            token,
+            transport=transport,
+            backoff=(0.0,),
+            sleep_func=_noop_sleep,
+            timeout_seconds=5.0,
+            total_budget_seconds=5.0,
+            clock=time.monotonic,
+        )
+
+    return HaldenRuntime(
+        product_id="halden-prod",
+        version="1.0.0",
+        run_id="run-1",
+        order_id="order-1",
+        db_path=db,
+        world_tools_factory=factory,
+        enable_background_retry=False,
+        delivery_budget_seconds=budget,
+    )
+
+
+def test_delivery_deadline_defers_mid_plan_and_background_completes_once(tmp_path):
+    fake = FakeWorld()
+    fake.add_order("ORD-301", delivered_on="2026-12-01", lines={"L1": item_line(paid=18000, name="Rain jacket")})
+    fake.add_ticket("TK-301", "ORD-301", "Rain jacket too big, tags on")
+    db = make_db(tmp_path)
+    transport = _GatedTransport(fake, "payments_refund")
+    runtime = _gated_runtime(db, transport, budget=0.2)
+
+    started = time.monotonic()
+    result = deliver_ticket(runtime, request_id="req-deadline-1", ticket_id="TK-301")
+    elapsed = time.monotonic() - started
+    assert result["status"] == "deferred"
+    assert elapsed < 1.5  # tiny real budget; well below the 50s/60s limits
+    assert transport.blocked_calls == 1
+    state = AppState(db)
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-301")
+    assert ticket_effect is not None and ticket_effect["status"] == "retry"
+    assert state.get_effect("halden-prod:run-1:TK-301:L1:label")["status"] == "done"  # type: ignore[index]
+    assert state.get_effect("halden-prod:run-1:TK-301:L1:refund")["status"] == "retry"  # type: ignore[index]
+    assert len(fake.labels) == 1 and fake.refunds == {}
+
+    # World recovers; durable continuation finishes without re-reading ticket/label.
+    transport.block_tool = None
+    helpdesk_reads_before = len(fake.calls_named("helpdesk_get_ticket"))
+    label_calls_before = len(fake.calls_named("payments_label"))
+    processed = runtime.reconcile_once()
+    assert processed >= 1
+    state = AppState(db)
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-301")
+    assert ticket_effect is not None and ticket_effect["status"] == "done"
+    assert ticket_effect["response"]["status"] == "handled"
+    assert ticket_effect["response"]["state"] == "completed"
+    assert "$172.00" in ticket_effect["response"]["summary"]
+    assert len(fake.calls_named("helpdesk_get_ticket")) == helpdesk_reads_before
+    assert len(fake.calls_named("payments_label")) == label_calls_before == 1
+    assert len(fake.refunds) == 1 and fake.line_refund_total("ORD-301", "L1") == 17200
+    assert len(fake.replies) == 1 and len(fake.status_events) == 1
+    assert fake.ticket_status["TK-301"] == "solved"
+
+    calls_done = len(fake.calls)
+    runtime.reconcile_once()
+    replay = deliver_ticket(runtime, request_id="again-TK-301", ticket_id="TK-301")
+    assert replay["status"] == "handled" and "already handled once" in replay["summary"]
+    assert len(fake.calls) == calls_done and len(fake.refunds) == 1
+
+
+def test_delivery_deadline_during_initial_read_persists_retry_and_recovers(tmp_path):
+    fake = FakeWorld()
+    fake.add_order("ORD-302", delivered_on="2026-12-01", lines={"L1": item_line(paid=18000, name="Rain jacket")})
+    fake.add_ticket("TK-302", "ORD-302", "Rain jacket too big, tags on")
+    db = make_db(tmp_path)
+    transport = _GatedTransport(fake, "helpdesk_get_ticket")
+    runtime = _gated_runtime(db, transport, budget=0.15)
+
+    started = time.monotonic()
+    result = deliver_ticket(runtime, request_id="req-deadline-read", ticket_id="TK-302")
+    elapsed = time.monotonic() - started
+    assert result["status"] == "deferred"
+    assert elapsed < 1.5
+    state = AppState(db)
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-302")
+    assert ticket_effect is not None and ticket_effect["status"] == "retry"
+    assert fake.refunds == {} and fake.labels == {}
+
+    transport.block_tool = None
+    runtime.reconcile_once()
+    state = AppState(db)
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-302")
+    assert ticket_effect is not None and ticket_effect["status"] == "done"
+    assert ticket_effect["response"]["status"] == "handled"
+    assert len(fake.labels) == 1 and len(fake.refunds) == 1
+    assert len(fake.replies) == 1 and len(fake.status_events) == 1
+    assert fake.ticket_status["TK-302"] == "solved"
+
+
+def test_background_reconciler_thread_finishes_deferred_ticket_and_stops(tmp_path):
+    fake = FakeWorld()
+    fake.add_order("ORD-303", delivered_on="2026-12-01", lines={"L1": item_line(paid=18000, name="Rain jacket")})
+    fake.add_ticket("TK-303", "ORD-303", "Rain jacket too big, tags on")
+    db = make_db(tmp_path)
+    fake.fail_always["payments_refund"] = "mcp_503"
+    runtime = make_runtime(db, fake, enable_background_retry=True)
+    runtime.reconcile_interval_seconds = 0.05
+    runtime._reconciler._interval = 0.05
+    runtime.reconcile_budget_seconds = 5.0
+    runtime._reconciler._item_budget = 5.0
+    runtime.start_background_reconciler()
+    try:
+        result = deliver_ticket(runtime, request_id="req-bg-1", ticket_id="TK-303")
+        assert result["status"] == "deferred"
+        assert AppState(db).get_effect("ticket:halden-prod:run-1:TK-303")["status"] == "retry"  # type: ignore[index]
+        time.sleep(0.15)
+        assert AppState(db).get_effect("ticket:halden-prod:run-1:TK-303")["status"] == "retry"  # type: ignore[index]
+        del fake.fail_always["payments_refund"]
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            effect = AppState(db).get_effect("ticket:halden-prod:run-1:TK-303")
+            if effect is not None and effect["status"] == "done":
+                break
+            time.sleep(0.05)
+        effect = AppState(db).get_effect("ticket:halden-prod:run-1:TK-303")
+        assert effect is not None and effect["status"] == "done"
+        assert effect["response"]["state"] == "completed"
+        assert len(fake.refunds) == 1 and len(fake.labels) == 1
+        assert len(fake.replies) == 1 and len(fake.status_events) == 1
+    finally:
+        runtime.stop_background_reconciler()
+
+
+# --------------------------------------------------------------------------
+# review reliability regressions: stale events, reconciler guards/lifecycle
+
+
+def _make_old_event(db_path: Path, event_id: str, seconds: int = 120) -> None:
+    old = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(
+        timespec="milliseconds"
+    )
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE events SET processed_at = ? WHERE event_id = ?", (old, event_id))
+    conn.commit()
+    conn.close()
+
+
+def test_list_retry_events_includes_only_stale_processing_and_retry(tmp_path):
+    db = make_db(tmp_path)
+    state = AppState(db)
+    state.claim_event("fresh-processing", product_id="halden-prod", event_type="approval.decided")
+    state.claim_event("stale-processing", product_id="halden-prod", event_type="approval.decided")
+    state.complete_event(
+        "stale-processing",
+        {"approval_id": "ap-1", "decision": "approved", "retryable": True},
+        state="retry",
+    )
+    status, _row = state.claim_event(
+        "stale-processing", product_id="halden-prod", event_type="approval.decided"
+    )
+    assert status == "claimed"
+    state.claim_event("retry-event", product_id="halden-prod", event_type="approval.decided")
+    state.complete_event(
+        "retry-event",
+        {"approval_id": "ap-2", "decision": "rejected", "retryable": True},
+        state="retry",
+    )
+    _make_old_event(db, "stale-processing", 120)
+
+    events = state.list_retry_events(product_id="halden-prod", stale_seconds=45.0)
+    ids = [event["event_id"] for event in events]
+    assert "stale-processing" in ids
+    assert "retry-event" in ids
+    assert "fresh-processing" not in ids
+    stale = next(event for event in events if event["event_id"] == "stale-processing")
+    assert stale["result"]["state"] == "processing"
+    # Reclaiming a retry event preserves the approval metadata during processing.
+    assert stale["result"]["approval_id"] == "ap-1"
+    assert stale["result"]["decision"] == "approved"
+
+
+def test_reconciler_recovers_stale_processing_event_after_crash(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_handler, "ENABLE_BACKGROUND_RETRY", False)
+    fake = FakeWorld()
+    fake.add_order("ORD-402", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-402", "ORD-402", "Unused tent, want a refund")
+    db = make_db(tmp_path)
+    runtime = make_runtime(db, fake)
+    first = deliver_ticket(runtime, request_id="req-402", ticket_id="TK-402")
+    assert first["status"] == "deferred"
+
+    state = AppState(db)
+    event_key = "deliver:halden-prod:req-crash-processing"
+    state.claim_event(
+        event_key,
+        product_id="halden-prod",
+        order_id="order-1",
+        delivery_id="req-crash-processing",
+        event_type="approval.decided",
+    )
+    state.complete_event(
+        event_key,
+        {
+            "status": "deferred",
+            "summary": "temporary",
+            "retryable": True,
+            "approval_id": "ap-1",
+            "decision": "approved",
+        },
+        state="retry",
+    )
+    # Simulate the reconciler claiming the retry event (retry -> processing)
+    # and then crashing before complete_event runs.
+    status, row = state.claim_event(
+        event_key,
+        product_id="halden-prod",
+        order_id="order-1",
+        delivery_id="req-crash-processing",
+        event_type="approval.decided",
+    )
+    assert status == "claimed" and row is not None
+    assert row["result"]["state"] == "processing"
+    assert row["result"]["approval_id"] == "ap-1"
+    _make_old_event(db, event_key, 120)
+
+    processed = runtime.reconcile_once()
+    assert processed >= 1
+    state = AppState(db)
+    approval = state.get_approval("ap-1")
+    assert approval is not None and approval["status"] == "approved"
+    event = state.get_event(event_key)
+    assert event is not None and event["result"]["state"] == "done"
+    assert len(fake.refunds) == 1 and fake.line_refund_total("ORD-402", "L1") == 41200
+    assert len(fake.replies) == 1
+
+
+def test_reconciler_same_approval_attempted_once_per_tick(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_handler, "ENABLE_BACKGROUND_RETRY", False)
+    fake = FakeWorld()
+    fake.add_order("ORD-403", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-403", "ORD-403", "Unused tent, want a refund")
+    db = make_db(tmp_path)
+    runtime = make_runtime(db, fake)
+    first = deliver_ticket(runtime, request_id="req-403", ticket_id="TK-403")
+    assert first["status"] == "deferred"
+
+    state = AppState(db)
+    status, _row = state.claim_approval_decision("ap-1", "approved")
+    assert status == "claimed"
+    state.fail_approval_decision("ap-1", "approved", {"code": "transient"})
+    assert state.get_approval("ap-1")["status"] == "approved_pending"  # type: ignore[index]
+    event_key = "deliver:halden-prod:req-403-event"
+    state.claim_event(
+        event_key,
+        product_id="halden-prod",
+        order_id="order-1",
+        event_type="approval.decided",
+    )
+    state.complete_event(
+        event_key,
+        {
+            "status": "deferred",
+            "retryable": True,
+            "approval_id": "ap-1",
+            "decision": "approved",
+        },
+        state="retry",
+    )
+    ticket_effect = state.get_effect("ticket:halden-prod:run-1:TK-403")
+    assert ticket_effect is not None
+    assert ticket_effect["status"] == "done"
+    assert ticket_effect["response"]["state"] == "approval_pending"
+
+    calls: list[str] = []
+
+    def fake_process(ctx, approval_id, decision, **kwargs):
+        calls.append(approval_id)
+        return {
+            "status": "deferred",
+            "summary": "temporarily unavailable",
+            "retryable": True,
+            "approval_id": approval_id,
+            "decision": decision,
+        }
+
+    monkeypatch.setattr(delivery_handler, "process_approval_decision", fake_process)
+    processed = runtime.reconcile_once()
+    assert processed == 1
+    assert calls == ["ap-1"]
+    # The retry event and ticket effect stay pending for the next tick.
+    state = AppState(db)
+    assert state.get_event(event_key)["result"]["state"] == "retry"  # type: ignore[index]
+    assert state.get_approval("ap-1")["status"] == "approved_pending"  # type: ignore[index]
+
+    runtime.reconcile_once()
+    assert calls == ["ap-1", "ap-1"]
+
+
+def test_capability_transient_approval_delivery_persists_retry_event(tmp_path, monkeypatch):
+    monkeypatch.setattr(delivery_handler, "ENABLE_BACKGROUND_RETRY", False)
+    fake = FakeWorld()
+    fake.add_order("ORD-404", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-404", "ORD-404", "Unused tent, want a refund")
+    db = make_db(tmp_path)
+    runtime = make_runtime(db, fake)
+    first = deliver_ticket(runtime, request_id="req-404", ticket_id="TK-404")
+    assert first["status"] == "deferred"
+
+    # Fresh runtime: the capability probe is transient while the approval
+    # decision arrives via /deliver.
+    runtime2 = make_runtime(db, fake)
+    fake.list_tools_error = WorldToolError("503 Service Unavailable")
+    result = runtime2.handle_delivery(
+        {
+            "product_id": "halden-prod",
+            "request_id": "req-approval-transient",
+            "kind": "approval.decided",
+            "virtual_now": "2026-12-14T15:00:00Z",
+            "payload": {
+                "type": "approval.decided",
+                "data": {
+                    "approval_id": "ap-1",
+                    "decision": "approved",
+                    "by": "Rosa Mendes",
+                },
+            },
+        }
+    )
+    assert result["status"] == "deferred"
+    state = AppState(db)
+    event_key = "deliver:halden-prod:req-approval-transient"
+    event = state.get_event(event_key)
+    assert event is not None and event["result"]["state"] == "retry"
+    assert event["result"]["result"]["approval_id"] == "ap-1"
+    assert event["result"]["result"]["decision"] == "approved"
+    assert state.get_approval("ap-1")["status"] == "pending"  # type: ignore[index]
+    assert fake.refunds == {}
+
+    fake.list_tools_error = None
+    processed = runtime2.reconcile_once()
+    assert processed >= 1
+    state = AppState(db)
+    assert state.get_approval("ap-1")["status"] == "approved"  # type: ignore[index]
+    assert state.get_event(event_key)["result"]["state"] == "done"  # type: ignore[index]
+    assert len(fake.refunds) == 1 and fake.line_refund_total("ORD-404", "L1") == 41200
+    assert len(fake.replies) == 1
+
+
+def test_reconciler_ignores_non_halden_workspace_stale_rows(tmp_path):
+    fake = FakeWorld()
+    fake.add_order("ORD-405", delivered_on="2026-11-28", lines={"L1": item_line(paid=42000, name="Tent")})
+    fake.add_ticket("TK-405", "ORD-405", "Unused tent, want a refund")
+    db = make_db(
+        tmp_path,
+        product_id="local-prod",
+        client_name="Local Test",
+        request_text="Local test workspace",
+        order_id="local-order",
+    )
+    state = AppState(db)
+    state.claim_effect(
+        "ticket:local-prod:run-1:TK-405",
+        product_id="local-prod",
+        run_id="run-1",
+        order_id="local-order",
+        delivery_id="req-local",
+        operation="ticket",
+        request_data={"ticket_id": "TK-405"},
+        stale_seconds=0.0,
+    )
+    state.fail_effect("ticket:local-prod:run-1:TK-405", status="retry")
+    state.claim_event(
+        "evt-local",
+        product_id="local-prod",
+        order_id="local-order",
+        event_type="approval.decided",
+    )
+    state.complete_event(
+        "evt-local",
+        {
+            "approval_id": "ap-local",
+            "decision": "approved",
+            "retryable": True,
+        },
+        state="retry",
+    )
+    state.save_approval_pending(
+        "ap-local",
+        product_id="local-prod",
+        order_id="local-order",
+        delivery_id="req-local",
+        run_id="run-1",
+        request_data={"plan": {"ticket_id": "TK-405"}},
+    )
+    state.claim_approval_decision("ap-local", "approved")
+    state.fail_approval_decision("ap-local", "approved", {"code": "transient"})
+
+    runtime = make_runtime(
+        db,
+        fake,
+        product_id="local-prod",
+        order_id="local-order",
+    )
+    assert runtime._reconcile_context("local-prod") is None
+    processed = runtime.reconcile_once()
+    assert processed == 0
+    assert fake.calls == []
+    state = AppState(db)
+    assert state.get_approval("ap-local")["status"] == "approved_pending"  # type: ignore[index]
+    assert state.get_effect("ticket:local-prod:run-1:TK-405")["status"] == "retry"  # type: ignore[index]
+    assert state.get_event("evt-local")["result"]["state"] == "retry"  # type: ignore[index]
+
+    # The generic/global reconciler context path applies the same guard.
+    from harness.runtime.delivery_handler import DurableReconciler
+
+    def fail_factory(*args, **kwargs):
+        raise AssertionError("non-Halden workspace must not build/use world tools")
+
+    default_reconciler = DurableReconciler(
+        db, product_id="local-prod", factory=fail_factory
+    )
+    assert default_reconciler.run_once() == 0
+    assert fake.calls == []
+
+
+def test_reconciler_stop_keeps_track_of_old_thread_until_exit(tmp_path):
+    from harness.runtime.delivery_handler import DurableReconciler
+
+    db = make_db(tmp_path)
+    reconciler = DurableReconciler(db, product_id="halden-prod", interval=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int | None] = []
+
+    def fake_run_once(*, max_items=None, stop_event=None):
+        calls.append(threading.current_thread().ident)
+        entered.set()
+        release.wait(1.0)
+        return 0
+
+    reconciler.run_once = fake_run_once  # type: ignore[method-assign]
+    reconciler.start()
+    try:
+        assert entered.wait(1.0)
+        first_thread = reconciler._thread
+        assert first_thread is not None and first_thread.is_alive()
+        reconciler.stop(timeout=0.05)
+        assert first_thread.is_alive()
+        # The old thread stays tracked and a second start cannot spawn a
+        # competing thread while it is still alive.
+        assert reconciler._thread is first_thread
+        reconciler.start()
+        assert reconciler._thread is first_thread
+        release.set()
+        first_thread.join(timeout=1.0)
+        assert not first_thread.is_alive()
+        # After the old generation actually exits, start creates a new one.
+        entered.clear()
+        reconciler.start()
+        assert entered.wait(1.0)
+        assert reconciler._thread is not first_thread
+    finally:
+        release.set()
+        reconciler.stop(timeout=1.0)
+    assert not reconciler.is_alive()

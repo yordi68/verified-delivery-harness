@@ -21,6 +21,7 @@ from harness.discovery.coverage import (
     plan_initial_questions,
     route_category,
     stakeholders_from_brief,
+    uses_targeted_plan,
 )
 from harness.discovery.requirements import (
     classify_rule_category,
@@ -65,6 +66,16 @@ def _stakeholders() -> list[Stakeholder]:
     ]
 
 
+def _generic_stakeholders() -> list[Stakeholder]:
+    """Roles/topics that match no targeted role bank (legacy generic plan)."""
+    return [
+        Stakeholder("gen1", "Alpha", "coordinator", "general topics"),
+        Stakeholder("gen2", "Beta", "analyst", "general topics"),
+        Stakeholder("gen3", "Gamma", "assistant", "general topics"),
+        Stakeholder("gen4", "Delta", "specialist", "general topics"),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Coverage constants / stakeholders
 
@@ -76,11 +87,11 @@ def test_categories_constants_and_keywords():
     assert set(CATEGORIES) == set(CATEGORY_KEYWORDS)
     assert STAGE_ALLOCATIONS == {
         "general": 8,
-        "role_specific": 20,
+        "role_specific": 24,
         "exceptions_boundaries": 12,
         "integrations_failures": 8,
-        "contradictions_followups": 8,
-        "reserve": 4,
+        "contradictions_followups": 6,
+        "reserve": 2,
     }
     assert MAX_QUESTIONS == 60
     assert sum(STAGE_ALLOCATIONS.values()) == MAX_QUESTIONS
@@ -150,6 +161,8 @@ def test_stakeholders_from_brief_is_dynamic_and_tolerant():
         "I'm not sure.",
         "I don't know.",
         "Not sure about that.",
+        "That's the same answer as before.",
+        "No more points on this component.",
     ],
 )
 def test_is_refusal_true(answer):
@@ -472,7 +485,7 @@ def test_question_budget_restores_per_stage_usage_on_resume():
     assert restored.used_by_stage["role_specific"] == 2
     assert restored.used >= sum(restored.used_by_stage.values())
     assert restored.remaining("general") == 5
-    assert restored.remaining("role_specific") == 18
+    assert restored.remaining("role_specific") == 22
     restored.record("general", 2)
     assert restored.used == 12
     assert restored.used_by_stage["general"] == 5
@@ -502,7 +515,7 @@ def test_question_budget_restores_per_stage_usage_on_resume():
 
 
 def test_plan_initial_questions_stages_caps_and_purity():
-    people = _stakeholders()
+    people = _generic_stakeholders()
     budget = QuestionBudget()
     planned = plan_initial_questions(people, budget)
     assert budget.used == 0  # planning must not mutate the budget
@@ -520,8 +533,9 @@ def test_plan_initial_questions_stages_caps_and_purity():
     }
     assert len(by_stage["role_specific"]) == 4
     assert all(q.category is None for q in by_stage["role_specific"])
-    assert "Maya Lin" not in by_stage["role_specific"][0].question  # uses role/ask_about
-    assert "head of customer operations" in by_stage["role_specific"][0].question
+    assert "Alpha" not in by_stage["role_specific"][0].question  # uses role/ask_about
+    assert "coordinator" in by_stage["role_specific"][0].question
+    assert "general topics" in by_stage["role_specific"][0].question
     assert len(by_stage["exceptions_boundaries"]) <= 12
     assert {q.category for q in by_stage["exceptions_boundaries"]} == {
         "exceptions", "boundaries",
@@ -536,7 +550,7 @@ def test_plan_initial_questions_stages_caps_and_purity():
 
 
 def test_plan_initial_questions_respects_budget_and_already_asked():
-    people = _stakeholders()
+    people = _generic_stakeholders()
     full = plan_initial_questions(people, QuestionBudget())
     first = full[0]
     already = {(first.person_id, first.question)}
@@ -564,6 +578,335 @@ def test_plan_initial_questions_respects_budget_and_already_asked():
     planned_alloc = plan_initial_questions(people, empty_allocation)
     assert all(q.stage == "role_specific" for q in planned_alloc)
     assert len(planned_alloc) == 2
+
+
+def _halden_targeted_stakeholders() -> list[Stakeholder]:
+    return stakeholders_from_brief(
+        {
+            "people": [
+                {
+                    "person_id": "rosa",
+                    "name": "Rosa Mendes",
+                    "role": "head-of-customer-operations",
+                    "suggested_questions": [
+                        "How do you measure success?",
+                        "Which tickets should come to your team?",
+                    ],
+                },
+                {
+                    "person_id": "tomas",
+                    "name": "Tomás Reyes",
+                    "role": "finance-lead",
+                    "suggested_questions": ["Which refunds need your approval?"],
+                },
+                {
+                    "person_id": "ivy",
+                    "name": "Ivy Chen",
+                    "role": "support-team-lead",
+                    "suggested_questions": [
+                        "How do we handle late returns?",
+                        "How should replies read?",
+                    ],
+                },
+                {
+                    "person_id": "sam",
+                    "name": "Sam Okoro",
+                    "role": "it-engineer",
+                    "suggested_questions": ["What errors should we expect?"],
+                },
+            ]
+        }
+    )
+
+
+HALDEN_TARGETED_QUESTIONS: dict[str, list[tuple[str, str]]] = {
+    "rosa": [
+        ("success", "How do you measure success?"),
+        ("r11", "Which tickets should come to your team?"),
+    ],
+    "tomas": [
+        ("r10", "Which refunds need your approval?"),
+        (
+            "r5",
+            "What fees are deducted from a refund (return label, shipping), and when is shipping refunded?",
+        ),
+        (
+            "r6",
+            "How is a refund capped when part of an order line was already refunded or credited?",
+        ),
+        (
+            "refund_method",
+            "Where does refund money go: the original payment method, store credit, or something else?",
+        ),
+    ],
+    "ivy": [
+        ("r2", "How do we handle late returns?"),
+        ("reply", "How should replies read?"),
+        (
+            "r1",
+            "What is the return window for a full refund, and how do you count the days from delivery?",
+        ),
+        (
+            "r3",
+            "How do you handle defective or damaged items, and for how long are they covered?",
+        ),
+        ("r4", "Can final-sale items be returned?"),
+        (
+            "r7",
+            "What happens when an item comes back without parts or accessories it was sold with?",
+        ),
+        ("r8", "How are gifts handled when the recipient returns them?"),
+        (
+            "r9",
+            "What do we do when the customer gives no order number or the email does not match an order?",
+        ),
+        (
+            "r12",
+            "How is one part of a kit refunded when only that part is returned (rule R12)?",
+        ),
+    ],
+    "sam": [
+        ("r503", "What errors should we expect?"),
+        (
+            "approval_events",
+            "How do approvals or other decisions reach the software, and can events arrive twice?",
+        ),
+        (
+            "duplicate_events",
+            "What should the app do when the same request or event arrives twice?",
+        ),
+        (
+            "test_mode_tools",
+            "Which systems and tools will the software use, and are we in test mode?",
+        ),
+        (
+            "idempotency_retries",
+            "What errors, retries, duplicate events or idempotency rules should the software expect?",
+        ),
+        (
+            "systems_ownership",
+            "Which systems are authoritative for each fact and action, and which service should the application call for updates?",
+        ),
+        (
+            "scheduled_work",
+            "What work happens on a schedule or without a customer message, and how often does it run?",
+        ),
+    ],
+}
+
+
+def test_plan_initial_questions_targeted_halden_role_bank():
+    people = _halden_targeted_stakeholders()
+    planned = plan_initial_questions(people, QuestionBudget())
+    # 22 targeted questions, within the 24 role_specific cap and 60 total.
+    assert len(planned) == 22
+    assert len(planned) <= STAGE_ALLOCATIONS["role_specific"]
+    assert len(planned) <= MAX_QUESTIONS
+    assert all(q.stage == "role_specific" for q in planned)
+    assert all(q.category is None for q in planned)
+    assert all(len(q.question) <= 500 for q in planned)
+    assert len({q.question for q in planned}) == len(planned)
+
+    by_person: dict[str, list[tuple[str, str]]] = {}
+    for q in planned:
+        by_person.setdefault(q.person_id, []).append((q.topic, q.question))
+    for person_id, expected in HALDEN_TARGETED_QUESTIONS.items():
+        assert by_person[person_id] == expected
+        topics = [topic for topic, _ in by_person[person_id]]
+        assert len(topics) == len(set(topics))
+        questions = [" ".join(question.lower().split()) for _, question in by_person[person_id]]
+        assert len(questions) == len(set(questions))
+
+    # Suggested questions are asked verbatim first, in order, for each person.
+    suggested_by_person = {
+        p.person_id: list(p.raw.get("suggested_questions") or [])
+        for p in people
+        if p.raw.get("suggested_questions")
+    }
+    for person_id, suggested in suggested_by_person.items():
+        assert [question for _, question in by_person[person_id][: len(suggested)]] == suggested
+        assert all("suggested" not in topic for topic, _ in by_person[person_id][: len(suggested)])
+    all_suggested = [
+        question
+        for stakeholder in people
+        for question in (stakeholder.raw.get("suggested_questions") or [])
+    ]
+    assert [q.question for q in planned[: len(all_suggested)]] == all_suggested
+
+    # Key facts/topics route to their owner persona.
+    owner_by_topic = {
+        "r6": "tomas",
+        "refund_method": "tomas",
+        "r12": "ivy",
+        "r11": "rosa",
+        "approval_events": "sam",
+        "duplicate_events": "sam",
+        "scheduled_work": "sam",
+    }
+    for topic, owner in owner_by_topic.items():
+        assert next(q.person_id for q in planned if q.topic == topic) == owner
+
+    assert plan_initial_questions(people, QuestionBudget()) == planned
+    # Already-asked questions remain skipped on resume.
+    first = planned[0]
+    replanned = plan_initial_questions(
+        people,
+        QuestionBudget(),
+        already_asked={(first.person_id, first.question)},
+    )
+    assert len(replanned) == 21
+    assert (first.person_id, first.question) not in {
+        (q.person_id, q.question) for q in replanned
+    }
+
+
+def test_role_group_requires_exact_halden_roles_not_ask_about_or_name():
+    people = stakeholders_from_brief(
+        {
+            "people": [
+                {
+                    "person_id": "fin_fallback",
+                    "name": "Fran",
+                    "role": "associate",
+                    "ask_about": "billing and payments",
+                },
+                {
+                    "person_id": "sup_fallback",
+                    "name": "Support Team",
+                    "role": "associate",
+                    "ask_about": "general topics",
+                },
+            ]
+        }
+    )
+    assert uses_targeted_plan(people) is False
+    planned = plan_initial_questions(people, QuestionBudget())
+    fin = [q for q in planned if q.person_id == "fin_fallback"]
+    sup = [q for q in planned if q.person_id == "sup_fallback"]
+    fin_topics = [q.topic for q in fin]
+    sup_topics = [q.topic for q in sup]
+    assert "general" in {q.stage for q in fin}
+    assert "r10" not in fin_topics and "r5" not in fin_topics
+    assert "r1" not in sup_topics and "r2" not in sup_topics
+    assert any("as associate" in q.question.lower() for q in fin)
+    assert any("as associate" in q.question.lower() for q in sup)
+
+    # Unknown role profiles with no suggestions keep the legacy generic plan.
+    generic = plan_initial_questions(_generic_stakeholders(), QuestionBudget())
+    assert [q.stage for q in generic[:9]] == ["general"] * 8 + ["role_specific"]
+    assert "contradictions_followups" not in {q.stage for q in generic}
+
+
+@pytest.mark.parametrize(
+    "role",
+    ["support-agent", "data-analyst", "coordinator", "Customer Success Manager"],
+)
+def test_generic_roles_do_not_receive_halden_role_bank(role):
+    people = stakeholders_from_brief(
+        {
+            "people": [
+                {
+                    "person_id": "p1",
+                    "name": "Pat",
+                    "role": role,
+                    "ask_about": "returns, refunds, billing, approvals, replies",
+                }
+            ]
+        }
+    )
+    assert uses_targeted_plan(people) is False
+    planned = plan_initial_questions(people, QuestionBudget())
+    stages = {q.stage for q in planned}
+    assert "general" in stages
+    assert "role_specific" in stages
+    topics = {q.topic for q in planned}
+    assert not ({"r1", "r2", "r5", "r10", "r11", "r503"} & topics)
+    bank_questions = {
+        question
+        for entries in (
+            ("How do we handle late returns?", "Which refunds need your approval?")
+        )
+        for question in entries
+    }
+    assert not any(q.question in bank_questions for q in planned)
+
+
+def test_unknown_persona_multiple_suggested_questions_same_topic_are_kept():
+    people = stakeholders_from_brief(
+        {
+            "people": [
+                {
+                    "person_id": "csm",
+                    "name": "Casey",
+                    "role": "Customer Success Manager",
+                    "suggested_questions": [
+                        "How should replies read?",
+                        "Which reply templates need approval?",
+                    ],
+                }
+            ]
+        }
+    )
+    planned = plan_initial_questions(people, QuestionBudget())
+    questions = [q.question for q in planned if q.person_id == "csm"]
+    assert "How should replies read?" in questions
+    assert "Which reply templates need approval?" in questions
+    # Suggested questions are asked verbatim first and generic fallback remains.
+    assert questions[:2] == [
+        "How should replies read?",
+        "Which reply templates need approval?",
+    ]
+    assert "general" in {q.stage for q in planned}
+
+
+def test_mixed_halden_extra_persona_keeps_targeted_plan_for_known_roles():
+    people = _halden_targeted_stakeholders() + [
+        Stakeholder(
+            "extra",
+            "Extra Person",
+            "support-agent",
+            "general support",
+            {"person_id": "extra", "suggested_questions": ["What should agents know?"]},
+        )
+    ]
+    assert uses_targeted_plan(people) is True
+    planned = plan_initial_questions(people, QuestionBudget())
+    by_person: dict[str, list[tuple[str, str]]] = {}
+    for q in planned:
+        by_person.setdefault(q.person_id, []).append((q.topic, q.question))
+    for person_id, expected in HALDEN_TARGETED_QUESTIONS.items():
+        assert by_person[person_id] == expected
+    assert by_person["extra"] == [
+        ("suggested_1_what_should_agents_know", "What should agents know?")
+    ]
+    assert any(
+        q.topic in {"r2", "r10", "r11"} for q in planned if q.person_id == "extra"
+    ) is False
+
+
+def test_explicit_halden_context_signal_enables_targeted_plan():
+    people = stakeholders_from_brief(
+        {
+            "people": [
+                {
+                    "person_id": "someone",
+                    "name": "Sam",
+                    "role": "associate",
+                    "suggested_questions": ["How do you measure success?"],
+                }
+            ]
+        }
+    )
+    assert uses_targeted_plan(people) is False
+    assert uses_targeted_plan(
+        people, context_text="Halden Trail returns desk / scenario halden-trail"
+    ) is True
+    planned = plan_initial_questions(
+        people, QuestionBudget(), context_text="Halden Trail returns desk"
+    )
+    assert [(q.stage, q.question) for q in planned] == [
+        ("role_specific", "How do you measure success?")
+    ]
 
 
 def test_plan_followup_questions_avoids_primary_and_respects_budget():
@@ -598,7 +941,7 @@ def test_plan_followup_questions_avoids_primary_and_respects_budget():
     assert len(reduced) == 2
 
     limited = QuestionBudget()
-    limited.record("contradictions_followups", 7)
+    limited.record("contradictions_followups", 5)
     one = plan_followup_questions(["approvals", "scheduled_work"], people, limited)
     assert len(one) == 1
 
@@ -668,6 +1011,10 @@ def test_classify_rule_category_halden_vocabulary():
     ) == "eligibility"
     assert classify_rule_category(
         "Days 31 to 60 get store credit or an exchange, not a refund (R2)."
+    ) == "eligibility"
+    assert classify_rule_category(
+        "R2 Late returns. Unused items returned on day 31 to day 60 get store "
+        "credit or an exchange, not a refund."
     ) == "eligibility"
     assert classify_rule_category(
         "Final-sale items cannot be returned unless defective (R4)."
@@ -1004,6 +1351,103 @@ def test_extract_rule_candidates_real_world_answers_regression():
         "rosa": rosa_rules,
         "sam": sam_rules,
     })
+
+
+def test_extract_rule_candidates_prefix_heading_attaches_following_sentences():
+    answer = (
+        "R2 Late returns. Unused items returned on day 31 to day 60 get store "
+        "credit or an exchange, not a refund. After day 60, no return unless R3 applies."
+    )
+    rules = extract_rule_candidates(
+        answer,
+        conversation_id=21,
+        person_id="ivy",
+        person_name="Ivy Chen",
+        role="support team lead",
+        question="How do we handle late returns?",
+    )
+    assert len(rules) == 1
+    assert rules[0]["id"] == "R2"
+    assert rules[0]["category"] == "eligibility"
+    assert "day 31 to day 60" in rules[0]["statement"]
+    assert "store credit" in rules[0]["statement"]
+    assert "After day 60" in rules[0]["statement"]
+    assert rules[0]["structured_facts"]["days"] == [31, 60]
+
+    shipping = (
+        "R5 Shipping. When the return is our error the label is free and original "
+        "shipping is refunded. Otherwise the $8 label fee is deducted once per return "
+        "and shipping is not refunded."
+    )
+    ship_rules = extract_rule_candidates(
+        shipping,
+        conversation_id=22,
+        person_id="tomas",
+        person_name="Tomás Reyes",
+        role="finance lead",
+        question="What fees are deducted from a refund?",
+    )
+    assert [r["id"] for r in ship_rules] == ["R5"]
+    assert ship_rules[0]["structured_facts"]["amounts_cents"] == [800]
+    assert "label is free" in ship_rules[0]["statement"]
+    assert "$8 label fee" in ship_rules[0]["statement"]
+    assert ship_rules[0]["category"] == "financial_rules"
+
+    multi = (
+        "R1 Return window. Unused items within 30 days get a full refund. "
+        "R5 Shipping. When our error the label is free. Otherwise the $8 label fee "
+        "is deducted once per return."
+    )
+    multi_rules = extract_rule_candidates(
+        multi,
+        conversation_id=23,
+        person_id="ivy",
+        person_name="Ivy",
+        role="support",
+        question="Returns?",
+    )
+    assert [r["id"] for r in multi_rules] == ["R1", "R5"]
+    assert "within 30 days" in multi_rules[0]["statement"]
+    assert "$8 label fee" in multi_rules[1]["statement"]
+    assert "R1 Return window" not in multi_rules[1]["statement"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Ask me about returns, refunds, or exchanges.",
+        "I can walk you through our returns policy.",
+        "At 09:00: the desk opens and reviews pending approvals.",
+    ],
+)
+def test_is_refusal_recognizes_redirects_and_time_fluff(answer):
+    assert is_refusal(answer) is True
+    assert extract_rule_candidates(
+        answer,
+        conversation_id=1,
+        person_id="x",
+        person_name="X",
+        role=None,
+        question=None,
+    ) == []
+
+
+def test_redirect_sentence_does_not_discard_substantive_answer():
+    answer = (
+        "Ask me about returns. Unused items within 30 days get a full refund."
+    )
+    assert is_refusal(answer) is False
+    rules = extract_rule_candidates(
+        answer,
+        conversation_id=31,
+        person_id="ivy",
+        person_name="Ivy",
+        role="support",
+        question="What is the return window?",
+    )
+    assert len(rules) == 1
+    assert "within 30 days" in rules[0]["statement"]
+    assert "Ask me about" not in rules[0]["statement"]
 
 
 def test_extract_rule_candidates_unnumbered_friday_style():
@@ -1766,3 +2210,42 @@ def test_general_defaults_stable_keys_and_provenance():
     ):
         assert forbidden not in serialized
     json.dumps(defaults)
+
+
+def test_extract_rule_candidates_under_rule_label_is_preserved():
+    rules = extract_rule_candidates(
+        "Under R5, the $8 label fee is deducted once per return and shipping is not refunded.",
+        conversation_id=40,
+        person_id="tomas",
+        person_name="Tomás",
+        role="finance-lead",
+        question="What fees are deducted?",
+    )
+    assert [rule["id"] for rule in rules] == ["R5"]
+    assert rules[0]["statement"].startswith("Under R5")
+    assert "$8 label fee" in rules[0]["statement"]
+
+    # A bare cross-reference still does not declare a new R3 rule.
+    cross_only = extract_rule_candidates(
+        "After day 60, no return unless R3 applies.",
+        conversation_id=41,
+        person_id="ivy",
+        person_name="Ivy",
+        role="support-team-lead",
+        question="How do late returns work?",
+    )
+    assert cross_only
+    assert all(rule["id"] is None for rule in cross_only)
+    assert all("R3 applies" in rule["statement"] for rule in cross_only)
+
+    # In a prefix-headed rule the trailing "unless R3 applies" stays inside R2.
+    headed = extract_rule_candidates(
+        "R2 Late returns. Unused items on day 31 to day 60 get credit. "
+        "After day 60, no return unless R3 applies.",
+        conversation_id=42,
+        person_id="ivy",
+        person_name="Ivy",
+        role="support-team-lead",
+        question="How do late returns work?",
+    )
+    assert [rule["id"] for rule in headed] == ["R2"]

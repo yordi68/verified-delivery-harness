@@ -297,15 +297,35 @@ class WorldTools:
         self._sleep = sleep_func or asyncio.sleep
         self._clock = clock or time.monotonic
 
-    async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
+    def _effective_deadline(self, budget_seconds: float | None) -> float:
+        start = self._clock()
+        total = self.total_budget_seconds
+        if budget_seconds is not None:
+            try:
+                total = min(total, max(0.0, float(budget_seconds)))
+            except (TypeError, ValueError):
+                pass
+        return start + total
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        budget_seconds: float | None = None,
+    ) -> Any:
         args = arguments or {}
-        deadline = self._clock() + self.total_budget_seconds
+        deadline = self._effective_deadline(budget_seconds)
         attempt = 0
         last_error: WorldError | None = None
         while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0.01:
+                raise last_error or WorldTransientError("world call budget exhausted", code="budget")
+            attempt_timeout = min(self.timeout_seconds, max(0.01, remaining))
             try:
                 raw = await asyncio.wait_for(
-                    self._transport.call_tool(name, args), timeout=self.timeout_seconds
+                    self._transport.call_tool(name, args), timeout=attempt_timeout
                 )
                 return unwrap_world_result(raw)
             except WorldBusinessError:
@@ -340,20 +360,25 @@ class WorldTools:
                 raise last_error or WorldTransientError()
             delay = self.backoff[attempt]
             attempt += 1
-            if self._clock() + delay >= deadline:
+            remaining = deadline - self._clock()
+            if delay >= remaining or remaining <= 0.01:
                 raise last_error or WorldTransientError()
             if delay > 0:
                 await self._sleep(delay)
 
-    async def list_tools(self) -> list[dict[str, Any]]:
-        deadline = self._clock() + self.total_budget_seconds
+    async def list_tools(self, *, budget_seconds: float | None = None) -> list[dict[str, Any]]:
+        deadline = self._effective_deadline(budget_seconds)
         attempt = 0
         last_error: WorldError | None = None
         list_backoff = (0.5, 1.0)
         while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0.01:
+                raise last_error or WorldTransientError("world call budget exhausted", code="budget")
+            attempt_timeout = min(self.timeout_seconds, max(0.01, remaining))
             try:
                 raw = await asyncio.wait_for(
-                    self._transport.list_tools(), timeout=self.timeout_seconds
+                    self._transport.list_tools(), timeout=attempt_timeout
                 )
                 return _normalise_tool_list(raw)
             except WorldBusinessError:
@@ -388,7 +413,8 @@ class WorldTools:
                 raise last_error or WorldTransientError()
             delay = list_backoff[attempt]
             attempt += 1
-            if self._clock() + delay >= deadline:
+            remaining = deadline - self._clock()
+            if delay >= remaining or remaining <= 0.01:
                 raise last_error or WorldTransientError()
             if delay > 0:
                 await self._sleep(delay)

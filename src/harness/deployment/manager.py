@@ -108,39 +108,88 @@ class DeploymentManager:
         self._procs[int(release["id"])] = proc
         return proc
 
+    async def _wait_for_process_exit(
+        self, proc: subprocess.Popen[Any], timeout: float
+    ) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            await asyncio.to_thread(proc.wait, max(0.0, float(timeout)))
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(proc.wait, 1.0)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     # ------------------------------------------------------- public actions
 
-    async def start_candidate(self, release: dict[str, Any]) -> dict[str, Any]:
+    async def start_candidate(
+        self, release: dict[str, Any], *, timeout_seconds: float | None = None
+    ) -> dict[str, Any]:
         """Ensure the release has a healthy process; return the refreshed release."""
         async with self._lock:
             release_id = int(release["id"])
             if release.get("port") and await self.check_health(release):
                 return release
 
+            started = time.monotonic()
+            budget = float(self.settings.product_startup_timeout_seconds)
+            if timeout_seconds is not None:
+                budget = min(budget, max(0.0, float(timeout_seconds)))
+            deadline = started + budget
+            if deadline <= started:
+                raise DeploymentError(
+                    f"candidate {release.get('product_id')} v{release.get('version')} startup budget exhausted"
+                )
+
             port = int(release["port"]) if release.get("port") else self._pick_port()
             old_proc = self._procs.get(release_id)
             if old_proc is not None and old_proc.poll() is None:
                 old_proc.terminate()
+                # Wait briefly for the old process to release the port before
+                # spawning its replacement.
+                wait_budget = min(2.0, max(0.0, deadline - time.monotonic()))
+                await self._wait_for_process_exit(old_proc, wait_budget)
+            if time.monotonic() >= deadline:
+                raise DeploymentError(
+                    f"candidate {release.get('product_id')} v{release.get('version')} startup budget exhausted"
+                )
             proc = self._spawn(release, port)
             await self.db.update_release(release_id, port=port, pid=proc.pid)
             refreshed = await self.db.get_release(release_id)
             assert refreshed is not None
 
-            deadline = time.monotonic() + self.settings.product_startup_timeout_seconds
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    break
-                if await self.check_health(refreshed):
-                    logger.info(
-                        "candidate_healthy",
-                        extra={"product_id": refreshed["product_id"], "version": refreshed["version"], "port": port},
-                    )
-                    return refreshed
-                await asyncio.sleep(0.1)
+            try:
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    if await self.check_health(refreshed):
+                        logger.info(
+                            "candidate_healthy",
+                            extra={"product_id": refreshed["product_id"], "version": refreshed["version"], "port": port},
+                        )
+                        return refreshed
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(min(0.1, remaining))
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                    await self._wait_for_process_exit(proc, 1.0)
+                self._procs.pop(release_id, None)
+                raise
 
             # Startup failed: stop the process and report a sanitized error.
             if proc.poll() is None:
                 proc.terminate()
+                await self._wait_for_process_exit(proc, 1.0)
             self._procs.pop(release_id, None)
             tail = self._log_tail(refreshed)
             raise DeploymentError(

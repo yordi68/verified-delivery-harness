@@ -145,6 +145,7 @@ def main() -> None:
             db_path=db_path,
             enable_background_retry=True,
         )
+        runtime.start_background_reconciler()
     except Exception:
         runtime = None
 
@@ -163,7 +164,17 @@ def main() -> None:
     except (KeyboardInterrupt, SystemExit):
         pass
     finally:
-        server.server_close()
+        # Stop accepting/closing the listening socket before joining background
+        # work so a replacement process can bind the port promptly.
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        if runtime is not None:
+            try:
+                runtime.stop_background_reconciler()
+            except Exception:
+                pass
         sys.exit(0)
 
 

@@ -8,6 +8,7 @@ release version that served it, both in SQLite and in ``deliveries/*.jsonl``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from typing import Any
@@ -24,6 +25,33 @@ logger = logging.getLogger("harness.traffic")
 
 ALLOWED_STATUSES = {"handled", "deferred", "rejected"}
 DELIVERY_SUMMARY_MAX_CHARS = 2000
+_MIN_FORWARD_BUDGET_SECONDS = 0.05
+
+
+class _DeliveryBudgetExceeded(Exception):
+    """Internal signal that the overall delivery deadline has been exhausted."""
+
+
+def _accepts_timeout_keyword(func: Any) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return "timeout_seconds" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _forward_error_text(exc: BaseException) -> str:
+    detail = ""
+    try:
+        detail = redact_text(str(exc)).strip()
+    except Exception:
+        detail = ""
+    if not detail:
+        detail = "no error message"
+    return f"{type(exc).__name__}: {detail}"
 
 
 def build_delivery_response(
@@ -137,6 +165,7 @@ class TrafficRouter:
 
         assert existing is not None
         started = time.perf_counter()
+        deadline = started + max(0.05, float(self.settings.delivery_timeout_seconds))
         if product is None:
             return await self._finish(
                 reserved_row=existing,
@@ -167,32 +196,123 @@ class TrafficRouter:
         }
 
         try:
-            body = await self._forward(active, request_payload)
+            body = await self._forward_with_budget(active, request_payload, deadline=deadline)
+        except _DeliveryBudgetExceeded as exc:
+            return await self._finish(
+                reserved_row=existing,
+                response_status="rejected",
+                served_by_version=None,
+                summary=f"delivery deadline exceeded before forwarding: {exc}"[:200],
+                started=started,
+                payload=payload,
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+            # Connection failed before the request was delivered to the product:
+            # the process may have died, so restart once and retry within budget.
+            logger.warning(
+                "delivery_forward_retry",
+                extra={
+                    "request_id": request_id,
+                    "product_id": product_id,
+                    "error": _forward_error_text(exc),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            retry_result = await self._restart_and_retry(
+                active=active,
+                request_payload=request_payload,
+                reserved_row=existing,
+                started=started,
+                deadline=deadline,
+                payload=payload,
+                request_id=request_id,
+                product_id=product_id,
+            )
+            if isinstance(retry_result, dict) and retry_result.get("__retry_response__"):
+                return retry_result["response"]
+            active = retry_result["release"]
+            body = retry_result["body"]
+        except (httpx.TimeoutException, TimeoutError) as exc:
+            remaining = self._remaining(deadline)
+            if remaining > _MIN_FORWARD_BUDGET_SECONDS:
+                healthy = await self._health_ok_within(active, deadline)
+            else:
+                # No time left to verify health; treat the attempt as
+                # unverifiable rather than risking a duplicate re-POST.
+                healthy = True
+            logger.warning(
+                "delivery_forward_retry",
+                extra={
+                    "request_id": request_id,
+                    "product_id": product_id,
+                    "error": _forward_error_text(exc),
+                    "error_type": type(exc).__name__,
+                    "healthy": healthy,
+                    "timeout": True,
+                },
+            )
+            if healthy:
+                # The product process is alive (or cannot be verified within the
+                # deadline) and may still be doing the work in its request thread;
+                # restarting/re-POSTing here would spawn a duplicate delivery.
+                # Return a valid deferred response and let the durable
+                # handler/reconciler finish the persisted work.
+                return await self._finish(
+                    reserved_row=existing,
+                    response_status="deferred",
+                    served_by_version=active.get("version"),
+                    summary=(
+                        f"Product delivery timed out after {self.settings.delivery_timeout_seconds:g}s "
+                        "while the product process remained healthy; no duplicate delivery was sent."
+                    ),
+                    started=started,
+                    payload=payload,
+                )
+            retry_result = await self._restart_and_retry(
+                active=active,
+                request_payload=request_payload,
+                reserved_row=existing,
+                started=started,
+                deadline=deadline,
+                payload=payload,
+                request_id=request_id,
+                product_id=product_id,
+            )
+            if isinstance(retry_result, dict) and retry_result.get("__retry_response__"):
+                return retry_result["response"]
+            active = retry_result["release"]
+            body = retry_result["body"]
         except (httpx.TransportError, DeploymentError) as exc:
             # A product process may have died; restart the same release once and retry.
             logger.warning(
                 "delivery_forward_retry",
-                extra={"request_id": request_id, "product_id": product_id, "error": redact_text(str(exc))},
+                extra={
+                    "request_id": request_id,
+                    "product_id": product_id,
+                    "error": _forward_error_text(exc),
+                    "error_type": type(exc).__name__,
+                },
             )
-            try:
-                refreshed = await self.manager.start_candidate(active)
-                body = await self._forward(refreshed, request_payload)
-                active = refreshed
-            except Exception as retry_exc:
-                return await self._finish(
-                    reserved_row=existing,
-                    response_status="rejected",
-                    served_by_version=None,
-                    summary=f"product application unavailable: {redact_text(str(retry_exc))[:200]}",
-                    started=started,
-                    payload=payload,
-                )
+            retry_result = await self._restart_and_retry(
+                active=active,
+                request_payload=request_payload,
+                reserved_row=existing,
+                started=started,
+                deadline=deadline,
+                payload=payload,
+                request_id=request_id,
+                product_id=product_id,
+            )
+            if isinstance(retry_result, dict) and retry_result.get("__retry_response__"):
+                return retry_result["response"]
+            active = retry_result["release"]
+            body = retry_result["body"]
         except Exception as exc:
             return await self._finish(
                 reserved_row=existing,
                 response_status="rejected",
                 served_by_version=None,
-                summary=f"delivery failed: {redact_text(str(exc))[:200]}",
+                summary=f"delivery failed: {_forward_error_text(exc)[:200]}",
                 started=started,
                 payload=payload,
             )
@@ -210,14 +330,126 @@ class TrafficRouter:
             payload=payload,
         )
 
-    async def _forward(self, release: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        return max(0.0, deadline - time.perf_counter())
+
+    async def _forward(self, release: dict[str, Any], payload: dict[str, Any], *, timeout_seconds: float | None = None) -> dict[str, Any]:
         url = self.manager.product_base_url(release) + "/deliver"
-        timeout = httpx.Timeout(self.settings.delivery_timeout_seconds)
+        budget = self.settings.delivery_timeout_seconds if timeout_seconds is None else timeout_seconds
+        timeout = httpx.Timeout(max(0.05, float(budget)))
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(url, json=payload)
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, dict) else {}
+
+    async def _forward_with_budget(
+        self,
+        release: dict[str, Any],
+        payload: dict[str, Any],
+        *,
+        deadline: float,
+    ) -> dict[str, Any]:
+        remaining = self._remaining(deadline)
+        if remaining <= _MIN_FORWARD_BUDGET_SECONDS:
+            raise _DeliveryBudgetExceeded("delivery deadline reached before forward")
+        forward = self._forward
+        if _accepts_timeout_keyword(forward):
+            result = forward(release, payload, timeout_seconds=remaining)
+        else:
+            result = forward(release, payload)
+        # Hard cap even for test doubles/custom forward implementations.
+        return await asyncio.wait_for(result, timeout=remaining)
+
+    async def _health_ok(self, release: dict[str, Any], *, timeout_seconds: float | None = None) -> bool:
+        if not release.get("port"):
+            return False
+        try:
+            base_url = self.manager.product_base_url(release)
+        except AttributeError:
+            # A minimal manager/test double cannot answer health checks; do
+            # not turn an unverifiable timeout into a duplicate restart.
+            return True
+        except Exception:
+            return False
+        try:
+            url = base_url + "/health"
+            health_budget = max(0.2, float(self.settings.product_health_timeout_seconds))
+            if timeout_seconds is not None:
+                health_budget = max(0.05, min(health_budget, float(timeout_seconds)))
+            timeout = httpx.Timeout(health_budget)
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(url)
+            if response.status_code != 200:
+                return False
+            try:
+                data = response.json()
+            except ValueError:
+                return True
+            if isinstance(data, dict) and data.get("ok") is False:
+                return False
+            return True
+        except Exception:
+            return False
+
+    async def _health_ok_within(self, release: dict[str, Any], deadline: float) -> bool:
+        remaining = self._remaining(deadline)
+        if remaining <= _MIN_FORWARD_BUDGET_SECONDS:
+            return True
+        health = self._health_ok
+        try:
+            if _accepts_timeout_keyword(health):
+                result = health(release, timeout_seconds=remaining)
+            else:
+                result = health(release)
+            return bool(await asyncio.wait_for(result, timeout=remaining))
+        except TimeoutError:
+            # Cannot verify health within budget: stay conservative and avoid a
+            # duplicate restart/re-POST.
+            return True
+        except Exception:
+            return False
+
+    async def _start_candidate_within(self, release: dict[str, Any], remaining: float) -> dict[str, Any]:
+        reserve = min(max(_MIN_FORWARD_BUDGET_SECONDS, remaining * 0.1), remaining * 0.5)
+        start_budget = max(0.01, remaining - reserve)
+        start = self.manager.start_candidate
+        if _accepts_timeout_keyword(start):
+            result = start(release, timeout_seconds=start_budget)
+        else:
+            result = start(release)
+        return await asyncio.wait_for(result, timeout=remaining)
+
+    async def _restart_and_retry(
+        self,
+        *,
+        active: dict[str, Any],
+        request_payload: dict[str, Any],
+        reserved_row: dict[str, Any],
+        started: float,
+        deadline: float,
+        payload: Any,
+        request_id: str,
+        product_id: str,
+    ) -> dict[str, Any]:
+        try:
+            remaining = self._remaining(deadline)
+            if remaining <= _MIN_FORWARD_BUDGET_SECONDS:
+                raise _DeliveryBudgetExceeded("delivery deadline reached before restart")
+            refreshed = await self._start_candidate_within(active, remaining)
+            body = await self._forward_with_budget(refreshed, request_payload, deadline=deadline)
+            return {"release": refreshed, "body": body}
+        except Exception as retry_exc:
+            response = await self._finish(
+                reserved_row=reserved_row,
+                response_status="rejected",
+                served_by_version=None,
+                summary=f"product application unavailable: {_forward_error_text(retry_exc)[:200]}",
+                started=started,
+                payload=payload,
+            )
+            return {"__retry_response__": True, "response": response}
 
     async def _finish(
         self,

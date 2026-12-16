@@ -56,11 +56,18 @@ class HarnessRuntime:
         self.traffic = TrafficRouter(settings, self.db, self.manager, self.evidence)
         self.service = HarnessService(settings, self.db, self.orchestrator, self.traffic)
         self._started = False
+        self._reconciler: Any = None
 
     async def startup(self) -> None:
         await self.db.initialize()
         await self.manager.reconcile_live_products()
         await self.orchestrator.start()
+        try:
+            from harness.runtime.delivery_handler import start_global_reconciler
+
+            self._reconciler = start_global_reconciler(str(self.settings.db_path))
+        except Exception:
+            logger.exception("durable_reconciler_start_failed")
         self._started = True
         logger.info(
             "harness_started",
@@ -68,6 +75,13 @@ class HarnessRuntime:
         )
 
     async def shutdown(self) -> None:
+        try:
+            from harness.runtime.delivery_handler import stop_global_reconciler
+
+            stop_global_reconciler(str(self.settings.db_path))
+        except Exception:
+            logger.exception("durable_reconciler_stop_failed")
+        self._reconciler = None
         await self.orchestrator.stop()
         await self.manager.shutdown()
         await self.db.close()

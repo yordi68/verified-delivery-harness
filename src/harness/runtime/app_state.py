@@ -12,7 +12,7 @@ import json
 import os
 import sqlite3
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +40,35 @@ def _dumps(value: Any) -> str | None:
     return json.dumps(value, default=str)
 
 
+_EVENT_METADATA_KEYS = (
+    "approval_id",
+    "decision",
+    "by",
+    "subject",
+    "event_id",
+    "request_id",
+    "type",
+    "webhook_id",
+    "delivery_id",
+)
+
+
+def _processing_event_result(previous: Any = None) -> dict[str, Any]:
+    """Processing event state that preserves retry metadata across reclaims."""
+    result: dict[str, Any] = {"state": "processing"}
+    if not isinstance(previous, dict):
+        return result
+    containers = [previous]
+    inner = previous.get("result")
+    if isinstance(inner, dict):
+        containers.append(inner)
+    for container in containers:
+        for key in _EVENT_METADATA_KEYS:
+            if key not in result and container.get(key) is not None:
+                result[key] = container[key]
+    return result
+
+
 def _age_seconds(value: Any) -> float | None:
     if not value:
         return None
@@ -53,6 +82,25 @@ def _age_seconds(value: Any) -> float | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+
+
+def _owner_pid_dead(request: Any) -> bool:
+    if not isinstance(request, dict):
+        return False
+    owner = request.get("owner_pid")
+    if not isinstance(owner, int) or isinstance(owner, bool):
+        return False
+    if owner == os.getpid():
+        return False
+    try:
+        os.kill(owner, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+    return False
 
 
 def resolve_db_path(
@@ -758,7 +806,7 @@ class AppState:
                     return "busy", self._event_row(row)
                 conn.execute(
                     "UPDATE events SET processed_at = ?, result_json = ? WHERE event_id = ?",
-                    (now, _dumps({"state": "processing"}), event_id),
+                    (now, _dumps(_processing_event_result(result)), event_id),
                 )
                 new = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
                 conn.execute("COMMIT")
@@ -766,7 +814,7 @@ class AppState:
             if state == "retry":
                 conn.execute(
                     "UPDATE events SET processed_at = ?, result_json = ? WHERE event_id = ?",
-                    (now, _dumps({"state": "processing"}), event_id),
+                    (now, _dumps(_processing_event_result(result)), event_id),
                 )
                 new = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
                 conn.execute("COMMIT")
@@ -800,5 +848,187 @@ class AppState:
             except sqlite3.Error:
                 pass
             raise
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------- reconciliation
+
+    def list_reconcilable_approvals(
+        self,
+        *,
+        product_id: str | None = None,
+        limit: int = 20,
+        stale_seconds: float = 60.0,
+    ) -> list[dict[str, Any]]:
+        """Approval decisions that still need completion (or stale claims)."""
+        if not self.available:
+            return []
+        conn = self._connect()
+        try:
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(seconds=stale_seconds)
+            ).isoformat(timespec="milliseconds")
+            sql = (
+                "SELECT * FROM approvals WHERE ("
+                "status IN ('approved_pending', 'rejected_pending') "
+                "OR (status IN ('approved_processing', 'rejected_processing') "
+                "AND COALESCE(decided_at, created_at) <= ?)"
+                ")"
+            )
+            params: list[Any] = [cutoff]
+            if product_id:
+                sql += " AND product_id = ?"
+                params.append(product_id)
+            sql += " ORDER BY COALESCE(decided_at, created_at) ASC LIMIT ?"
+            params.append(max(1, int(limit)))
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [row for row in (self._approval_row(r) for r in rows) if row is not None]
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    def list_retry_events(
+        self,
+        *,
+        product_id: str | None = None,
+        limit: int = 20,
+        stale_seconds: float = 45.0,
+    ) -> list[dict[str, Any]]:
+        """Event rows in durable ``retry`` state or stale ``processing`` claims."""
+        if not self.available:
+            return []
+        conn = self._connect()
+        try:
+            sql = "SELECT * FROM events WHERE (result_json LIKE ? OR result_json LIKE ?)"
+            params: list[Any] = ['%"retry"%', '%"processing"%']
+            if product_id:
+                sql += " AND product_id = ?"
+                params.append(product_id)
+            sql += " ORDER BY processed_at ASC"
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            out: list[dict[str, Any]] = []
+            for raw in rows:
+                row = self._event_row(raw)
+                if row is None:
+                    continue
+                result = row.get("result")
+                if not isinstance(result, dict):
+                    continue
+                state = result.get("state")
+                if state == "retry":
+                    out.append(row)
+                elif state == "processing":
+                    age = _age_seconds(row.get("processed_at"))
+                    if age is not None and age >= stale_seconds:
+                        out.append(row)
+                if len(out) >= max(1, int(limit)):
+                    break
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    def list_reconcilable_ticket_effects(
+        self,
+        *,
+        product_id: str | None = None,
+        limit: int = 20,
+        stale_seconds: float = 45.0,
+    ) -> list[dict[str, Any]]:
+        """Ticket effect rows needing continuation.
+
+        Includes rows explicitly marked ``retry``, stale ``processing`` claims
+        left by a crashed handler, and completed rows stuck in
+        ``approval_pending`` whose approval may have been decided meanwhile.
+        """
+        if not self.available:
+            return []
+        conn = self._connect()
+        try:
+            sql = (
+                "SELECT * FROM effects WHERE operation = 'ticket' AND ("
+                "status = 'retry' OR status = 'processing' "
+                "OR response_json LIKE ?"
+                ")"
+            )
+            params: list[Any] = ['%"approval_pending"%']
+            if product_id:
+                sql += " AND product_id = ?"
+                params.append(product_id)
+            sql += " ORDER BY updated_at ASC LIMIT ?"
+            params.append(max(1, int(limit)) * 5)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            out: list[dict[str, Any]] = []
+            for raw in rows:
+                row = self._effect_row(raw)
+                if row is None:
+                    continue
+                status = str(row.get("status") or "")
+                if status == "retry":
+                    out.append(row)
+                elif status == "processing":
+                    age = _age_seconds(row.get("updated_at"))
+                    if (age is not None and age >= stale_seconds) or _owner_pid_dead(
+                        row.get("request")
+                    ):
+                        out.append(row)
+                elif status == "done":
+                    response = row.get("response")
+                    if isinstance(response, dict) and response.get("state") == "approval_pending":
+                        out.append(row)
+                if len(out) >= max(1, int(limit)):
+                    break
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    def complete_retry_events_for_approval(
+        self,
+        approval_id: str,
+        result: dict[str, Any],
+        *,
+        state: str = "done",
+    ) -> int:
+        """Mark retry-state events that referenced ``approval_id`` as complete."""
+        if not self.available or not approval_id:
+            return 0
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT event_id, result_json FROM events WHERE result_json LIKE ?",
+                (f'%"{approval_id}"%',),
+            ).fetchall()
+            targets: list[str] = []
+            for row in rows:
+                parsed = _loads(row["result_json"], {}) or {}
+                if not isinstance(parsed, dict) or parsed.get("state") != "retry":
+                    continue
+                inner = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
+                if str(inner.get("approval_id") or "") != approval_id:
+                    continue
+                targets.append(str(row["event_id"]))
+            if not targets:
+                conn.execute("COMMIT")
+                return 0
+            now = _utcnow()
+            payload = _dumps({"state": state, "result": result})
+            for event_id in targets:
+                conn.execute(
+                    "UPDATE events SET processed_at = ?, result_json = ? WHERE event_id = ?",
+                    (now, payload, event_id),
+                )
+            conn.execute("COMMIT")
+            return len(targets)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return 0
         finally:
             conn.close()

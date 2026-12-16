@@ -581,6 +581,317 @@ async def test_new_product_discovery_respects_question_budget_stage_allocations(
     assert row is not None and validate_mold_traceability(row["content"]) == []
 
 
+HALDEN_TARGETED_PEOPLE = [
+    {
+        "person_id": "rosa",
+        "name": "Rosa Mendes",
+        "role": "head-of-customer-operations",
+        "suggested_questions": [
+            "How do you measure success?",
+            "Which tickets should come to your team?",
+        ],
+    },
+    {
+        "person_id": "tomas",
+        "name": "Tomás Reyes",
+        "role": "finance-lead",
+        "suggested_questions": ["Which refunds need your approval?"],
+    },
+    {
+        "person_id": "ivy",
+        "name": "Ivy Chen",
+        "role": "support-team-lead",
+        "suggested_questions": [
+            "How do we handle late returns?",
+            "How should replies read?",
+        ],
+    },
+    {
+        "person_id": "sam",
+        "name": "Sam Okoro",
+        "role": "it-engineer",
+        "suggested_questions": ["What errors should we expect?"],
+    },
+]
+
+HALDEN_TARGETED_ANSWERS = {
+    "How do you measure success?": (
+        "We measure success by at least 70% of routine tickets closed without a "
+        "person and zero policy breaches."
+    ),
+    "Which tickets should come to your team?": (
+        "R11 Escalations. Injury or safety incidents, legal threats, open payment "
+        "disputes, and customers with more than 3 returns in the last 90 days always "
+        "go to a person."
+    ),
+    "Which refunds need your approval?": (
+        "R10 Approvals. Any single refund or credit above $250 waits for approval in "
+        "#refund-approvals. $250 exactly does not."
+    ),
+    "What fees are deducted from a refund (return label, shipping), and when is shipping refunded?": (
+        "R5 Shipping. When the return is our error the label is free and original "
+        "shipping is refunded. Otherwise the $8 label fee is deducted once per return "
+        "and shipping is not refunded."
+    ),
+    "How is a refund capped when part of an order line was already refunded or credited?": (
+        "R6 Refund cap. A refund or credit never exceeds what was paid for the "
+        "returned items less anything already refunded."
+    ),
+    "Where does refund money go: the original payment method, store credit, or something else?": (
+        "Refunds go to the original payment method."
+    ),
+    "What is the return window for a full refund, and how do you count the days from delivery?": (
+        "R1 Return window. Unused items in original condition within 30 days of "
+        "delivery get a full refund. Day of delivery is day 0."
+    ),
+    "How do we handle late returns?": (
+        "R2 Late returns. Unused items returned on day 31 to day 60 get store credit "
+        "or an exchange, not a refund. After day 60, no return unless R3 applies."
+    ),
+    "How do you handle defective or damaged items, and for how long are they covered?": (
+        "R3 Defects. Defects in normal use are covered for 1 year, replacement first, "
+        "then refund if out of stock or declined."
+    ),
+    "Can final-sale items be returned?": (
+        "R4 Final sale. Final-sale items cannot be returned unless defective."
+    ),
+    "What happens when an item comes back without parts or accessories it was sold with?": (
+        "R7 Missing parts. Missing parts get a 15% deduction on that item."
+    ),
+    "How are gifts handled when the recipient returns them?": (
+        "R8 Gifts. Gift recipients get store credit only."
+    ),
+    "What do we do when the customer gives no order number or the email does not match an order?": (
+        "R9 Identification. A return needs an order number or matching email."
+    ),
+    "How is one part of a kit refunded when only that part is returned (rule R12)?": (
+        "R12 Kits. Kits are allocated proportionally."
+    ),
+    "How should replies read?": (
+        "Replies are plain and short, name the clause, and sign 'Halden Trail Support'."
+    ),
+    "What errors should we expect?": (
+        "The help desk sometimes returns 503, so retry with the same idempotency key."
+    ),
+    "How do approvals or other decisions reach the software, and can events arrive twice?": (
+        "Approval decisions arrive as approval.decided deliveries and can arrive twice. "
+        "Approvals go to #refund-approvals."
+    ),
+    "What should the app do when the same request or event arrives twice?": (
+        "Put idempotency keys on every money call and deduplicate approval.decided "
+        "deliveries so the same event arriving twice is handled once."
+    ),
+    "Which systems and tools will the software use, and are we in test mode?": (
+        "Test mode only. The help desk is the system of record for tickets and the "
+        "payment service is authoritative for refunds; call payments for refunds and "
+        "teamchat for approvals."
+    ),
+    "What errors, retries, duplicate events or idempotency rules should the software expect?": (
+        "Retry 503 errors with the same idempotency key and deduplicate duplicate "
+        "events by event_id."
+    ),
+    "Which systems are authoritative for each fact and action, and which service should the application call for updates?": (
+        "The help desk is authoritative for tickets and the payment service is "
+        "authoritative for refunds; call payments for refunds and teamchat for approvals."
+    ),
+    "What work happens on a schedule or without a customer message, and how often does it run?": (
+        "Ask me about errors, retries, duplicate events, or idempotency."
+    ),
+}
+
+
+async def test_targeted_discovery_asks_suggested_first_and_suppresses_followups(
+    settings: Settings, db: Database, evidence: EvidenceLedger
+):
+    fake = FakeWorld(
+        people=HALDEN_TARGETED_PEOPLE,
+        answers=lambda _person_id, question: HALDEN_TARGETED_ANSWERS.get(
+            question, "I don't know."
+        ),
+    )
+    engine = _engine(settings, db, evidence, client=fake)
+
+    details = await engine.discover(_order(order_id="order-targeted-halden"))
+
+    assert details["mode"] == "discovery"
+    assert details["warnings"] == []
+    assert details["questions_asked"] == len(fake.calls) == 22
+    assert details["questions_asked"] <= 24
+    assert details["questions_asked"] <= MAX_QUESTIONS
+
+    planned = plan_initial_questions(
+        stakeholders_from_brief(fake.brief), QuestionBudget()
+    )
+    assert fake.calls == [(q.person_id, q.question) for q in planned]
+    assert len(planned) == 22
+
+    # Suggested questions appear verbatim first per persona.
+    for person in HALDEN_TARGETED_PEOPLE:
+        suggested = person["suggested_questions"]
+        person_questions = [
+            question for person_id, question in fake.calls if person_id == person["person_id"]
+        ]
+        assert person_questions[: len(suggested)] == suggested
+
+    records = _conversation_records(settings, "run-1", "order-targeted-halden")
+    ask_records = [record for record in records if record["event"] == "world_ask"]
+    assert len(ask_records) == 22
+    assert all(record["data"]["stage"] == "role_specific" for record in ask_records)
+    assert all(record["data"]["plan"] == "targeted" for record in ask_records)
+    assert all(record["data"]["topic"] not in (None, "role_specific") for record in ask_records)
+    assert all("followup_for" not in record["data"] for record in ask_records)
+    assert not any("clarify" in record["question"].lower() for record in ask_records)
+
+    row = await db.get_mold("scheduling-desk", "1.0.0")
+    assert row is not None
+    mold = row["content"]
+    assert validate_mold_traceability(mold) == []
+    by_id = {rule["id"]: rule for rule in mold["rules"]}
+    assert {f"R{index}" for index in range(1, 13)} <= set(by_id)
+    expected_snippets = {
+        "R1": ("30 days", "Day of delivery is day 0"),
+        "R2": ("day 31 to day 60", "store credit", "After day 60"),
+        "R3": ("1 year", "replacement first"),
+        "R4": ("Final-sale items cannot be returned unless defective",),
+        "R5": ("$8 label fee", "shipping is not refunded", "label is free"),
+        "R6": ("never exceeds", "already refunded"),
+        "R7": ("15% deduction",),
+        "R8": ("Gift recipients get store credit only",),
+        "R9": ("order number or matching email",),
+        "R10": ("$250", "#refund-approvals", "$250 exactly does not"),
+        "R11": ("safety incidents", "legal threats", "more than 3 returns"),
+        "R12": ("allocated proportionally",),
+    }
+    for rule_id, snippets in expected_snippets.items():
+        statement = by_id[rule_id]["statement"]
+        for snippet in snippets:
+            assert snippet in statement, (rule_id, snippet, statement)
+
+    all_statements = " ".join(rule["statement"] for rule in mold["rules"])
+    for fact in (
+        "original payment method",
+        "plain and short",
+        "503",
+        "idempotency key",
+        "approval.decided",
+        "arrive twice",
+        "Test mode",
+        "authoritative",
+        "teamchat",
+    ):
+        assert fact in all_statements
+    assert "Ask me about" not in all_statements
+    assert details["coverage"]["pending"] == 0
+    assert details["coverage"]["partial"] == 0
+    assert details["coverage"]["categories"]["scheduled_work"]["status"] == "defaulted"
+
+
+async def test_generic_unmatched_role_discovery_keeps_fallback_and_followups(
+    settings: Settings, db: Database, evidence: EvidenceLedger
+):
+    people = [
+        {
+            "person_id": "gen1",
+            "name": "Alpha",
+            "role": "coordinator",
+            "ask_about": "general topics",
+        },
+        {
+            "person_id": "gen2",
+            "name": "Beta",
+            "role": "analyst",
+            "ask_about": "general topics",
+        },
+        {
+            "person_id": "gen3",
+            "name": "Gamma",
+            "role": "assistant",
+            "ask_about": "general topics",
+        },
+        {
+            "person_id": "gen4",
+            "name": "Delta",
+            "role": "specialist",
+            "ask_about": "general topics",
+        },
+    ]
+    fake = FakeWorld(
+        people=people,
+        answers={person["person_id"]: "I don't know." for person in people},
+    )
+    engine = _engine(settings, db, evidence, client=fake)
+
+    details = await engine.discover(_order(order_id="order-generic-fallback"))
+
+    assert details["mode"] == "discovery"
+    records = _conversation_records(settings, "run-1", "order-generic-fallback")
+    ask_records = [record for record in records if record["event"] == "world_ask"]
+    stages = [record["data"]["stage"] for record in ask_records]
+    assert stages[:8] == ["general"] * 8
+    assert stages.count("role_specific") == 4
+    assert stages.count("exceptions_boundaries") == 8
+    assert stages.count("integrations_failures") == 8
+    assert stages.count("contradictions_followups") == 6
+    assert len(fake.calls) == 34
+    assert details["questions_asked"] == 34
+    assert all(record["data"]["plan"] == "generic" for record in ask_records)
+    followups = [
+        record for record in ask_records if record["data"]["stage"] == "contradictions_followups"
+    ]
+    assert any("clarify" in record["question"].lower() for record in followups)
+    row = await db.get_mold("scheduling-desk", "1.0.0")
+    assert row is not None and validate_mold_traceability(row["content"]) == []
+
+
+async def test_mixed_halden_extra_persona_keeps_targeted_known_roles_only(
+    settings: Settings, db: Database, evidence: EvidenceLedger
+):
+    extra = {
+        "person_id": "extra",
+        "name": "Extra Support",
+        "role": "support-agent",
+        "suggested_questions": ["What should support agents know?"],
+    }
+    people = copy.deepcopy(HALDEN_TARGETED_PEOPLE) + [extra]
+    answers = dict(HALDEN_TARGETED_ANSWERS)
+    answers["What should support agents know?"] = "Agents should keep replies plain and short."
+    fake = FakeWorld(
+        people=people,
+        answers=lambda _person_id, question: answers.get(question, "I don't know."),
+    )
+    engine = _engine(settings, db, evidence, client=fake)
+    details = await engine.discover(_order(order_id="order-mixed-halden-extra"))
+
+    assert details["questions_asked"] == len(fake.calls) == 23
+    assert details["warnings"] == []
+    extra_questions = [
+        question for person_id, question in fake.calls if person_id == "extra"
+    ]
+    assert extra_questions == ["What should support agents know?"]
+    for person_id, _question in fake.calls:
+        if person_id != "extra":
+            continue
+        assert person_id == "extra"
+    # Known Halden personas still receive their full role-bank plan.
+    for person in HALDEN_TARGETED_PEOPLE:
+        asked = [q for pid, q in fake.calls if pid == person["person_id"]]
+        assert asked[: len(person["suggested_questions"])] == person["suggested_questions"]
+        assert len(asked) == len(person["suggested_questions"]) + {
+            "rosa": 0,
+            "tomas": 3,
+            "ivy": 7,
+            "sam": 6,
+        }[person["person_id"]]
+    records = _conversation_records(settings, "run-1", "order-mixed-halden-extra")
+    ask_records = [record for record in records if record["event"] == "world_ask"]
+    assert len(ask_records) == 23
+    assert all(record["data"]["plan"] == "targeted" for record in ask_records)
+    extra_records = [r for r in ask_records if r["data"]["person_name"] == "Extra Support"]
+    assert len(extra_records) == 1
+    assert extra_records[0]["question"] == "What should support agents know?"
+    assert extra_records[0]["data"]["topic"] not in {"r1", "r2", "r5", "r10", "r503"}
+
+
 # ---------------------------------------------------------------------------
 # Unavailable world / failures / redaction
 

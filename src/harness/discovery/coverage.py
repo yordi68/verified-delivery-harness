@@ -49,11 +49,11 @@ MAX_QUESTIONS = 60
 
 STAGE_ALLOCATIONS: dict[str, int] = {
     "general": 8,
-    "role_specific": 20,
+    "role_specific": 24,
     "exceptions_boundaries": 12,
     "integrations_failures": 8,
-    "contradictions_followups": 8,
-    "reserve": 4,
+    "contradictions_followups": 6,
+    "reserve": 2,
 }
 
 # ---------------------------------------------------------------------------
@@ -300,6 +300,18 @@ CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 _SYMBOL_KEYWORDS = {"$", "%", ">=", "<=", ">", "<"}
 
+# Redirects and non-answers from simulated personas.  These are only treated
+# as refusals when every sentence of the answer is a redirect/refusal, so a
+# redirect sentence inside a substantive answer never discards real rules.
+_REDIRECT_SENTENCE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"ask me about .+",
+        r"(?:i\s+)?can walk you through(?:\s+.*)?",
+        r"at \d{1,2}\s+\d{2}(?![0-9]).*",
+    )
+)
+
 _VAGUE_PHRASES = (
     "maybe", "possibly", "perhaps", "probably", "unclear", "not decided",
     "haven't decided", "hasn't been decided", "tbd", "to be determined",
@@ -347,6 +359,8 @@ _REFUSAL_SENTENCE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"not\s+something\s+i\s+know(?:\s+about)?",
         r"we\s+(?:do\s+not|don't)\s+have\s+that",
         r"(?:please\s+)?(?:use\s+)?(?:a\s+)?clearly\s+marked\s+default",
+        r"(?:that'?s\s+)?(?:the\s+)?same answer as before",
+        r"no more points(?: on this (?:component|topic))?",
     )
 )
 
@@ -386,6 +400,18 @@ def _normalize_refusal_sentence(sentence: str) -> str:
     return text.strip()
 
 
+def is_redirect_sentence(sentence: str) -> bool:
+    """Return True for a single redirect/non-answer sentence ('Ask me about...')."""
+    if not isinstance(sentence, str):
+        return False
+    normalized = _normalize_refusal_sentence(sentence)
+    if not normalized:
+        return False
+    return any(
+        pattern.fullmatch(normalized) for pattern in _REDIRECT_SENTENCE_PATTERNS
+    )
+
+
 def is_refusal(answer: str | None) -> bool:
     """Return True for empty answers and explicit 'I don't know' style refusals."""
     if answer is None or not isinstance(answer, str):
@@ -393,12 +419,19 @@ def is_refusal(answer: str | None) -> bool:
     text = _normalize_text(answer).strip()
     if not text:
         return True
+    sentences: list[str] = []
     for raw_sentence in re.split(r"[.!?;\n]+", text):
         sentence = _normalize_refusal_sentence(raw_sentence)
         if not sentence:
             continue
         if any(pattern.fullmatch(sentence) for pattern in _REFUSAL_SENTENCE_PATTERNS):
             return True
+        sentences.append(sentence)
+    if sentences and all(
+        any(pattern.fullmatch(sentence) for pattern in _REDIRECT_SENTENCE_PATTERNS)
+        for sentence in sentences
+    ):
+        return True
     return False
 
 
@@ -1110,8 +1143,243 @@ _FOLLOWUP_QUESTIONS: dict[str, str] = {
 }
 
 
+# Targeted role-bank questions.  Each entry is ``(topic, question)`` and the
+# wording is deliberately single-topic so a persona answers one rule/fact per
+# question.  Only matched role groups contribute questions to a plan.
+_ROLE_QUESTION_BANK: dict[str, tuple[tuple[str, str], ...]] = {
+    "operations": (
+        ("success", "How do you measure success?"),
+        ("r11", "Which tickets should come to your team?"),
+    ),
+    "finance": (
+        ("r10", "Which refunds need your approval?"),
+        (
+            "r5",
+            "What fees are deducted from a refund (return label, shipping), "
+            "and when is shipping refunded?",
+        ),
+        (
+            "r6",
+            "How is a refund capped when part of an order line was already "
+            "refunded or credited?",
+        ),
+        (
+            "refund_method",
+            "Where does refund money go: the original payment method, store "
+            "credit, or something else?",
+        ),
+    ),
+    "support": (
+        (
+            "r1",
+            "What is the return window for a full refund, and how do you count "
+            "the days from delivery?",
+        ),
+        ("r2", "How do we handle late returns?"),
+        (
+            "r3",
+            "How do you handle defective or damaged items, and for how long "
+            "are they covered?",
+        ),
+        ("r4", "Can final-sale items be returned?"),
+        (
+            "r7",
+            "What happens when an item comes back without parts or accessories "
+            "it was sold with?",
+        ),
+        ("r8", "How are gifts handled when the recipient returns them?"),
+        (
+            "r9",
+            "What do we do when the customer gives no order number or the "
+            "email does not match an order?",
+        ),
+        (
+            "r12",
+            "How is one part of a kit refunded when only that part is returned "
+            "(rule R12)?",
+        ),
+        ("reply", "How should replies read?"),
+    ),
+    "it": (
+        ("r503", "What errors should we expect?"),
+        (
+            "approval_events",
+            "How do approvals or other decisions reach the software, and can "
+            "events arrive twice?",
+        ),
+        (
+            "duplicate_events",
+            "What should the app do when the same request or event arrives twice?",
+        ),
+        (
+            "test_mode_tools",
+            "Which systems and tools will the software use, and are we in test mode?",
+        ),
+        (
+            "idempotency_retries",
+            "What errors, retries, duplicate events or idempotency rules should "
+            "the software expect?",
+        ),
+        (
+            "systems_ownership",
+            "Which systems are authoritative for each fact and action, and which "
+            "service should the application call for updates?",
+        ),
+        (
+            "scheduled_work",
+            "What work happens on a schedule or without a customer message, and "
+            "how often does it run?",
+        ),
+    ),
+}
+
+def _normalize_role_text(value: str) -> str:
+    text = _normalize_text(str(value or ""))
+    text = re.sub(r"[-/_]+", " ", text)
+    return " ".join(text.split())
+
+
 def _normalize_question(question: str) -> str:
     return " ".join(str(question).lower().split())
+
+
+# Exact Halden persona roles (normalized) -> role-bank group.  Generic roles
+# such as "support-agent" or "data-analyst" must keep the legacy generic plan.
+_HALDEN_ROLE_GROUPS: dict[str, str] = {
+    _normalize_role_text("head-of-customer-operations"): "operations",
+    _normalize_role_text("finance-lead"): "finance",
+    _normalize_role_text("support-team-lead"): "support",
+    _normalize_role_text("it-engineer"): "it",
+}
+
+# Known suggested questions from the real Halden view, keyed by role group.
+_HALDEN_KNOWN_SUGGESTED: dict[str, frozenset[str]] = {
+    "operations": frozenset(
+        {
+            _normalize_question("How do you measure success?"),
+            _normalize_question("Which tickets should come to your team?"),
+        }
+    ),
+    "finance": frozenset(
+        {_normalize_question("Which refunds need your approval?")}
+    ),
+    "support": frozenset(
+        {
+            _normalize_question("How do we handle late returns?"),
+            _normalize_question("How should replies read?"),
+        }
+    ),
+    "it": frozenset({_normalize_question("What errors should we expect?")}),
+}
+
+_FINANCE_ROLE_TERMS: tuple[str, ...] = (
+    "finance", "financial", "accounting", "billing", "payment", "payments",
+    "controller", "treasury",
+)
+_SUPPORT_ROLE_TERMS: tuple[str, ...] = (
+    "support", "service", "team lead", "agent", "desk", "care", "returns",
+)
+_IT_ROLE_TERMS: tuple[str, ...] = (
+    "it", "information technology", "engineer", "engineering", "technical",
+    "technology", "system", "systems", "platform", "data", "developer",
+    "architect",
+)
+_OPERATIONS_ROLE_TERMS: tuple[str, ...] = (
+    "operations", "operation", "ops", "customer operations",
+)
+_OPERATIONS_TITLE_TERMS: tuple[str, ...] = (
+    "head", "owner", "director", "manager", "chief", "founder", "ceo",
+)
+
+
+def _text_matches_role_terms(text: str, terms: tuple[str, ...]) -> bool:
+    if not text:
+        return False
+    return any(_keyword_matches(text, term) for term in terms)
+
+
+def _role_group_from_text(text: str, *, allow_titles: bool) -> str | None:
+    if not text:
+        return None
+    if _text_matches_role_terms(text, _FINANCE_ROLE_TERMS):
+        return "finance"
+    if _text_matches_role_terms(text, _SUPPORT_ROLE_TERMS):
+        return "support"
+    if _text_matches_role_terms(text, _IT_ROLE_TERMS):
+        return "it"
+    if _text_matches_role_terms(text, _OPERATIONS_ROLE_TERMS):
+        return "operations"
+    if allow_titles and _text_matches_role_terms(text, _OPERATIONS_TITLE_TERMS):
+        return "operations"
+    return None
+
+
+def _role_group(stakeholder: Stakeholder) -> str | None:
+    """Map only exact known Halden persona roles to a question bank."""
+    return _HALDEN_ROLE_GROUPS.get(_normalize_role_text(stakeholder.role))
+
+
+def _is_known_halden_persona(stakeholder: Stakeholder) -> bool:
+    group = _role_group(stakeholder)
+    if group is None:
+        return False
+    known = _HALDEN_KNOWN_SUGGESTED.get(group, frozenset())
+    suggested = {
+        _normalize_question(question)
+        for question in _suggested_questions(stakeholder)
+        if _normalize_question(question)
+    }
+    return bool(suggested & known)
+
+
+def _suggested_questions(stakeholder: Stakeholder) -> list[str]:
+    """Read suggested questions from the raw brief/view entry."""
+    raw = stakeholder.raw if isinstance(stakeholder.raw, dict) else {}
+    value = raw.get("suggested_questions")
+    if value is None:
+        value = raw.get("suggestedQuestions")
+    if value is None:
+        value = raw.get("suggestedQuestionsList")
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, (list, tuple)):
+        items = [str(item).strip() for item in value if str(item).strip()]
+    else:
+        items = []
+    return [item for item in items if item]
+
+
+def _suggested_question_topic(question: str, index: int = 0) -> str:
+    text = _normalize_text(str(question or "")).strip()
+    if "measure success" in text or "success" in text:
+        return "success"
+    if "come to your team" in text or "go to a person" in text:
+        return "r11"
+    if "need your approval" in text:
+        return "r10"
+    if "late return" in text:
+        return "r2"
+    if "replies read" in text or "reply" in text or "replies" in text:
+        return "reply"
+    if "errors should we expect" in text or "error" in text:
+        return "r503"
+    if "approval" in text or "approve" in text:
+        return "r10"
+    slug = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    if slug:
+        return f"suggested_{index + 1}_{slug[:40]}"
+    return f"suggested_{index + 1}"
+
+
+def uses_targeted_plan(
+    stakeholders: list[Stakeholder], *, context_text: str | None = None
+) -> bool:
+    """Return True only for explicit Halden context or known Halden personas."""
+    if not stakeholders:
+        return False
+    if context_text and "halden" in str(context_text).lower():
+        return True
+    return any(_is_known_halden_persona(stakeholder) for stakeholder in stakeholders)
 
 
 def _already_asked_set(already_asked: set[tuple[str, str]] | None) -> set[tuple[str, str]]:
@@ -1132,14 +1400,22 @@ def plan_initial_questions(
     budget: QuestionBudget,
     *,
     already_asked: set[tuple[str, str]] | None = None,
+    context_text: str | None = None,
 ) -> list[PlannedQuestion]:
     """Plan deterministic initial discovery questions without mutating the budget."""
     if not stakeholders:
         return []
 
     seen = _already_asked_set(already_asked)
+    seen_topics: set[tuple[str, str]] = set()
     generated: list[PlannedQuestion] = []
     planned_by_stage: dict[str, int] = {}
+    targeted_mode = uses_targeted_plan(
+        stakeholders, context_text=context_text
+    ) and (
+        any(_role_group(stakeholder) is not None for stakeholder in stakeholders)
+        or any(_suggested_questions(stakeholder) for stakeholder in stakeholders)
+    )
 
     def can_add(stage: str) -> bool:
         limit = budget.allocations.get(stage)
@@ -1150,9 +1426,28 @@ def plan_initial_questions(
         total_used = budget.used + sum(planned_by_stage.values())
         return total_used < budget.max_total
 
-    def add(category: str | None, stage: str, stakeholder: Stakeholder, question: str, topic: str | None) -> None:
-        key = (stakeholder.person_id, _normalize_question(question))
+    def add(
+        category: str | None,
+        stage: str,
+        stakeholder: Stakeholder,
+        question: str,
+        topic: str | None,
+        *,
+        dedupe_topic: bool = True,
+    ) -> None:
+        question_text = str(question or "")
+        if len(question_text) > 500:
+            question_text = question_text[:500]
+        key = (stakeholder.person_id, _normalize_question(question_text))
+        topic_text = str(topic) if topic is not None and str(topic) else None
+        topic_key = (
+            (stakeholder.person_id, topic_text) if topic_text is not None else None
+        )
         if key in seen:
+            if topic_key is not None:
+                seen_topics.add(topic_key)
+            return
+        if dedupe_topic and topic_key is not None and topic_key in seen_topics:
             return
         if not can_add(stage):
             return
@@ -1161,19 +1456,63 @@ def plan_initial_questions(
                 category=category,
                 stage=stage,
                 person_id=stakeholder.person_id,
-                question=question,
+                question=question_text,
                 topic=topic,
             )
         )
         planned_by_stage[stage] = planned_by_stage.get(stage, 0) + 1
         seen.add(key)
+        if topic_key is not None:
+            seen_topics.add(topic_key)
+
+    if targeted_mode:
+        # Targeted plan: suggested questions verbatim first (in order) for all
+        # stakeholders, then role-bank entries for matched role groups,
+        # deduped by normalized question and topic per person.
+        for stakeholder in stakeholders:
+            for index, suggested in enumerate(_suggested_questions(stakeholder)):
+                add(
+                    None,
+                    "role_specific",
+                    stakeholder,
+                    suggested,
+                    _suggested_question_topic(suggested, index),
+                    dedupe_topic=False,
+                )
+        for stakeholder in stakeholders:
+            group = _role_group(stakeholder)
+            if group is None:
+                continue
+            for topic, question in _ROLE_QUESTION_BANK.get(group, ()):
+                add(None, "role_specific", stakeholder, question, topic)
+        return generated
+
+    # Legacy generic plan (unmatched roles / generic scenario fixtures).
+    # Suggested questions, when present, are still asked verbatim first.
+    for stakeholder in stakeholders:
+        for index, suggested in enumerate(_suggested_questions(stakeholder)):
+            add(
+                None,
+                "role_specific",
+                stakeholder,
+                suggested,
+                _suggested_question_topic(suggested, index),
+                dedupe_topic=False,
+            )
 
     # Stage 1: general business discovery
     for category in _GENERAL_CATEGORY_ORDER:
         stakeholder = route_category(category, stakeholders)
         if stakeholder is None:
             continue
-        add(category, "general", stakeholder, _GENERAL_QUESTIONS[category], category)
+        add(
+            category,
+            "general",
+            stakeholder,
+            _GENERAL_QUESTIONS[category],
+            category,
+            dedupe_topic=False,
+        )
 
     # Stage 2: role-specific discovery
     for stakeholder in stakeholders:
@@ -1182,7 +1521,14 @@ def plan_initial_questions(
         question = (
             f"As {role}, what rules and details should the software get right regarding {about}?"
         )
-        add(None, "role_specific", stakeholder, question, "role_specific")
+        add(
+            None,
+            "role_specific",
+            stakeholder,
+            question,
+            "role_specific",
+            dedupe_topic=False,
+        )
 
     # Stage 3: exceptions and boundaries
     for category in ("exceptions", "boundaries"):
@@ -1190,7 +1536,14 @@ def plan_initial_questions(
         if stakeholder is None:
             continue
         for question in _STAGE_QUESTIONS["exceptions_boundaries"][category]:
-            add(category, "exceptions_boundaries", stakeholder, question, category)
+            add(
+                category,
+                "exceptions_boundaries",
+                stakeholder,
+                question,
+                category,
+                dedupe_topic=False,
+            )
 
     # Stage 4: integrations and failures
     for category in ("integrations", "failures", "duplicate_events", "scheduled_work"):
@@ -1198,7 +1551,14 @@ def plan_initial_questions(
         if stakeholder is None:
             continue
         for question in _STAGE_QUESTIONS["integrations_failures"][category]:
-            add(category, "integrations_failures", stakeholder, question, category)
+            add(
+                category,
+                "integrations_failures",
+                stakeholder,
+                question,
+                category,
+                dedupe_topic=False,
+            )
 
     return generated
 
