@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import subprocess
 
 import pytest
 
-from harness.builders.placeholder import PlaceholderBuilder
+from harness.builders.placeholder import BuilderError, PlaceholderBuilder
 from harness.config import Settings
 from harness.storage.database import Database
 
@@ -22,6 +24,14 @@ async def db(tmp_path):
 def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("SIMHOURS_WORKDIR", str(tmp_path / "work"))
     monkeypatch.setenv("SIMHOURS_REGISTRATION_SECRET", "whsec_dGVzdC1zZWNyZXQ=")
+    for name in (
+        "SIMHOURS_GIT_REMOTE",
+        "SIMHOURS_GIT_TOKEN",
+        "SIMHOURS_GIT_AUTO_CREATE",
+        "HARNESS_REPO_URL",
+        "HARNESS_MODELS",
+    ):
+        monkeypatch.delenv(name, raising=False)
     loaded = Settings(_env_file=None)
     loaded.ensure_dirs()
     return loaded
@@ -175,3 +185,130 @@ async def test_change_order_uses_saved_next_version_mold(db: Database, settings:
         repo, "show", "--name-only", "--format=", release_v2["commit_sha"]
     ).strip().splitlines()
     assert "mold/v2.0.0.json" in changed_files
+
+
+async def test_build_pushes_main_to_local_bare_remote(
+    db: Database, settings: Settings, tmp_path, monkeypatch
+):
+    remote_root = tmp_path / "remotes"
+    monkeypatch.setenv("SIMHOURS_GIT_REMOTE", str(remote_root))
+    remote_settings = Settings(_env_file=None)
+    builder = PlaceholderBuilder(remote_settings, db)
+
+    release_v1 = await builder.build(_order(), None)
+    bare = remote_root / "refund-desk.git"
+    assert (bare / "HEAD").exists()
+    assert _git(bare, "rev-parse", "--is-bare-repository").strip() == "true"
+    assert _git(bare, "rev-parse", "refs/heads/main").strip() == release_v1["commit_sha"]
+
+    release_v2 = await builder.build(
+        _order(order_id="order-2", run_id="run-2", kind="change"),
+        release_v1,
+    )
+    assert release_v2["version"] == "2.0.0"
+    assert _git(bare, "rev-parse", "refs/heads/main").strip() == release_v2["commit_sha"]
+    assert subprocess.run(
+        ["git", "-C", str(bare), "merge-base", "--is-ancestor", release_v1["commit_sha"], release_v2["commit_sha"]],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
+
+    body = _git(bare, "show", "-s", "--format=%B", release_v2["commit_sha"])
+    assert "Mold: 2.0.0" in body
+    assert "Stage: build" in body
+
+    for release in (release_v1, release_v2):
+        assert re.fullmatch(r"[0-9a-f]{40}", release["commit_sha"])
+        assert release["repo_url"] == "https://github.com/yordi68/verified-delivery-harness"
+        stored = await db.get_release(release["id"])
+        assert stored is not None
+        assert stored["repo_url"] == release["repo_url"]
+
+    product = remote_settings.products_dir / "refund-desk"
+    config = (product / ".git" / "config").read_text(encoding="utf-8")
+    assert "refund-desk.git" not in config
+    assert "token" not in config.lower()
+
+
+async def test_build_remote_push_failure_raises_builder_error_before_release(
+    db: Database, settings: Settings, tmp_path, monkeypatch
+):
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("SIMHOURS_GIT_REMOTE", str(blocker))
+    remote_settings = Settings(_env_file=None)
+    builder = PlaceholderBuilder(remote_settings, db)
+
+    with pytest.raises(BuilderError) as excinfo:
+        await builder.build(_order(), None)
+
+    assert "cannot create local git remote" in str(excinfo.value)
+    assert await db.get_candidate_release_for_order("order-1") is None
+    assert await db.list_releases() == []
+    assert "whsec_" not in str(excinfo.value)
+
+
+async def test_build_github_template_tokenizes_push_and_records_public_url(
+    db: Database, settings: Settings, monkeypatch, caplog
+):
+    token = "ghp_builder_secret_token_123456"
+    monkeypatch.setenv(
+        "SIMHOURS_GIT_REMOTE", "https://github.com/yordi68/{product_id}.git"
+    )
+    monkeypatch.setenv("SIMHOURS_GIT_TOKEN", token)
+    remote_settings = Settings(_env_file=None)
+    api_calls: list[tuple[str, str, dict | None]] = []
+    pushed: list[tuple[object, str, str]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    def fake_api(method, url, *, token, json_body=None, timeout=15.0):
+        api_calls.append((method, url, json_body))
+        if method == "GET" and url.endswith("/repos/yordi68/refund-desk"):
+            return FakeResponse(404, {"message": "Not Found"})
+        if method == "GET" and url.endswith("/user"):
+            return FakeResponse(200, {"login": "yordi68"})
+        if method == "POST" and url.endswith("/user/repos"):
+            assert json_body == {
+                "name": "refund-desk",
+                "private": False,
+                "auto_init": False,
+            }
+            return FakeResponse(201, {"full_name": "yordi68/refund-desk"})
+        raise AssertionError(f"unexpected GitHub API call: {method} {url}")
+
+    def fake_push(repo_path, push_target, display, *, secrets):
+        pushed.append((repo_path, push_target, display))
+
+    monkeypatch.setattr("harness.builders.git_remote._github_api_request", fake_api)
+    monkeypatch.setattr("harness.builders.git_remote._push_git", fake_push)
+
+    with caplog.at_level(logging.INFO):
+        builder = PlaceholderBuilder(remote_settings, db)
+        release = await builder.build(_order(), None)
+
+    assert release["repo_url"] == "https://github.com/yordi68/refund-desk"
+    assert "ghp_" not in release["repo_url"]
+    assert len(pushed) == 1
+    assert pushed[0][1] == (
+        f"https://x-access-token:{token}@github.com/yordi68/refund-desk.git"
+    )
+    assert pushed[0][2] == "https://github.com/yordi68/refund-desk"
+    assert any(method == "POST" and url.endswith("/user/repos") for method, url, _ in api_calls)
+
+    product = remote_settings.products_dir / "refund-desk"
+    config = (product / ".git" / "config").read_text(encoding="utf-8")
+    assert token not in config
+    assert "x-access-token" not in config
+
+    stored = await db.get_release(release["id"])
+    assert stored is not None
+    assert stored["repo_url"] == release["repo_url"]
+    assert token not in str(stored)
+    assert token not in caplog.text

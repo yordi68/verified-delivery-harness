@@ -12,15 +12,24 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from harness.builders.git_remote import (
+    GitRemoteError,
+    default_public_repo_url,
+    normalize_public_repo_url,
+    push_product_repo,
+)
 from harness.config import Settings
 from harness.storage.database import Database, utcnow
 
 logger = logging.getLogger("harness.builder")
+
+
+class BuilderError(RuntimeError):
+    """Raised when a release cannot be built or published."""
 
 
 class PlaceholderBuilder:
@@ -105,19 +114,59 @@ class PlaceholderBuilder:
             next_major = 2
         return f"{next_major}.0.0"
 
-    def _release_repo_url(self) -> str | None:
-        """Return a valid public https repo URL for the release, or None.
+    def _release_repo_url(self, resolved_repo_url: str | None = None) -> str | None:
+        """Return a valid public https repo URL for the release.
 
-        The world release JSON schema only accepts an ``https://`` URL (or
-        null); local ``file://`` paths are kept out of public world calls.
+        ``resolved_repo_url`` is the credential-free public URL resolved from a
+        configured product remote. Without one (local-only builds), fall back to
+        the sanitized ``HARNESS_REPO_URL`` and finally the actual harness repo.
+        The world release JSON schema only accepts an ``https://`` URL.
         """
-        for candidate in (self.settings.git_remote, self.settings.repo_url):
-            if not isinstance(candidate, str):
-                continue
-            value = candidate.strip()
-            if re.fullmatch(r"https://[^\s]{1,492}", value):
-                return value
-        return None
+        if isinstance(resolved_repo_url, str):
+            normalized = normalize_public_repo_url(resolved_repo_url)
+            if normalized:
+                return normalized
+        return default_public_repo_url(self.settings.repo_url)
+
+    def _git_remote_configured(self) -> bool:
+        remote = self.settings.git_remote
+        return isinstance(remote, str) and bool(remote.strip())
+
+    def _publish_product_repo(self, repo_path: Path, product_id: str) -> str:
+        """Push the local product commit and return its public release repo URL."""
+        if not self._git_remote_configured():
+            resolved = self._release_repo_url()
+            assert resolved is not None
+            return resolved
+        remote = str(self.settings.git_remote or "").strip()
+        token = (
+            self.settings.git_token.get_secret_value()
+            if self.settings.git_token is not None
+            else None
+        )
+        try:
+            public_url = push_product_repo(
+                repo_path,
+                product_id,
+                remote,
+                token=token,
+                auto_create=self.settings.git_auto_create,
+                fallback_repo_url=self.settings.repo_url,
+            )
+        except GitRemoteError as exc:
+            safe_message = str(exc)
+            logger.error(
+                "product_repo_publish_failed",
+                extra={"product_id": product_id, "error": safe_message[:300]},
+            )
+            raise BuilderError(safe_message) from None
+        resolved = self._release_repo_url(public_url)
+        assert resolved is not None
+        logger.info(
+            "product_repo_published",
+            extra={"product_id": product_id, "repo_url": resolved},
+        )
+        return resolved
 
     def _write_and_commit(
         self,
@@ -167,13 +216,22 @@ class PlaceholderBuilder:
             )
             if status.returncode != 0:
                 self._git(repo_path, "commit", "-q", "-m", message)
-            sha = self._git(repo_path, "rev-parse", "HEAD").strip()
-            return sha, self._release_repo_url()
+            sha = self._git(repo_path, "rev-parse", "HEAD").strip().lower()
         except (OSError, subprocess.CalledProcessError) as exc:
-            # Keep the placeholder pipeline runnable even without a git binary.
+            if self._git_remote_configured():
+                logger.error(
+                    "git_unavailable_with_remote",
+                    extra={"product_id": product_id, "error": str(exc)[:300]},
+                )
+                raise BuilderError(
+                    "local git commit failed; cannot publish product repository"
+                ) from None
+            # Keep the placeholder pipeline runnable even without a git binary
+            # when no product remote is configured.
             digest = hashlib.sha256(mold_path.read_bytes()).hexdigest()
             logger.warning("git_unavailable_using_content_hash", extra={"error": str(exc), "product_id": product_id})
             return digest, self._release_repo_url()
+        return sha, self._publish_product_repo(repo_path, product_id)
 
     @staticmethod
     def _git(repo_path: Path, *args: str) -> str:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -44,9 +46,10 @@ class Settings(BaseSettings):
     harness_name: str = Field(default="forge", validation_alias="HARNESS_NAME")
     harness_version: str = Field(default="0.1.0", validation_alias="HARNESS_VERSION")
     repo_url: str = Field(
-        default="https://github.com/your-org/verified-delivery-harness",
+        default="https://github.com/yordi68/verified-delivery-harness",
         validation_alias="HARNESS_REPO_URL",
     )
+    harness_models: str = Field(default="", validation_alias="HARNESS_MODELS")
     # Public HTTPS base URL where Sim Hours reaches this harness, used to build
     # per-product inbound webhook URLs (`<public_url>/hooks/<product_id>`).
     public_url: str = Field(
@@ -77,6 +80,30 @@ class Settings(BaseSettings):
     model_api_key: SecretStr | None = Field(default=None, validation_alias="SIMHOURS_MODEL_API_KEY")
     model_budget_usd: float | None = Field(default=None, validation_alias="SIMHOURS_BUDGET_USD")
     git_remote: str | None = Field(default=None, validation_alias="SIMHOURS_GIT_REMOTE")
+    git_token: SecretStr | None = Field(default=None, validation_alias="SIMHOURS_GIT_TOKEN")
+    git_auto_create: bool = Field(default=True, validation_alias="SIMHOURS_GIT_AUTO_CREATE")
+
+    @property
+    def models_list(self) -> list[str]:
+        """Return model ids from ``HARNESS_MODELS`` (comma-separated or JSON array)."""
+        raw = self.harness_models.strip()
+        if not raw:
+            return []
+        items: Any = None
+        if raw.startswith("["):
+            try:
+                items = json.loads(raw)
+            except ValueError:
+                items = None
+        if not isinstance(items, list):
+            items = raw.split(",")
+        models: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                name = item.strip()
+                if name:
+                    models.append(name)
+        return models
 
     @property
     def data_dir(self) -> Path:

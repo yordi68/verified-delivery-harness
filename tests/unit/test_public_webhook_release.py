@@ -23,6 +23,13 @@ def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKER_POLL_SECONDS", "0.05")
     monkeypatch.delenv("HARNESS_PUBLIC_URL", raising=False)
     monkeypatch.delenv("PUBLIC_URL", raising=False)
+    for name in (
+        "SIMHOURS_GIT_REMOTE",
+        "SIMHOURS_GIT_TOKEN",
+        "SIMHOURS_GIT_AUTO_CREATE",
+        "HARNESS_REPO_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
     loaded = Settings(_env_file=None)
     loaded.ensure_dirs()
     return loaded

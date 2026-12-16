@@ -52,7 +52,7 @@ class HarnessService:
             "version": self.settings.harness_version,
             "repo_url": self.settings.repo_url,
             "harnesses": ["forge-custom-orchestrator"],
-            "models": [],
+            "models": list(getattr(self.settings, "models_list", [])),
         }
 
     async def submit_order(self, raw: dict[str, Any]) -> dict[str, Any]:

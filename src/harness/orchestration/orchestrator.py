@@ -22,6 +22,7 @@ from harness.integrations.world import WorldClientError, world_client_from_order
 from harness.orchestration.stages import ensure_transition
 from harness.redaction import redact_text
 from harness.storage.database import Database
+from harness.verification.release_gate import ReleaseGateError, evaluate_candidate
 
 logger = logging.getLogger("harness.orchestrator")
 
@@ -160,9 +161,17 @@ class Orchestrator:
                     raise RuntimeError(f"no candidate release found for order {order_id}")
                 candidate = await self.manager.start_candidate(candidate)
                 healthy = await self.manager.check_health(candidate)
-                if not healthy:
-                    raise RuntimeError(f"candidate {candidate['version']} failed health check")
+                gate_result = await evaluate_candidate(
+                    self.settings,
+                    self.db,
+                    order,
+                    candidate,
+                    health_ok=healthy,
+                )
                 duration_ms = int((time.perf_counter() - stage_started) * 1000)
+                check_outcomes = {
+                    check["name"]: check["outcome"] for check in gate_result["checks"]
+                }
                 await self.evidence.record_stage(
                     run_id=order["run_id"],
                     product_id=order["product_id"],
@@ -171,7 +180,14 @@ class Orchestrator:
                     outcome="succeeded",
                     duration_ms=duration_ms,
                     commit_sha=candidate.get("commit_sha"),
-                    details={"version": candidate["version"], "port": candidate.get("port"), "checks": ["health"]},
+                    details={
+                        "version": candidate["version"],
+                        "port": candidate.get("port"),
+                        "gate": gate_result["gate"],
+                        "checks": gate_result["checks"],
+                        "check_outcomes": check_outcomes,
+                        "health": healthy,
+                    },
                 )
                 await self._transition(
                     order,
@@ -237,6 +253,16 @@ class Orchestrator:
             duration_ms = int((time.perf_counter() - stage_started) * 1000)
             logger.exception("order_failed", extra={"order_id": order_id, "state": failed_state})
             try:
+                failure_details: dict[str, Any] = {"error": message}
+                if isinstance(exc, ReleaseGateError):
+                    gate_checks = exc.result.get("checks") or []
+                    failure_details["gate"] = "failed"
+                    failure_details["checks"] = gate_checks
+                    failure_details["check_outcomes"] = {
+                        check["name"]: check["outcome"]
+                        for check in gate_checks
+                        if isinstance(check, dict) and "name" in check and "outcome" in check
+                    }
                 await self.evidence.record_stage(
                     run_id=order["run_id"],
                     product_id=order["product_id"],
@@ -244,7 +270,7 @@ class Orchestrator:
                     stage=failed_stage,
                     outcome="failed",
                     duration_ms=duration_ms,
-                    details={"error": message},
+                    details=failure_details,
                 )
                 await self.db.update_order(order_id, state="failed", stage="failed", note=message)
             except Exception:

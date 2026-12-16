@@ -1,0 +1,689 @@
+"""Independent release gate evaluated in the testing stage.
+
+The gate inspects the persisted candidate release and the product repository
+before traffic is allowed to switch.  It validates:
+
+* release shape (product id, version, commit sha, https repo url)
+* product repository traceability (local repo, HEAD == candidate commit,
+  checkoutable commit)
+* committed mold artifact (``mold/v<version>.json`` exists in the commit and
+  matches the mold saved in SQLite)
+* commit trailers written by the builder (Issue, Run, Order, Stage, Mold)
+* mold validity/traceability (including unique non-empty rule ids)
+* version semantics for new and change orders
+* candidate health (when the orchestrator supplies the health-check result)
+
+Every check outcome is persisted to the ``checks`` table, including skipped
+legacy-placeholder traceability.  Any failed check raises
+``ReleaseGateError`` with the full result attached so the order fails at the
+test stage and the previously active release continues serving traffic.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from harness.config import Settings
+from harness.discovery.mold import validate_mold_traceability
+from harness.storage.database import Database
+
+logger = logging.getLogger("harness.verification")
+
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+].*)?$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_HTTPS_URL_RE = re.compile(r"^https://[^\s]{1,492}$")
+_SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z.+-]+$")
+_ISSUE_TRAILER_RE = re.compile(r"^[ \t]*Issue:[ \t]*#\d+[ \t]*$", re.MULTILINE)
+_STAGE_BUILD_TRAILER_RE = re.compile(r"^[ \t]*Stage:[ \t]*build[ \t]*$", re.MULTILINE)
+
+
+class ReleaseGateError(RuntimeError):
+    """Raised when a candidate fails any release-gate check."""
+
+    def __init__(self, message: str, *, result: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.result: dict[str, Any] = result or {
+            "gate": "failed",
+            "passed": False,
+            "checks": [],
+            "failed_checks": [],
+        }
+
+    @property
+    def checks(self) -> list[dict[str, Any]]:
+        return list(self.result.get("checks") or [])
+
+
+def _check(name: str, outcome: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {
+        "name": name,
+        "check_name": name,
+        "outcome": outcome,
+        "details": details or {},
+    }
+
+
+def _normalize_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def _semver_tuple(version: Any) -> tuple[int, int, int] | None:
+    if not isinstance(version, str):
+        return None
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:[-+].*)?", version)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _is_placeholder_mold(value: Any) -> bool:
+    """Legacy fallback molds written before discovery saved a mold."""
+    return isinstance(value, dict) and value.get("placeholder") is True
+
+
+async def _run_git(repo: Path, *args: str) -> tuple[bool, str, str]:
+    def _run() -> tuple[bool, str, str]:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "", str(exc)
+        return proc.returncode == 0, proc.stdout, proc.stderr
+
+    return await asyncio.to_thread(_run)
+
+
+def _shape_check(order: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    errors: list[str] = []
+    order_product = order.get("product_id")
+    candidate_product = candidate.get("product_id")
+    if candidate_product != order_product:
+        errors.append(
+            f"product_id {candidate_product!r} does not match order product_id {order_product!r}"
+        )
+
+    version = candidate.get("version")
+    if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+        errors.append(f"version {version!r} is not valid semver")
+
+    commit_sha = candidate.get("commit_sha")
+    if not isinstance(commit_sha, str) or not _COMMIT_SHA_RE.fullmatch(commit_sha):
+        errors.append(
+            f"commit_sha {commit_sha!r} must be 7-64 lowercase hex characters"
+        )
+
+    repo_url = candidate.get("repo_url")
+    if not isinstance(repo_url, str) or not _HTTPS_URL_RE.fullmatch(repo_url):
+        errors.append(f"repo_url {repo_url!r} must be a valid https URL")
+
+    details: dict[str, Any] = {}
+    if errors:
+        details["errors"] = errors
+    else:
+        details = {
+            "product_id": candidate_product,
+            "version": version,
+            "commit_sha": commit_sha,
+            "repo_url": repo_url,
+        }
+    return _check("release_shape", "failed" if errors else "passed", details)
+
+
+async def _repo_traceability(
+    settings: Settings,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+) -> tuple[dict[str, Any], Path, bool, bool]:
+    product_id = str(order.get("product_id") or candidate.get("product_id") or "")
+    candidate_sha = candidate.get("commit_sha")
+    sha_valid = isinstance(candidate_sha, str) and bool(_COMMIT_SHA_RE.fullmatch(candidate_sha))
+    repo_path = settings.products_dir / product_id
+    errors: list[str] = []
+    commit_exists = False
+    repo_readable = False
+    product_safe = bool(product_id) and product_id not in {".", ".."} and "/" not in product_id and "\\" not in product_id
+
+    if not product_safe:
+        errors.append(f"invalid product_id {product_id!r} for repository lookup")
+    elif not repo_path.is_dir():
+        errors.append(f"product repository not found at {repo_path}")
+    else:
+        ok, out, err = await _run_git(repo_path, "rev-parse", "HEAD")
+        if not ok:
+            errors.append(
+                f"product repository at {repo_path} is not a readable git repository: "
+                f"{(err or out).strip()[:200]}"
+            )
+        else:
+            repo_readable = True
+            head = out.strip()
+            if not sha_valid:
+                errors.append("candidate commit_sha is missing or not 7-64 lowercase hex")
+            elif head != candidate_sha:
+                errors.append(
+                    f"repository HEAD {head} does not match candidate commit_sha {candidate_sha}"
+                )
+            if sha_valid:
+                ok_commit, out_commit, err_commit = await _run_git(
+                    repo_path, "cat-file", "-e", f"{candidate_sha}^{{commit}}"
+                )
+                if not ok_commit:
+                    errors.append(
+                        f"commit {candidate_sha} does not exist or is not checkoutable: "
+                        f"{(err_commit or out_commit).strip()[:200]}"
+                    )
+                else:
+                    commit_exists = True
+
+    repo_ready = product_safe and repo_readable and sha_valid
+    details: dict[str, Any] = {}
+    if errors:
+        details["errors"] = errors
+    else:
+        details = {
+            "repo_path": str(repo_path),
+            "head": candidate_sha,
+            "commit_exists": commit_exists,
+        }
+    return _check("repo_traceability", "failed" if errors else "passed", details), repo_path, repo_ready, commit_exists
+
+
+async def _mold_artifact_check(
+    db: Database,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    repo_path: Path,
+    repo_ready: bool,
+) -> tuple[dict[str, Any], Any, Any, bool]:
+    """Return (check, saved_mold_content, committed_mold, legacy_placeholder)."""
+    product_id = str(order.get("product_id") or candidate.get("product_id") or "")
+    version = candidate.get("version")
+    version_text = version if isinstance(version, str) else ""
+    commit_sha = candidate.get("commit_sha")
+    errors: list[str] = []
+    saved_content: Any = None
+    committed_mold: Any = None
+    legacy_placeholder = False
+
+    version_usable = (
+        bool(version_text)
+        and bool(_SEMVER_RE.fullmatch(version_text))
+        and bool(_SAFE_VERSION_RE.fullmatch(version_text))
+        and ".." not in version_text
+    )
+    if not version_usable:
+        errors.append(f"cannot locate mold artifact for invalid version {version!r}")
+    else:
+        mold_row = await db.get_mold(product_id, version_text)
+        if mold_row is not None:
+            saved_content = mold_row.get("content")
+
+        if not repo_ready or not isinstance(commit_sha, str):
+            errors.append("cannot read committed mold without a valid repository and commit")
+        else:
+            ok, out, _err = await _run_git(
+                repo_path, "show", f"{commit_sha}:mold/v{version_text}.json"
+            )
+            if not ok:
+                errors.append(f"mold/v{version_text}.json is missing from commit {commit_sha}")
+            else:
+                try:
+                    committed_mold = json.loads(out)
+                except (TypeError, ValueError) as exc:
+                    errors.append(
+                        f"committed mold/v{version_text}.json is not valid JSON: {exc}"
+                    )
+                else:
+                    if saved_content is None:
+                        if _is_placeholder_mold(committed_mold):
+                            legacy_placeholder = True
+                        else:
+                            errors.append(
+                                f"no saved mold in database for {product_id} version {version_text}"
+                            )
+                    else:
+                        try:
+                            saved_normalized = _normalize_json(saved_content)
+                            committed_normalized = _normalize_json(committed_mold)
+                        except (TypeError, ValueError) as exc:
+                            errors.append(f"cannot normalize mold JSON: {exc}")
+                        else:
+                            if saved_normalized != committed_normalized:
+                                errors.append(
+                                    "committed mold JSON does not match the saved mold from the database"
+                                )
+                            elif _is_placeholder_mold(saved_content):
+                                legacy_placeholder = True
+
+    details: dict[str, Any] = {}
+    if errors:
+        details["errors"] = errors
+    else:
+        details = {
+            "artifact": f"mold/v{version_text}.json",
+            "matches_saved_mold": saved_content is not None,
+            "placeholder": legacy_placeholder,
+        }
+    check = _check("mold_artifact", "failed" if errors else "passed", details)
+    return check, saved_content, committed_mold, legacy_placeholder
+
+
+def _has_trailer(body: str, key: str, value: str) -> bool:
+    pattern = rf"^[ \t]*{re.escape(key)}:[ \t]*{re.escape(value)}[ \t]*$"
+    return re.search(pattern, body, re.MULTILINE) is not None
+
+
+async def _commit_trailers_check(
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    repo_path: Path,
+    repo_ready: bool,
+    commit_exists: bool,
+) -> dict[str, Any]:
+    if not repo_ready or not commit_exists:
+        return _check(
+            "commit_trailers",
+            "failed",
+            {"errors": ["cannot read commit message without a valid repository and commit"]},
+        )
+
+    commit_sha = candidate.get("commit_sha")
+    ok, out, err = await _run_git(
+        repo_path, "show", "-s", "--format=%B", str(commit_sha)
+    )
+    if not ok:
+        return _check(
+            "commit_trailers",
+            "failed",
+            {
+                "errors": [
+                    f"cannot read commit message for {commit_sha}: {(err or out).strip()[:200]}"
+                ]
+            },
+        )
+
+    body = out
+    missing: list[str] = []
+    if not _ISSUE_TRAILER_RE.search(body):
+        missing.append("Issue: #N")
+
+    run_id = order.get("run_id")
+    if not isinstance(run_id, str) or not run_id or not _has_trailer(body, "Run", run_id):
+        missing.append(f"Run: {run_id if isinstance(run_id, str) else ''}")
+
+    order_id = order.get("order_id")
+    if not isinstance(order_id, str) or not order_id or not _has_trailer(body, "Order", order_id):
+        missing.append(f"Order: {order_id if isinstance(order_id, str) else ''}")
+
+    if not _STAGE_BUILD_TRAILER_RE.search(body):
+        missing.append("Stage: build")
+
+    version = candidate.get("version")
+    version_text = version if isinstance(version, str) else ""
+    if not version_text or not _has_trailer(body, "Mold", version_text):
+        missing.append(f"Mold: {version_text}")
+
+    if missing:
+        return _check("commit_trailers", "failed", {"missing": missing})
+    return _check(
+        "commit_trailers",
+        "passed",
+        {"trailers": ["Issue", "Run", "Order", "Stage", "Mold"]},
+    )
+
+
+async def _mold_traceability_check(
+    db: Database,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    saved_content: Any,
+    committed_mold: Any,
+    legacy_placeholder: bool,
+    artifact_ok: bool,
+) -> dict[str, Any]:
+    if legacy_placeholder:
+        return _check(
+            "mold_traceability",
+            "skipped",
+            {"reason": "skipped_legacy_placeholder", "placeholder": True},
+        )
+    if not artifact_ok:
+        return _check(
+            "mold_traceability",
+            "skipped",
+            {"reason": "skipped_mold_artifact_unverified"},
+        )
+
+    mold = saved_content if saved_content is not None else committed_mold
+    if not isinstance(mold, dict):
+        return _check(
+            "mold_traceability",
+            "failed",
+            {"problems": ["Mold must be a JSON object/dict"]},
+        )
+
+    known_ids: set[int] | None = None
+    try:
+        rows = await db.list_conversations()
+    except Exception as exc:  # pragma: no cover - defensive for custom DB doubles
+        logger.warning("release_gate_conversations_lookup_failed", extra={"error": str(exc)})
+        rows = []
+    if rows:
+        ids: set[int] = set()
+        for row in rows:
+            try:
+                ids.add(int(row["id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if ids:
+            known_ids = ids
+
+    problems: list[str] = []
+    try:
+        problems.extend(validate_mold_traceability(mold, known_conversation_ids=known_ids))
+    except Exception as exc:
+        problems.append(f"mold traceability validation failed: {exc}")
+
+    version = candidate.get("version")
+    version_text = version if isinstance(version, str) else ""
+    if str(mold.get("version")) != version_text:
+        problems.append(
+            f"mold version {mold.get('version')!r} does not match release version {version_text!r}"
+        )
+    order_product = order.get("product_id")
+    if mold.get("product_id") is not None and str(mold.get("product_id")) != str(order_product):
+        problems.append(
+            f"mold product_id {mold.get('product_id')!r} does not match release product_id {order_product!r}"
+        )
+
+    rules = mold.get("rules")
+    rule_count = 0
+    if isinstance(rules, list):
+        rule_count = len(rules)
+        seen_rule_ids: set[str] = set()
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, dict):
+                continue  # validate_mold_traceability reports non-object rules
+            raw_id = rule.get("id")
+            rid = "" if raw_id is None else str(raw_id).strip()
+            if not rid:
+                problems.append(f"rule at index {index} is missing a non-empty id")
+                continue
+            if rid in seen_rule_ids:
+                problems.append(f"duplicate rule id {rid}")
+            else:
+                seen_rule_ids.add(rid)
+
+    problems = list(dict.fromkeys(problems))
+    if problems:
+        return _check(
+            "mold_traceability",
+            "failed",
+            {"problems": problems[:50], "problem_count": len(problems)},
+        )
+    return _check(
+        "mold_traceability",
+        "passed",
+        {
+            "rule_count": rule_count,
+            "known_conversation_ids": len(known_ids) if known_ids is not None else 0,
+        },
+    )
+
+
+async def _version_semantics_check(
+    db: Database,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+) -> dict[str, Any]:
+    version = candidate.get("version")
+    if not isinstance(version, str) or not _SEMVER_RE.fullmatch(version):
+        return _check(
+            "version_semantics",
+            "failed",
+            {"errors": [f"version {version!r} is not valid semver"]},
+        )
+    parsed = _semver_tuple(version)
+    if parsed is None:
+        return _check(
+            "version_semantics",
+            "failed",
+            {"errors": [f"version {version!r} is not valid semver"]},
+        )
+
+    kind = order.get("kind")
+    if kind == "new_product":
+        if version != "1.0.0":
+            return _check(
+                "version_semantics",
+                "failed",
+                {"errors": [f"new_product release version must be 1.0.0, got {version}"]},
+            )
+        return _check("version_semantics", "passed", {"kind": kind, "version": version})
+
+    if kind == "change":
+        product_id = str(order.get("product_id") or candidate.get("product_id") or "")
+        releases = await db.list_releases(product_id)
+        candidate_id = candidate.get("id")
+        previous_versions: list[str] = []
+        previous_tuples: list[tuple[int, int, int]] = []
+        for release in releases:
+            if candidate_id is not None and release.get("id") == candidate_id:
+                continue
+            if release.get("status") not in {"active", "superseded"}:
+                continue
+            previous_version = release.get("version")
+            if isinstance(previous_version, str) and previous_version:
+                previous_versions.append(previous_version)
+                parsed_previous = _semver_tuple(previous_version)
+                if parsed_previous is not None:
+                    previous_tuples.append(parsed_previous)
+
+        if not previous_versions:
+            return _check(
+                "version_semantics",
+                "passed",
+                {"kind": kind, "version": version, "previous_versions": [], "reason": "no_previous_release"},
+            )
+
+        errors: list[str] = []
+        if version in previous_versions:
+            errors.append(
+                f"change version {version} must differ from previous release versions {sorted(set(previous_versions))}"
+            )
+        if not previous_tuples:
+            errors.append(
+                f"previous release versions are not valid semver: {sorted(set(previous_versions))}"
+            )
+        else:
+            max_previous = max(previous_tuples)
+            max_previous_text = ".".join(str(part) for part in max_previous)
+            if parsed <= max_previous:
+                errors.append(
+                    f"change version {version} must be greater than previous release version {max_previous_text}"
+                )
+            if parsed[0] <= max_previous[0]:
+                errors.append(
+                    f"change version {version} must include a major version bump past {max_previous[0]}.0.0"
+                )
+        if errors:
+            return _check(
+                "version_semantics",
+                "failed",
+                {
+                    "errors": errors,
+                    "previous_versions": sorted(set(previous_versions)),
+                },
+            )
+        return _check(
+            "version_semantics",
+            "passed",
+            {
+                "kind": kind,
+                "version": version,
+                "previous_versions": sorted(set(previous_versions)),
+            },
+        )
+
+    return _check(
+        "version_semantics",
+        "failed",
+        {"errors": [f"unknown order kind {kind!r}"]},
+    )
+
+
+def _health_check(candidate: dict[str, Any], health_ok: bool | None) -> dict[str, Any]:
+    version = candidate.get("version")
+    if health_ok is None:
+        return _check("health", "skipped", {"reason": "health_not_provided"})
+    if health_ok:
+        return _check("health", "passed", {"port": candidate.get("port")})
+    return _check(
+        "health",
+        "failed",
+        {"error": f"candidate {version} failed health check"},
+    )
+
+
+def _failure_message(order: dict[str, Any], candidate: dict[str, Any], failed: list[dict[str, Any]]) -> str:
+    # Preserve the pre-gate health failure note when health is the only failure.
+    if len(failed) == 1 and failed[0].get("name") == "health":
+        details = failed[0].get("details") if isinstance(failed[0].get("details"), dict) else {}
+        if details.get("error"):
+            return str(details["error"])[:1000]
+    parts: list[str] = []
+    for check in failed:
+        details = check.get("details") if isinstance(check.get("details"), dict) else {}
+        reasons: list[str] = []
+        if details.get("error"):
+            reasons.append(str(details["error"]))
+        for key in ("errors", "problems", "missing"):
+            values = details.get(key)
+            if isinstance(values, list) and values:
+                reasons.append("; ".join(str(item) for item in values))
+        if not reasons:
+            reasons.append(str(details.get("reason") or "failed"))
+        parts.append(f"{check['name']}: {'; '.join(reasons)}")
+    message = (
+        f"release gate failed for {order.get('product_id') or candidate.get('product_id')} "
+        f"{candidate.get('version')}: " + "; ".join(parts)
+    )
+    return message[:1000]
+
+
+async def evaluate_candidate(
+    settings: Settings,
+    db: Database,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    health_ok: bool | None = None,
+) -> dict[str, Any]:
+    """Evaluate every release-gate check for ``candidate``.
+
+    All checks are recorded in SQLite via ``Database.insert_check``.  A failed
+    check raises ``ReleaseGateError`` (whose ``result`` attribute holds the
+    full check outcomes); a passing gate returns the result dict with a
+    ``checks`` list and ``gate: "passed"``.
+    """
+    order = order if isinstance(order, dict) else {}
+    candidate = candidate if isinstance(candidate, dict) else {}
+    product_id = order.get("product_id") or candidate.get("product_id")
+
+    checks: list[dict[str, Any]] = []
+    checks.append(_shape_check(order, candidate))
+
+    repo_check, repo_path, repo_ready, commit_exists = await _repo_traceability(
+        settings, order, candidate
+    )
+    checks.append(repo_check)
+
+    artifact_check, saved_content, committed_mold, legacy_placeholder = await _mold_artifact_check(
+        db, order, candidate, repo_path, repo_ready
+    )
+    checks.append(artifact_check)
+
+    checks.append(
+        await _commit_trailers_check(
+            order, candidate, repo_path, repo_ready, commit_exists
+        )
+    )
+
+    checks.append(
+        await _mold_traceability_check(
+            db,
+            order,
+            candidate,
+            saved_content,
+            committed_mold,
+            legacy_placeholder,
+            artifact_check["outcome"] != "failed",
+        )
+    )
+
+    checks.append(await _version_semantics_check(db, order, candidate))
+    checks.append(_health_check(candidate, health_ok))
+
+    failed = [check for check in checks if check["outcome"] == "failed"]
+    result: dict[str, Any] = {
+        "gate": "failed" if failed else "passed",
+        "passed": not failed,
+        "product_id": product_id,
+        "version": candidate.get("version"),
+        "checks": checks,
+        "failed_checks": [check["name"] for check in failed],
+    }
+
+    for check in checks:
+        await db.insert_check(
+            product_id=product_id,
+            version=candidate.get("version"),
+            run_id=order.get("run_id"),
+            order_id=order.get("order_id"),
+            rule_id=None,
+            check_name=check["name"],
+            outcome=check["outcome"],
+            details=check.get("details") or {},
+        )
+
+    if failed:
+        message = _failure_message(order, candidate, failed)
+        logger.warning(
+            "release_gate_failed",
+            extra={
+                "order_id": order.get("order_id"),
+                "product_id": product_id,
+                "version": candidate.get("version"),
+                "failed_checks": result["failed_checks"],
+            },
+        )
+        raise ReleaseGateError(message, result=result)
+
+    logger.info(
+        "release_gate_passed",
+        extra={
+            "order_id": order.get("order_id"),
+            "product_id": product_id,
+            "version": candidate.get("version"),
+            "checks": [check["name"] for check in checks],
+        },
+    )
+    return result
