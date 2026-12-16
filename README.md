@@ -13,7 +13,7 @@ Requirements: [uv](https://docs.astral.sh/uv/) (it manages Python 3.12) and `git
 ```bash
 uv sync
 cp .env.example .env
-# edit .env and set SIMHOURS_REGISTRATION_SECRET to the whsec_... secret Sim Hours shows at registration
+# edit .env and set SIMHOURS_REGISTRATION_SECRET (or SIMHOURS_SIGNING_SECRET) to the whsec_... secret Sim Hours shows at registration
 export PYTHONPATH=src   # uv installs dependencies only; the package is not installed editable
 uv run python -m harness.main --port 8000
 ```
@@ -53,15 +53,15 @@ PYTHONPATH=src uv run python -m harness.sim.contract_check \
 uv run pytest
 ```
 
-The suite has 206 passing tests: unit tests (Standard Webhooks authentication and replay protection, redaction, state machine, schemas, SQLite persistence, discovery coverage/requirements/interviewer/mold, builder mold commits) and integration/simulation tests that launch real harness, world simulator and placeholder product subprocesses, including end-to-end discovery flow checks (mold, SQLite, JSONL and git traceability; exact world-question/`world_ask` correspondence within the 60-question cap; secret redaction) and contract checks in auto and legacy MCP modes.
+The suite has 212 passing tests: unit tests (Standard Webhooks authentication and replay protection, redaction, state machine, schemas, SQLite persistence, discovery coverage/requirements/interviewer/mold, builder mold commits) and integration/simulation tests that launch real harness, world simulator and placeholder product subprocesses, including end-to-end discovery flow checks (mold, SQLite, JSONL and git traceability; exact world-question/`world_ask` correspondence within the 60-question cap; secret redaction) and contract checks in auto and legacy MCP modes.
 
 ---
 
 ## Registering with Sim Hours
 
 1. **Expose the front door over HTTPS.** The harness serves MCP Streamable HTTP on both `/mcp` and `/` and a public `GET /health`. On a laptop, use a tunnel (for example `cloudflared tunnel --url http://localhost:8000` or ngrok); in the sandbox, Sim Hours provides the network and `$PORT`.
-2. **Register** the harness in Sim Hours under *My agents* as **Harness (Factory contract v1)** with the `https` address of the front door (base URL or `.../mcp` both work).
-3. **Set the registration secret.** Sim Hours shows it once as a `whsec_...` Standard Webhooks secret. Put it in `SIMHOURS_REGISTRATION_SECRET` and restart the harness.
+2. **Register the endpoint** in Sim Hours under *Practice → My agents → Endpoints* as **Harness (Factory contract v1)** with the `https` address of the front door (base URL or `.../mcp` both work).
+3. **Set the endpoint secret.** Sim Hours shows it once as a `whsec_...` Standard Webhooks secret (the current UI wording is "Signing secret"). Put it in `SIMHOURS_REGISTRATION_SECRET` or its accepted alias `SIMHOURS_SIGNING_SECRET` and restart the harness; if both are set, `SIMHOURS_REGISTRATION_SECRET` wins. The app webhook values Sim Hours provides for the generated product app (`webhook_url`, app `signing_secret`, `outbound_secret`) are separate app run-scoped credentials and are not front-door auth.
 4. **Run the contract check** from Sim Hours (repeatable; it does not consume a scenario run). You can also point the local checker at the public URL: `PYTHONPATH=src uv run python -m harness.sim.contract_check --url https://<host>/mcp --secret "$SIMHOURS_REGISTRATION_SECRET"`.
 5. **Start a Halden Trail run** — remember there are only three scenario runs. Use the local simulator and tests for day-to-day development.
 
@@ -74,7 +74,7 @@ MCP Streamable HTTP, authenticated on every request with [Standard Webhooks](htt
 - `webhook-id`: unique webhook id per request
 - `webhook-timestamp`: Unix seconds
 - `webhook-signature`: `v1,<base64 HMAC-SHA256>` over `{webhook-id}.{webhook-timestamp}.{raw request body}`
-- Key: base64-decoded `whsec_` registration secret (`SIMHOURS_REGISTRATION_SECRET`)
+- Key: base64-decoded `whsec_` registration secret (`SIMHOURS_REGISTRATION_SECRET`, or its alias `SIMHOURS_SIGNING_SECRET`; registration name wins if both are set)
 
 There is no `Authorization: Bearer` on front-door calls — the signature is the authentication. (The factory/app tokens delivered in an order's `world` object remain bearer tokens for calling the world.)
 
@@ -198,7 +198,7 @@ The world client (`harness.integrations.world.WorldClient`) also supports `list_
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SIMHOURS_REGISTRATION_SECRET` | **required** | Standard Webhooks signing secret (`whsec_...`, base64-encoded key) shared with Sim Hours |
+| `SIMHOURS_REGISTRATION_SECRET` (alias: `SIMHOURS_SIGNING_SECRET`) | **required** | Standard Webhooks signing secret (`whsec_...`, base64-encoded key) shared with Sim Hours. Both names are accepted (`SIMHOURS_SIGNING_SECRET` is the current Sim Hours endpoint UI wording); `SIMHOURS_REGISTRATION_SECRET` wins if both are set. Generic lowercase `signing_secret` is not accepted. |
 | `PORT` / `HOST` | `8000` / `0.0.0.0` | Front door bind |
 | `SIMHOURS_WORKDIR` | `./var` | Writable workspace for DB, evidence, products, logs |
 | `HARNESS_NAME`, `HARNESS_VERSION`, `HARNESS_REPO_URL` | `forge`, `0.1.0`, placeholder URL | Advertised by `describe` |
@@ -209,6 +209,8 @@ The world client (`harness.integrations.world.WorldClient`) also supports `list_
 | `WORKER_POLL_SECONDS` | `0.25` | Idle poll interval (work is also woken immediately) |
 | `PRODUCT_HOST` / `PRODUCT_PORT_MIN` / `PRODUCT_PORT_MAX` | `127.0.0.1` / `9200` / `9800` | Placeholder process bind range |
 | `SIMHOURS_MODEL_*`, `SIMHOURS_BUDGET_USD`, `SIMHOURS_GIT_REMOTE` | unset | Read now, used in later sprints |
+
+App webhook values for the generated product app (`webhook_url`, app `signing_secret`, `outbound_secret`) are delivered per run/order and are not front-door authentication.
 
 ## Container
 
@@ -227,7 +229,7 @@ The image is `python:3.12-slim` with `git`, the package installed via pip, `CMD 
 
 `.github/workflows/ci-cd.yml` runs on pull requests, pushes to `main` and `workflow_dispatch` (permissions: `contents: read`). Runs are serialized per ref; PR runs may cancel older PR runs, while `main` runs never cancel an in-flight deploy.
 
-- **`test`** (`ubuntu-latest`, Python 3.12 via `uv`): `uv sync --frozen`, `uv run pytest` (all 206 tests, including integration tests), then `docker build --platform linux/amd64 -t forge-harness:ci .` and a container smoke test of `GET /health` on port 18000.
+- **`test`** (`ubuntu-latest`, Python 3.12 via `uv`): `uv sync --frozen`, `uv run pytest` (all 212 tests, including integration tests), then `docker build --platform linux/amd64 -t forge-harness:ci .` and a container smoke test of `GET /health` on port 18000.
 - **`deploy`** (only after `test` passes, on `push` to `main` or `workflow_dispatch` on `main`): configures SSH from GitHub secrets and runs `scripts/deploy_vps.sh`, which sends a minimal source archive (`src/harness`, `scripts/Dockerfile.overlay`, `scripts/remote_deploy.sh`, `Dockerfile`, `pyproject.toml`, `README.md`) over SSH to a temporary directory and runs `scripts/remote_deploy.sh`. On the VPS it builds the overlay image `forge-harness:<short-sha>` from `forge-harness:base` (if missing, tags `forge-harness:sprint1-2` as the base or falls back to building the repo `Dockerfile`), replaces container `forge-harness` with the same `--env-file`, `/work` volume, `127.0.0.1:8000:8000` binding and `--restart unless-stopped`, and polls `http://127.0.0.1:8000/health` for up to 30 seconds. The workflow then verifies the public `PUBLIC_URL/health` endpoint reports `"status":"ok"`.
 - **Preserved state and rollback**: `/home/yo/forge-harness/forge.env` is only passed to `docker run --env-file` (never printed or copied) and `/home/yo/forge-harness/work` stays mounted at `/work`. If the new container fails to become healthy, its last 100 log lines are printed, the previous image is restarted with the same env/mounts/port, `/health` is re-checked, and the job exits nonzero (rollback status is reported). Previous images are kept for manual rollback.
 

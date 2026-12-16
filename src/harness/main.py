@@ -24,7 +24,7 @@ def cli(argv: list[str] | None = None) -> None:
         missing = ", ".join(".".join(str(p) for p in err["loc"]) for err in exc.errors())
         print(
             f"Configuration error: {missing or exc}. "
-            "Set SIMHOURS_REGISTRATION_SECRET (see .env.example) and retry.",
+            "Set SIMHOURS_REGISTRATION_SECRET (or SIMHOURS_SIGNING_SECRET; see .env.example) and retry.",
             file=sys.stderr,
         )
         raise SystemExit(2)

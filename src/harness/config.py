@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,7 +29,15 @@ class Settings(BaseSettings):
 
     # Authentication: Standard Webhooks secret (`whsec_<base64>`) Sim Hours shows
     # once at harness registration; used to verify webhook signatures.
-    registration_secret: SecretStr = Field(validation_alias="SIMHOURS_REGISTRATION_SECRET")
+    # `SIMHOURS_SIGNING_SECRET` is accepted as an alias (current Sim Hours endpoint
+    # UI wording); `SIMHOURS_REGISTRATION_SECRET` wins if both are set. Generic
+    # lowercase `signing_secret` is an app run-scoped webhook secret, not front-door auth.
+    registration_secret: SecretStr = Field(
+        validation_alias=AliasChoices(
+            "SIMHOURS_REGISTRATION_SECRET",
+            "SIMHOURS_SIGNING_SECRET",
+        )
+    )
     signature_max_age_seconds: int = Field(default=300, validation_alias="SIGNATURE_MAX_AGE_SECONDS")
 
     # Identity advertised by `describe`

@@ -38,8 +38,8 @@ class HarnessRuntime:
             parse_webhook_secret(registration_secret)
         except ValueError as exc:
             raise ValueError(
-                "SIMHOURS_REGISTRATION_SECRET must be a Standard Webhooks secret in the form "
-                f"whsec_<base64>: {exc}"
+                "SIMHOURS_REGISTRATION_SECRET (or SIMHOURS_SIGNING_SECRET) must be a Standard Webhooks "
+                f"secret in the form whsec_<base64>: {exc}"
             ) from exc
         settings.ensure_dirs()
         register_secret(registration_secret)
