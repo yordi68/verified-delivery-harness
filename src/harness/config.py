@@ -47,6 +47,12 @@ class Settings(BaseSettings):
         default="https://github.com/your-org/verified-delivery-harness",
         validation_alias="HARNESS_REPO_URL",
     )
+    # Public HTTPS base URL where Sim Hours reaches this harness, used to build
+    # per-product inbound webhook URLs (`<public_url>/hooks/<product_id>`).
+    public_url: str = Field(
+        default="https://forge.yautomations.com",
+        validation_alias=AliasChoices("HARNESS_PUBLIC_URL", "PUBLIC_URL"),
+    )
 
     # Writable workspace (sandbox contract: SIMHOURS_WORKDIR)
     workdir: Path = Field(default=Path("./var"), validation_alias="SIMHOURS_WORKDIR")
@@ -83,6 +89,13 @@ class Settings(BaseSettings):
     @property
     def ledger_dir(self) -> Path:
         return self.data_dir / "ledger"
+
+    def webhook_url_for(self, product_id: str) -> str:
+        """Return the public inbound webhook URL for ``product_id`` (or '')."""
+        base = str(self.public_url or "").strip().rstrip("/")
+        if not base.startswith("https://"):
+            return ""
+        return f"{base}/hooks/{product_id}"
 
     @property
     def conversations_dir(self) -> Path:

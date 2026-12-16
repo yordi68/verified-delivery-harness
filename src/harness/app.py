@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
@@ -9,6 +10,7 @@ from typing import Any, AsyncIterator
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -107,24 +109,55 @@ def create_app(settings: Settings | None = None) -> Starlette:
             }
         )
 
-    routes = [
-        Route("/health", health, methods=["GET"]),
-        Route("/mcp", mcp_asgi, methods=["GET", "POST", "DELETE"]),
-        # Also serve MCP at the root so a registered base URL works with or without /mcp.
-        Route("/", mcp_asgi, methods=["GET", "POST", "DELETE"]),
-    ]
-    app = Starlette(routes=routes, lifespan=lifespan)
-    app.state.runtime = runtime
-    app.state.service = runtime.service
+    async def inbound_webhook(request: Request) -> JSONResponse:
+        """Receive Sim Hours app webhooks at ``POST /hooks/{product_id}``.
+
+        This route is intentionally outside the Standard Webhooks front-door
+        middleware: the delivery handler verifies the world webhook secret
+        carried in the request headers itself.
+        """
+        product_id = str(request.path_params.get("product_id") or "")
+        raw_body = await request.body()
+        headers = dict(request.headers)
+        try:
+            from harness.runtime.delivery_handler import handle_inbound_webhook
+
+            result = await run_in_threadpool(
+                handle_inbound_webhook,
+                product_id,
+                raw_body,
+                headers,
+                db_path=str(settings.db_path),
+            )
+            if inspect.isawaitable(result):
+                result = await result
+            status_code, payload = result
+        except Exception:
+            logger.exception("inbound_webhook_failed", extra={"product_id": product_id})
+            return JSONResponse({"error": "webhook_handler_error"}, status_code=500)
+        return JSONResponse(payload, status_code=int(status_code))
 
     async def replay_checker(webhook_id: str) -> bool:
         return await runtime.db.claim_webhook_id(webhook_id)
 
-    app.add_middleware(
-        StandardWebhooksAuthMiddleware,
+    # Front-door Standard Webhooks authentication wraps only the MCP routes;
+    # /health and the public /hooks/<product_id> webhook route bypass it.
+    protected_mcp = StandardWebhooksAuthMiddleware(
+        mcp_asgi,
         secret=settings.registration_secret.get_secret_value(),
         max_age_seconds=settings.signature_max_age_seconds,
-        exempt_paths=("/health",),
+        exempt_paths=(),
         replay_checker=replay_checker,
     )
+
+    routes = [
+        Route("/health", health, methods=["GET"]),
+        Route("/hooks/{product_id}", inbound_webhook, methods=["POST"]),
+        Route("/mcp", protected_mcp, methods=["GET", "POST", "DELETE"]),
+        # Also serve MCP at the root so a registered base URL works with or without /mcp.
+        Route("/", protected_mcp, methods=["GET", "POST", "DELETE"]),
+    ]
+    app = Starlette(routes=routes, lifespan=lifespan)
+    app.state.runtime = runtime
+    app.state.service = runtime.service
     return app

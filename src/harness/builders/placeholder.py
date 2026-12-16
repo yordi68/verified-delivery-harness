@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -104,6 +105,20 @@ class PlaceholderBuilder:
             next_major = 2
         return f"{next_major}.0.0"
 
+    def _release_repo_url(self) -> str | None:
+        """Return a valid public https repo URL for the release, or None.
+
+        The world release JSON schema only accepts an ``https://`` URL (or
+        null); local ``file://`` paths are kept out of public world calls.
+        """
+        for candidate in (self.settings.git_remote, self.settings.repo_url):
+            if not isinstance(candidate, str):
+                continue
+            value = candidate.strip()
+            if re.fullmatch(r"https://[^\s]{1,492}", value):
+                return value
+        return None
+
     def _write_and_commit(
         self,
         repo_path: Path,
@@ -112,7 +127,7 @@ class PlaceholderBuilder:
         version: str,
         mold_content: dict[str, Any],
         using_discovery_mold: bool = False,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str | None]:
         (repo_path / "mold").mkdir(parents=True, exist_ok=True)
         (repo_path / "app").mkdir(parents=True, exist_ok=True)
         mold_path = repo_path / "mold" / f"v{version}.json"
@@ -153,13 +168,12 @@ class PlaceholderBuilder:
             if status.returncode != 0:
                 self._git(repo_path, "commit", "-q", "-m", message)
             sha = self._git(repo_path, "rev-parse", "HEAD").strip()
-            repo_url = self.settings.git_remote or f"file://{repo_path}"
-            return sha, repo_url
+            return sha, self._release_repo_url()
         except (OSError, subprocess.CalledProcessError) as exc:
             # Keep the placeholder pipeline runnable even without a git binary.
             digest = hashlib.sha256(mold_path.read_bytes()).hexdigest()
             logger.warning("git_unavailable_using_content_hash", extra={"error": str(exc), "product_id": product_id})
-            return digest, self.settings.git_remote or f"file://{repo_path}"
+            return digest, self._release_repo_url()
 
     @staticmethod
     def _git(repo_path: Path, *args: str) -> str:

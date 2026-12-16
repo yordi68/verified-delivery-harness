@@ -476,6 +476,18 @@ def stakeholders_from_brief(brief: Any) -> list[Stakeholder]:
     people = brief.get("people")
     if people is None:
         people = brief.get("stakeholders")
+    if people is None:
+        people = brief.get("personas")
+    if isinstance(people, dict):
+        converted: list[Any] = []
+        for key, value in people.items():
+            if isinstance(value, dict):
+                item = dict(value)
+                item.setdefault("person_id", item.get("id") or item.get("persona_id") or key)
+                converted.append(item)
+            else:
+                converted.append({"person_id": key, "name": key, "role": value})
+        people = converted
     if not isinstance(people, (list, tuple)):
         return []
 
@@ -484,7 +496,8 @@ def stakeholders_from_brief(brief: Any) -> list[Stakeholder]:
         if not isinstance(entry, dict):
             continue
         person_id = _first_present(
-            entry, ("person_id", "id", "key", "personId", "person", "stakeholder_id")
+            entry,
+            ("person_id", "id", "persona_id", "key", "personId", "person", "stakeholder_id"),
         )
         if person_id is None:
             continue
@@ -502,11 +515,14 @@ def stakeholders_from_brief(brief: Any) -> list[Stakeholder]:
             entry,
             (
                 "ask_about", "askAbout", "topics", "expertise", "knowledge",
-                "about", "focus", "responsibilities",
+                "about", "focus", "responsibilities", "suggested_questions",
+                "suggestedQuestions",
             ),
         )
         if isinstance(ask_about, (list, tuple)):
-            ask_about_text = ", ".join(str(item).strip() for item in ask_about if str(item).strip())
+            ask_about_text = ", ".join(
+                str(item).strip() for item in ask_about if str(item).strip()
+            )
         else:
             ask_about_text = str(ask_about).strip() if ask_about is not None else ""
         name_text = str(name).strip() if name is not None else ""
@@ -609,9 +625,12 @@ def _route_score(category: str, stakeholder: Stakeholder) -> int:
     concepts = _ROUTING_CONCEPTS.get(category)
     if concepts is None:
         concepts = tuple(w for w in re.split(r"[^a-z0-9]+", category.lower()) if w)
-    ask = _normalize_text(stakeholder.ask_about)
-    role = _normalize_text(stakeholder.role)
-    name = _normalize_text(stakeholder.name)
+    # Real Sim Hours roles are hyphenated (e.g. "head-of-customer-operations")
+    # and display names include the role after a separator; treat hyphens as
+    # word separators so multi-word concepts match too.
+    ask = _normalize_text(stakeholder.ask_about).replace("-", " ")
+    role = _normalize_text(stakeholder.role).replace("-", " ")
+    name = _normalize_text(stakeholder.name).replace("-", " ")
     score = 0
     for term in dict.fromkeys(concepts):
         t = term.lower()

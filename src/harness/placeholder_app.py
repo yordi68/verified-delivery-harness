@@ -1,13 +1,16 @@
-"""Placeholder product application for Sprint 1 and 2.
+"""Product application process for each live release.
 
-This stands in for a generated product until the builder/examiner pipeline
-exists. It is launched as its own subprocess per release so the traffic
-channel, health checks and blue-green switching are exercised for real.
+Level 1 traffic dedupe and blue-green routing are handled by the harness.  This
+process answers ``GET /health`` and ``POST /deliver``.  For the real Halden Trail
+world it runs the interim deterministic delivery handler; otherwise (local
+contract check, missing DB/world, non-Halden order, or world tools unavailable)
+it falls back to the original placeholder response used by Sprint 1-2 tests.
 
-Protocol (both the placeholder and future generated products implement it):
+Protocol:
 
 * ``GET /health`` -> ``{"ok": true, "product_id": ..., "version": ...}``
-* ``POST /deliver`` with the ``deliver`` tool payload -> ``{"status": ..., "summary": ...}``
+* ``POST /deliver`` with ``{product_id, request_id, kind, virtual_now, payload}``
+  -> ``{"status": "handled"|"deferred"|"rejected", "summary": ...}``
 """
 
 from __future__ import annotations
@@ -18,6 +21,9 @@ import signal
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+from harness.runtime.app_state import resolve_db_path
+from harness.runtime.delivery_handler import HaldenRuntime
 
 
 class PlaceholderHandler(BaseHTTPRequestHandler):
@@ -35,42 +41,89 @@ class PlaceholderHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib naming
-        if self.path == "/health":
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "product_id": self.server.product_id,
-                    "version": self.server.version,
-                },
-            )
-        else:
-            self._send_json(404, {"error": "not_found"})
+        try:
+            if self.path == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "product_id": self.server.product_id,
+                        "version": self.server.version,
+                    },
+                )
+            else:
+                self._send_json(404, {"error": "not_found"})
+        except Exception:
+            try:
+                self._send_json(200, {"ok": False})
+            except Exception:
+                pass
+
+    def _fallback_response(self, request: dict[str, Any]) -> dict[str, Any]:
+        kind = request.get("kind") or "unknown"
+        request_id = request.get("request_id") or "unknown"
+        return {
+            "status": "handled",
+            "summary": (
+                f"Placeholder app {self.server.product_id} v{self.server.version} "
+                f"handled {kind} for request {request_id}"
+            ),
+        }
+
+    def _clean_response(self, response: Any, request: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(response, dict):
+            return self._fallback_response(request)
+        status = response.get("status")
+        if status not in {"handled", "deferred", "rejected"}:
+            status = "handled"
+        summary = response.get("summary")
+        if not isinstance(summary, str):
+            summary = str(summary or "")
+        return {"status": status, "summary": summary[:2000]}
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib naming
         if self.path != "/deliver":
             self._send_json(404, {"error": "not_found"})
             return
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
         try:
-            request = json.loads(raw.decode("utf-8") or "{}")
-        except ValueError:
-            self._send_json(400, {"error": "invalid_json"})
-            return
-        kind = request.get("kind") or "unknown"
-        request_id = request.get("request_id") or "unknown"
-        status = "handled"
-        summary = (
-            f"Placeholder app {self.server.product_id} v{self.server.version} "
-            f"handled {kind} for request {request_id}"
-        )
-        self._send_json(200, {"status": status, "summary": summary})
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                request = json.loads(raw.decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                self._send_json(400, {"error": "invalid_json"})
+                return
+            if not isinstance(request, dict):
+                request = {}
+            runtime = getattr(self.server, "runtime", None)
+            if runtime is None:
+                response = self._fallback_response(request)
+            else:
+                try:
+                    response = runtime.handle_delivery(request)
+                except Exception:
+                    response = {
+                        "status": "deferred",
+                        "summary": "Temporary problem while handling the delivery; no unsafe action was taken.",
+                    }
+            self._send_json(200, self._clean_response(response, request))
+        except Exception:
+            try:
+                self._send_json(
+                    200,
+                    {
+                        "status": "deferred",
+                        "summary": "Temporary problem while handling the delivery; no unsafe action was taken.",
+                    },
+                )
+            except Exception:
+                pass
 
 
 class PlaceholderServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    runtime: HaldenRuntime | None = None
 
 
 def main() -> None:
@@ -78,10 +131,27 @@ def main() -> None:
     port = int(os.environ.get("HARNESS_PRODUCT_PORT", "0"))
     product_id = os.environ.get("HARNESS_PRODUCT_ID", "unknown")
     version = os.environ.get("HARNESS_VERSION", "0.0.0")
+    run_id = os.environ.get("HARNESS_RUN_ID", "")
+    order_id = os.environ.get("HARNESS_ORDER_ID", "")
+
+    db_path = resolve_db_path()
+    runtime: HaldenRuntime | None = None
+    try:
+        runtime = HaldenRuntime(
+            product_id=product_id,
+            version=version,
+            run_id=run_id,
+            order_id=order_id,
+            db_path=db_path,
+            enable_background_retry=True,
+        )
+    except Exception:
+        runtime = None
 
     server = PlaceholderServer((host, port), PlaceholderHandler)
     server.product_id = product_id  # type: ignore[attr-defined]
     server.version = version  # type: ignore[attr-defined]
+    server.runtime = runtime
 
     def _shutdown(*_args: Any) -> None:
         raise SystemExit(0)

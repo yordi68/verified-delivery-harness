@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -23,6 +24,11 @@ from harness.config import Settings
 from harness.storage.database import Database
 
 logger = logging.getLogger("harness.deployment")
+
+_HTTPS_URL_RE = re.compile(r"^https://[^\s]{1,492}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_RELEASE_NOTES_MAX_CHARS = 1800
 
 
 class DeploymentError(RuntimeError):
@@ -84,6 +90,8 @@ class DeploymentManager:
                 "HARNESS_ORDER_ID": release.get("order_id") or "",
                 "HARNESS_PRODUCT_HOST": self.settings.product_host,
                 "HARNESS_PRODUCT_PORT": str(port),
+                "HARNESS_DB_PATH": str(self.settings.db_path),
+                "HARNESS_WORKDIR": str(self.settings.data_dir),
             }
         )
         log_file = log_path.open("a", encoding="utf-8")
@@ -197,16 +205,50 @@ class DeploymentManager:
     def product_base_url(self, release: dict[str, Any]) -> str:
         return self._base_url(int(release["port"]))
 
-    @staticmethod
-    def release_to_public_dict(release: dict[str, Any]) -> dict[str, Any]:
+    def release_to_public_dict(
+        self, release: dict[str, Any] | None = None, *, public_url: str | None = None
+    ) -> dict[str, Any]:
+        """Return the contract-valid release dict sent to the world.
+
+        Callable as ``manager.release_to_public_dict(release)`` or, for
+        compatibility with the old static helper, directly on the class.
+        """
+        settings = getattr(self, "settings", None)
+        if release is None and isinstance(self, dict):
+            release = self
+        if release is None:
+            raise TypeError("release_to_public_dict requires a release dict")
+        product_id = str(release["product_id"])
         public: dict[str, Any] = {
-            "product_id": release["product_id"],
+            "product_id": product_id,
             "version": release["version"],
-            "repo_url": release.get("repo_url") or "",
-            "commit_sha": release.get("commit_sha") or "",
         }
-        if release.get("image_digest"):
-            public["image_digest"] = release["image_digest"]
-        if release.get("notes"):
-            public["notes"] = release["notes"]
+        repo_url = release.get("repo_url")
+        if isinstance(repo_url, str):
+            candidate = repo_url.strip()
+            if _HTTPS_URL_RE.fullmatch(candidate):
+                public["repo_url"] = candidate
+        commit_sha = release.get("commit_sha")
+        if isinstance(commit_sha, str):
+            candidate = commit_sha.strip().lower()
+            if _COMMIT_SHA_RE.fullmatch(candidate):
+                public["commit_sha"] = candidate
+        image_digest = release.get("image_digest")
+        if isinstance(image_digest, str):
+            candidate = image_digest.strip()
+            if _IMAGE_DIGEST_RE.fullmatch(candidate):
+                public["image_digest"] = candidate
+        if public_url is None:
+            base = settings.public_url if settings is not None else "https://forge.yautomations.com"
+        else:
+            base = public_url
+        webhook_url = ""
+        base_text = str(base or "").strip().rstrip("/")
+        if _HTTPS_URL_RE.fullmatch(base_text):
+            webhook_url = f"{base_text}/hooks/{product_id}"
+        if webhook_url and _HTTPS_URL_RE.fullmatch(webhook_url):
+            public["webhook_url"] = webhook_url
+        notes = release.get("notes")
+        if notes:
+            public["notes"] = str(notes)[:_RELEASE_NOTES_MAX_CHARS]
         return public

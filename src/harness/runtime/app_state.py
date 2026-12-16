@@ -1,0 +1,804 @@
+"""Small synchronous SQLite helper for the interim Halden delivery handler.
+
+The product subprocess is a ``ThreadingHTTPServer`` and the approval webhook may
+run in the main harness process, so this module uses short-lived sync sqlite3
+connections with ``busy_timeout`` and explicit ``BEGIN IMMEDIATE`` transactions
+around effects/approvals/events.  All writes are small and committed promptly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+_UNSET = object()
+
+
+def _utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _loads(value: Any, default: Any = None) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (dict, list)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _dumps(value: Any) -> str | None:
+    if value is None:
+        return None
+    return json.dumps(value, default=str)
+
+
+def _age_seconds(value: Any) -> float | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+
+
+def resolve_db_path(
+    db_path: str | Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> str | None:
+    """Locate the harness SQLite DB without ever creating a new empty file."""
+    env = os.environ if environ is None else environ
+    if db_path:
+        return str(Path(db_path).expanduser())
+    explicit = env.get("HARNESS_DB_PATH")
+    if explicit:
+        return str(Path(explicit).expanduser())
+    for key in ("HARNESS_WORKDIR", "SIMHOURS_WORKDIR"):
+        value = env.get(key)
+        if value:
+            return str((Path(value).expanduser() / "harness.db"))
+    fallback = Path("var") / "harness.db"
+    if fallback.is_file():
+        return str(fallback)
+    return None
+
+
+def _valid_world(world: Any) -> bool:
+    return (
+        isinstance(world, dict)
+        and isinstance(world.get("mcp_url"), str)
+        and bool(world.get("mcp_url"))
+        and isinstance(world.get("app_token"), str)
+        and bool(world.get("app_token"))
+    )
+
+
+class AppState:
+    def __init__(self, path: str | Path | None) -> None:
+        self.path: str | None = str(Path(path).expanduser()) if path else None
+        self.available: bool = bool(self.path and Path(self.path).is_file())
+
+    # ------------------------------------------------------------- sqlite io
+
+    def _connect(self) -> sqlite3.Connection:
+        if not self.available or not self.path:
+            raise sqlite3.OperationalError("harness database is not available")
+        conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _effect_row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        data = dict(row)
+        data["request"] = _loads(data.pop("request_json", None), {}) or {}
+        data["response"] = _loads(data.pop("response_json", None), None)
+        return data
+
+    def _approval_row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        data = dict(row)
+        data["request"] = _loads(data.pop("request_json", None), {}) or {}
+        return data
+
+    def _event_row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        data = dict(row)
+        data["result"] = _loads(data.pop("result_json", None), {}) or {}
+        return data
+
+    # ------------------------------------------------------ order/product read
+
+    def _load_product_context(
+        self,
+        product_id: str,
+        *,
+        env_order_id: str | None = None,
+        env_run_id: str | None = None,
+        prefer_webhook: bool = False,
+    ) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            try:
+                product_row = conn.execute(
+                    "SELECT * FROM products WHERE product_id = ?", (product_id,)
+                ).fetchone()
+            except sqlite3.Error:
+                product_row = None
+            try:
+                rows = conn.execute(
+                    "SELECT rowid AS _rowid, * FROM orders WHERE product_id = ? ORDER BY rowid ASC",
+                    (product_id,),
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+            if not rows and env_order_id:
+                rows = conn.execute(
+                    "SELECT rowid AS _rowid, * FROM orders WHERE order_id = ? ORDER BY rowid ASC",
+                    (env_order_id,),
+                ).fetchall()
+            if not rows:
+                return None
+            product = dict(product_row) if product_row is not None else {}
+            orders: list[dict[str, Any]] = []
+            for row in rows:
+                order = dict(row)
+                order["world"] = _loads(order.pop("world_json", None), None)
+                orders.append(order)
+
+            origin_row: dict[str, Any] | None = None
+            origin_id = product.get("origin_order_id")
+            if origin_id:
+                origin_row = next((o for o in orders if o.get("order_id") == origin_id), None)
+            if origin_row is None:
+                origin_row = next((o for o in orders if o.get("kind") != "change"), None)
+            if origin_row is None:
+                origin_row = next((o for o in orders if o.get("kind") == "new_product"), None)
+            if origin_row is None:
+                origin_row = orders[0]
+
+            env_order = next((o for o in orders if env_order_id and o.get("order_id") == env_order_id), None)
+            world: dict[str, Any] | None = None
+            if prefer_webhook:
+                candidates = [
+                    o
+                    for o in orders
+                    if isinstance(o.get("world"), dict) and o["world"].get("webhook_secret")
+                ]
+                for candidate in reversed(candidates):
+                    w = candidate["world"]
+                    if w.get("mcp_url") and w.get("app_token"):
+                        world = w
+                        break
+                if world is None and candidates:
+                    world = candidates[-1]["world"]
+            if world is None and env_order is not None and _valid_world(env_order.get("world")):
+                world = env_order["world"]
+            if world is None:
+                for candidate in reversed(orders):
+                    if _valid_world(candidate.get("world")):
+                        world = candidate["world"]
+                        break
+            if world is None:
+                # Keep a world dict with a webhook_secret available even if the
+                # app token is missing (webhook route can then answer 401).
+                for candidate in reversed(orders):
+                    w = candidate.get("world")
+                    if isinstance(w, dict) and w.get("mcp_url"):
+                        world = w
+                        break
+            if world is None:
+                world = {}
+
+            active_version = product.get("active_version")
+            try:
+                rel = conn.execute(
+                    "SELECT version FROM releases WHERE product_id = ? AND status = 'active' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (product_id,),
+                ).fetchone()
+                if rel is not None and rel["version"]:
+                    active_version = rel["version"]
+            except sqlite3.Error:
+                pass
+
+            change_orders = [
+                {
+                    "order_id": o.get("order_id"),
+                    "virtual_now": o.get("virtual_now"),
+                    "created_at": o.get("created_at"),
+                    "state": o.get("state"),
+                    "request_text": o.get("request_text"),
+                }
+                for o in orders
+                if o.get("kind") == "change"
+            ]
+            client_name = (
+                origin_row.get("client_name")
+                or product.get("client_name")
+                or (env_order or {}).get("client_name")
+                or ""
+            )
+            request_text = origin_row.get("request_text") or (env_order or {}).get("request_text") or ""
+            run_id = (
+                env_run_id
+                or origin_row.get("run_id")
+                or product.get("run_id")
+                or (env_order or {}).get("run_id")
+                or ""
+            )
+            origin_order_id = (
+                product.get("origin_order_id")
+                or origin_row.get("order_id")
+                or (env_order or {}).get("order_id")
+                or ""
+            )
+            return {
+                "product_id": product_id,
+                "origin_order_id": str(origin_order_id),
+                "run_id": str(run_id),
+                "client_name": str(client_name),
+                "request_text": str(request_text),
+                "world": world,
+                "change_orders": change_orders,
+                "active_version": str(active_version) if active_version else None,
+                "orders": orders,
+            }
+        finally:
+            conn.close()
+
+    def get_product_context(
+        self,
+        product_id: str,
+        env_order_id: str | None = None,
+        env_run_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        try:
+            return self._load_product_context(
+                product_id, env_order_id=env_order_id, env_run_id=env_run_id
+            )
+        except sqlite3.Error:
+            return None
+
+    def get_product_webhook_context(self, product_id: str) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        try:
+            return self._load_product_context(product_id, prefer_webhook=True)
+        except sqlite3.Error:
+            return None
+
+    # ------------------------------------------------------------- effects
+
+    def get_effect(self, key: str) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM effects WHERE idempotency_key = ?", (key,)).fetchone()
+            return self._effect_row(row)
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def claim_effect(
+        self,
+        key: str,
+        *,
+        product_id: str | None = None,
+        run_id: str | None = None,
+        order_id: str | None = None,
+        delivery_id: str | None = None,
+        operation: str | None = None,
+        request_data: dict[str, Any] | None = None,
+        stale_seconds: float = 45.0,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if not self.available:
+            return "unavailable", None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM effects WHERE idempotency_key = ?", (key,)).fetchone()
+            now = _utcnow()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO effects (idempotency_key, product_id, run_id, order_id, delivery_id, "
+                    "operation, request_json, status, response_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'processing', NULL, ?, ?)",
+                    (
+                        key,
+                        product_id,
+                        run_id,
+                        order_id,
+                        delivery_id,
+                        operation,
+                        _dumps(request_data or {}),
+                        now,
+                        now,
+                    ),
+                )
+                new = conn.execute(
+                    "SELECT * FROM effects WHERE idempotency_key = ?", (key,)
+                ).fetchone()
+                conn.execute("COMMIT")
+                return "claimed", self._effect_row(new)
+            status = str(row["status"] or "")
+            if status == "done":
+                conn.execute("COMMIT")
+                return "done", self._effect_row(row)
+            if status == "processing":
+                age = _age_seconds(row["updated_at"])
+                if age is not None and age < stale_seconds:
+                    conn.execute("COMMIT")
+                    return "busy", self._effect_row(row)
+            conn.execute(
+                "UPDATE effects SET status = 'processing', updated_at = ?, "
+                "delivery_id = COALESCE(?, delivery_id) WHERE idempotency_key = ?",
+                (now, delivery_id, key),
+            )
+            new = conn.execute("SELECT * FROM effects WHERE idempotency_key = ?", (key,)).fetchone()
+            conn.execute("COMMIT")
+            return "claimed", self._effect_row(new)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def update_effect(
+        self,
+        key: str,
+        *,
+        status: str | None = None,
+        response: Any = _UNSET,
+        request_data: Any = _UNSET,
+        request_patch: dict[str, Any] | None = None,
+        delivery_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM effects WHERE idempotency_key = ?", (key,)).fetchone()
+            if row is None:
+                conn.execute("COMMIT")
+                return None
+            now = _utcnow()
+            fields: list[str] = ["updated_at = ?"]
+            params: list[Any] = [now]
+            if status is not None:
+                fields.append("status = ?")
+                params.append(status)
+            if response is not _UNSET:
+                fields.append("response_json = ?")
+                params.append(_dumps(response) if response is not None else None)
+            if request_data is not _UNSET:
+                fields.append("request_json = ?")
+                params.append(_dumps(request_data) if request_data is not None else None)
+            elif request_patch:
+                current = _loads(row["request_json"], {}) or {}
+                if not isinstance(current, dict):
+                    current = {}
+                current.update(request_patch)
+                fields.append("request_json = ?")
+                params.append(_dumps(current))
+            if delivery_id is not None:
+                fields.append("delivery_id = ?")
+                params.append(delivery_id)
+            params.append(key)
+            conn.execute(f"UPDATE effects SET {', '.join(fields)} WHERE idempotency_key = ?", tuple(params))
+            new = conn.execute("SELECT * FROM effects WHERE idempotency_key = ?", (key,)).fetchone()
+            conn.execute("COMMIT")
+            return self._effect_row(new)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def complete_effect(
+        self,
+        key: str,
+        *,
+        status: str = "done",
+        response: Any = _UNSET,
+        request_data: Any = _UNSET,
+        request_patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        return self.update_effect(
+            key,
+            status=status,
+            response=response,
+            request_data=request_data,
+            request_patch=request_patch,
+        )
+
+    def fail_effect(self, key: str, *, status: str = "retry", error: Any = _UNSET) -> dict[str, Any] | None:
+        return self.update_effect(key, status=status, response=error)
+
+    def reclaim_followup(
+        self,
+        key: str,
+        *,
+        old_hash: str,
+        new_hash: str,
+        patch: dict[str, Any] | None = None,
+        expected_state: str = "awaiting_offer",
+    ) -> tuple[bool, dict[str, Any] | None]:
+        if not self.available:
+            return False, None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM effects WHERE idempotency_key = ?", (key,)).fetchone()
+            if row is None or row["status"] != "done":
+                conn.execute("COMMIT")
+                return False, self._effect_row(row)
+            req = _loads(row["request_json"], {}) or {}
+            resp = _loads(row["response_json"], {}) or {}
+            if not isinstance(req, dict) or req.get("content_hash") != old_hash:
+                conn.execute("COMMIT")
+                return False, self._effect_row(row)
+            if not isinstance(resp, dict) or resp.get("state") != expected_state:
+                conn.execute("COMMIT")
+                return False, self._effect_row(row)
+            merged = dict(req)
+            if patch:
+                merged.update(patch)
+            merged["content_hash"] = new_hash
+            merged["followup_of_hash"] = old_hash
+            merged["previous_response"] = resp
+            now = _utcnow()
+            conn.execute(
+                "UPDATE effects SET status = 'processing', request_json = ?, response_json = NULL, "
+                "updated_at = ? WHERE idempotency_key = ?",
+                (_dumps(merged), now, key),
+            )
+            new = conn.execute(
+                "SELECT * FROM effects WHERE idempotency_key = ?", (key,)
+            ).fetchone()
+            conn.execute("COMMIT")
+            return True, self._effect_row(new)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------- approvals
+
+    def save_approval_pending(
+        self,
+        approval_id: str,
+        *,
+        product_id: str,
+        order_id: str,
+        delivery_id: str | None,
+        run_id: str,
+        request_data: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if not self.available or not approval_id:
+            return None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = _utcnow()
+            conn.execute(
+                "INSERT INTO approvals (approval_id, product_id, order_id, delivery_id, run_id, "
+                "status, request_json, decided_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, ?) "
+                "ON CONFLICT(approval_id) DO NOTHING",
+                (approval_id, product_id, order_id, delivery_id, run_id, _dumps(request_data), now),
+            )
+            row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            conn.execute("COMMIT")
+            return self._approval_row(row)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            return self._approval_row(row)
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def claim_approval_decision(
+        self,
+        approval_id: str,
+        decision: str,
+        *,
+        product_id: str | None = None,
+        event_meta: dict[str, Any] | None = None,
+        stale_seconds: float = 60.0,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if not self.available:
+            return "unknown", None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None:
+                conn.execute("COMMIT")
+                return "unknown", None
+            if product_id and row["product_id"] and row["product_id"] != product_id:
+                conn.execute("COMMIT")
+                return "unknown", self._approval_row(row)
+            status = str(row["status"] or "")
+            req = _loads(row["request_json"], {}) or {}
+            if not isinstance(req, dict):
+                req = {}
+            meta = event_meta if isinstance(event_meta, dict) else {}
+            merged = dict(req)
+            if meta:
+                merged["decision_meta"] = meta
+            by = meta.get("by") if isinstance(meta.get("by"), str) else ""
+            if by:
+                merged["decision_by"] = by
+            event_id = meta.get("event_id") or meta.get("webhook_id") or ""
+            if event_id:
+                merged["decision_event_id"] = str(event_id)
+            now = _utcnow()
+
+            processing = f"{decision}_processing"
+            pending_retry = f"{decision}_pending"
+            if status == "pending" or status == pending_retry:
+                merged["decision"] = decision
+                merged["decision_started_at"] = now
+                conn.execute(
+                    "UPDATE approvals SET status = ?, decided_at = ?, "
+                    "request_json = ? WHERE approval_id = ?",
+                    (processing, now, _dumps(merged), approval_id),
+                )
+                new = conn.execute(
+                    "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+                conn.execute("COMMIT")
+                return "claimed", self._approval_row(new)
+            if status == processing:
+                age = _age_seconds(row["decided_at"] or row["created_at"])
+                if age is not None and age < stale_seconds:
+                    conn.execute("COMMIT")
+                    return "busy", self._approval_row(row)
+                merged["decision"] = decision
+                merged["decision_started_at"] = now
+                conn.execute(
+                    "UPDATE approvals SET status = ?, decided_at = ?, request_json = ? "
+                    "WHERE approval_id = ?",
+                    (processing, now, _dumps(merged), approval_id),
+                )
+                new = conn.execute(
+                    "SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)
+                ).fetchone()
+                conn.execute("COMMIT")
+                return "claimed", self._approval_row(new)
+            if status == decision:
+                conn.execute("COMMIT")
+                return "done", self._approval_row(row)
+            conn.execute("COMMIT")
+            return "conflict", self._approval_row(row)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def complete_approval(
+        self,
+        approval_id: str,
+        decision: str,
+        result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None:
+                conn.execute("COMMIT")
+                return None
+            req = _loads(row["request_json"], {}) or {}
+            if not isinstance(req, dict):
+                req = {}
+            req["result"] = result
+            req["completed_at"] = _utcnow()
+            now = _utcnow()
+            conn.execute(
+                "UPDATE approvals SET status = ?, decided_at = COALESCE(decided_at, ?), "
+                "request_json = ? WHERE approval_id = ?",
+                (decision, now, _dumps(req), approval_id),
+            )
+            new = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            conn.execute("COMMIT")
+            return self._approval_row(new)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def fail_approval_decision(
+        self,
+        approval_id: str,
+        decision: str,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None:
+                conn.execute("COMMIT")
+                return None
+            req = _loads(row["request_json"], {}) or {}
+            if not isinstance(req, dict):
+                req = {}
+            if error:
+                req["last_error"] = error
+            now = _utcnow()
+            conn.execute(
+                "UPDATE approvals SET status = ?, decided_at = COALESCE(decided_at, ?), "
+                "request_json = ? WHERE approval_id = ?",
+                (f"{decision}_pending", now, _dumps(req), approval_id),
+            )
+            new = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            conn.execute("COMMIT")
+            return self._approval_row(new)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    # ---------------------------------------------------------------- events
+
+    def get_event(self, event_id: str) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+            return self._event_row(row)
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def claim_event(
+        self,
+        event_id: str,
+        *,
+        product_id: str | None = None,
+        order_id: str | None = None,
+        delivery_id: str | None = None,
+        event_type: str | None = None,
+        stale_seconds: float = 45.0,
+    ) -> tuple[str, dict[str, Any] | None]:
+        if not self.available:
+            return "unavailable", None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+            now = _utcnow()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO events (event_id, product_id, order_id, delivery_id, event_type, "
+                    "processed_at, result_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        event_id,
+                        product_id,
+                        order_id,
+                        delivery_id,
+                        event_type,
+                        now,
+                        _dumps({"state": "processing"}),
+                    ),
+                )
+                new = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+                conn.execute("COMMIT")
+                return "claimed", self._event_row(new)
+            result = _loads(row["result_json"], {}) or {}
+            state = result.get("state") if isinstance(result, dict) else ""
+            if state == "processing":
+                age = _age_seconds(row["processed_at"])
+                if age is not None and age < stale_seconds:
+                    conn.execute("COMMIT")
+                    return "busy", self._event_row(row)
+                conn.execute(
+                    "UPDATE events SET processed_at = ?, result_json = ? WHERE event_id = ?",
+                    (now, _dumps({"state": "processing"}), event_id),
+                )
+                new = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+                conn.execute("COMMIT")
+                return "claimed", self._event_row(new)
+            if state == "retry":
+                conn.execute(
+                    "UPDATE events SET processed_at = ?, result_json = ? WHERE event_id = ?",
+                    (now, _dumps({"state": "processing"}), event_id),
+                )
+                new = conn.execute("SELECT * FROM events WHERE event_id = ?", (event_id,)).fetchone()
+                conn.execute("COMMIT")
+                return "claimed", self._event_row(new)
+            conn.execute("COMMIT")
+            return "done", self._event_row(row)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def complete_event(self, event_id: str, result: dict[str, Any], *, state: str = "done") -> None:
+        if not self.available:
+            return
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = _utcnow()
+            conn.execute(
+                "UPDATE events SET processed_at = ?, result_json = ? WHERE event_id = ?",
+                (now, _dumps({"state": state, "result": result}), event_id),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()

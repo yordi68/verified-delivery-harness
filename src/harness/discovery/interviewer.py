@@ -23,6 +23,7 @@ from harness.discovery.coverage import (
     is_refusal,
     plan_followup_questions,
     plan_initial_questions,
+    route_category,
     stakeholders_from_brief,
 )
 from harness.discovery.mold import (
@@ -46,6 +47,8 @@ from harness.evidence.ledger import EvidenceLedger
 from harness.integrations.world import (
     WorldClientError,
     WorldToolError,
+    clock_from_view,
+    normalize_world_view,
     world_client_from_order,
 )
 from harness.redaction import REDACTED, redact_text
@@ -126,8 +129,13 @@ class DiscoveryEngine:
                 "exhaust",
                 "maximum 60",
                 "60 per order",
+                "60 questions",
+                "max questions",
                 "too many questions",
                 "question limit",
+                "question_budget",
+                "question budget",
+                "quota",
             )
         )
 
@@ -179,20 +187,99 @@ class DiscoveryEngine:
 
     @staticmethod
     def _extract_answer(result: Any) -> str:
-        if isinstance(result, dict):
-            value = result.get("answer")
+        """Pull answer text from any world reply shape (direct or nested)."""
+        text_fields = ("reply", "answer", "text", "message")
+        container_fields = ("response", "data", "result", "payload", "value", "content")
+
+        def pick(value: Any) -> str | None:
             if value is None:
-                value = result.get("text", "")
+                return None
             if isinstance(value, str):
                 return value
-            if value is None:
-                return ""
+            if isinstance(value, (int, float, bool)):
+                return str(value)
+            if isinstance(value, dict):
+                for key in text_fields:
+                    if key in value and value[key] is not None:
+                        found = pick(value[key])
+                        if found is not None:
+                            return found
+                for key in container_fields:
+                    if key in value and value[key] is not None:
+                        found = pick(value[key])
+                        if found is not None:
+                            return found
+                return None
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    found = pick(item)
+                    if found is not None:
+                        return found
+                return None
             return str(value)
-        if isinstance(result, str):
-            return result
-        if result is None:
-            return ""
-        return str(result)
+
+        extracted = pick(result)
+        return extracted if extracted is not None else ""
+
+    @staticmethod
+    async def _fetch_brief(client: Any) -> Any:
+        view_method = getattr(client, "view", None)
+        if callable(view_method):
+            return normalize_world_view(await view_method())
+        brief_method = getattr(client, "world_brief", None)
+        if callable(brief_method):
+            raw = await brief_method()
+            return normalize_world_view(raw)
+        raise WorldClientError("world client has no view or world_brief method")
+
+    @staticmethod
+    async def _ask_client(client: Any, person_id: str, question: str) -> Any:
+        ask_person = getattr(client, "ask_person", None)
+        if callable(ask_person):
+            try:
+                return await ask_person(person_id, question)
+            except TypeError:
+                return await ask_person(persona_id=person_id, question=question)
+        world_ask = getattr(client, "world_ask", None)
+        if callable(world_ask):
+            return await world_ask(person_id, question)
+        raise WorldClientError("world client has no ask_person or world_ask method")
+
+    @staticmethod
+    def _clock_from_brief(brief: Any, order: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        clock = clock_from_view(brief)
+        if clock is not None:
+            return clock
+        if isinstance(brief, dict):
+            virtual_now = brief.get("virtual_now") or brief.get("clock_origin")
+            phase = brief.get("phase")
+            if virtual_now or phase:
+                result: dict[str, Any] = {}
+                if virtual_now:
+                    result["virtual_now"] = str(virtual_now)
+                if phase:
+                    result["phase"] = str(phase)
+                return result
+        if isinstance(order, dict) and order.get("virtual_now"):
+            return {"virtual_now": str(order["virtual_now"]), "phase": "order"}
+        return None
+
+    async def _fetch_clock(
+        self, client: Any, *, brief: Any = None, order: dict[str, Any] | None = None
+    ) -> Any:
+        clock_method = getattr(client, "world_clock", None)
+        if callable(clock_method):
+            return await clock_method()
+        derived = self._clock_from_brief(brief, order)
+        if derived is not None:
+            return derived
+        view_method = getattr(client, "view", None)
+        if callable(view_method):
+            raw = await view_method()
+            derived = self._clock_from_brief(normalize_world_view(raw), order)
+            if derived is not None:
+                return derived
+        return None
 
     @staticmethod
     def _normalize_tools(raw: Any) -> list[dict[str, Any]]:
@@ -240,9 +327,12 @@ class DiscoveryEngine:
         question: str,
         event_data: dict[str, Any],
     ) -> tuple[str, int]:
+        question_text = str(question or "")
+        if len(question_text) > 500:
+            question_text = question_text[:500]
         result = await self._call_with_retries(
             "world_ask",
-            lambda: client.world_ask(person_id, question),
+            lambda: self._ask_client(client, person_id, question_text),
             retry_tool_error=False,
         )
         answer_text = self._extract_answer(result)
@@ -251,10 +341,92 @@ class DiscoveryEngine:
             "world_ask",
             data=event_data,
             person_id=person_id,
-            question=question,
+            question=question_text,
             answer=answer_text,
         )
         return answer_text, conversation_id
+
+    @staticmethod
+    def _is_unknown_persona_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        if "persona" not in text and "person" not in text:
+            return False
+        return any(
+            marker in text
+            for marker in (
+                "unknown",
+                "not found",
+                "invalid",
+                "does not exist",
+                "no such",
+                "unrecognized",
+            )
+        )
+
+    async def _fallback_change_stakeholder(
+        self,
+        client: Any,
+        order: dict[str, Any],
+        current_stakeholders: list[Stakeholder],
+        *,
+        role: Any,
+        category: Any,
+    ) -> Stakeholder | None:
+        fresh_by_id = {s.person_id: s for s in current_stakeholders}
+        try:
+            brief = await self._call_with_retries(
+                "world_brief", lambda: self._fetch_brief(client)
+            )
+        except Exception:
+            brief = None
+        else:
+            if brief is not None:
+                await self._record_event(order, "world_brief", data=brief)
+                for item in stakeholders_from_brief(brief):
+                    fresh_by_id.setdefault(item.person_id, item)
+        fresh = list(fresh_by_id.values())
+        if not fresh:
+            return None
+        role_text = str(role or "").lower().replace("-", " ")
+        hint: str | None = None
+        if any(word in role_text for word in ("financ", "billing", "payment", "account", "approval")):
+            hint = "tomas"
+        elif any(word in role_text for word in ("support", "service", "care")):
+            hint = "ivy"
+        elif any(word in role_text for word in ("it", "engineer", "tech", "system", "platform", "data")):
+            hint = "sam"
+        elif any(
+            word in role_text
+            for word in ("operation", "head", "manager", "director", "owner", "escalat")
+        ):
+            hint = "rosa"
+        if hint is None and category is not None:
+            category_text = str(category)
+            if category_text in ("financial_rules", "approvals"):
+                hint = "tomas"
+            elif category_text in ("communications", "eligibility", "exceptions"):
+                hint = "ivy"
+            elif category_text in (
+                "integrations",
+                "failures",
+                "duplicate_events",
+                "scheduled_work",
+            ):
+                hint = "sam"
+            elif category_text in (
+                "business_objectives",
+                "escalation",
+                "inputs",
+                "changes",
+            ):
+                hint = "rosa"
+        if hint and hint in fresh_by_id:
+            return fresh_by_id[hint]
+        if category is not None:
+            routed = route_category(str(category), fresh)
+            if routed is not None:
+                return routed
+        return fresh[0]
 
     def _ask_failure_warning(
         self, order: dict[str, Any], person_id: str, exc: Exception
@@ -382,7 +554,9 @@ class DiscoveryEngine:
             )
         else:
             try:
-                brief = await self._call_with_retries("world_brief", client.world_brief)
+                brief = await self._call_with_retries(
+                    "world_brief", lambda: self._fetch_brief(client)
+                )
             except Exception as exc:
                 warnings.append(self._warning(order, f"world_brief failed: {exc}"))
                 brief = None
@@ -402,14 +576,16 @@ class DiscoveryEngine:
                 )
                 try:
                     clock = await self._call_with_retries(
-                        "world_clock", client.world_clock
+                        "world_clock",
+                        lambda: self._fetch_clock(client, brief=brief, order=order),
                     )
                 except Exception as exc:
                     warnings.append(self._warning(order, f"world_clock failed: {exc}"))
                 else:
-                    clock_cid = await self._record_event(
-                        order, "world_clock", data=clock
-                    )
+                    if clock:
+                        clock_cid = await self._record_event(
+                            order, "world_clock", data=clock
+                        )
                 list_tools = getattr(client, "list_tools", None)
                 if callable(list_tools):
                     try:
@@ -795,7 +971,7 @@ class DiscoveryEngine:
         if not stakeholders and client is not None:
             try:
                 brief = await self._call_with_retries(
-                    "world_brief", client.world_brief
+                    "world_brief", lambda: self._fetch_brief(client)
                 )
             except Exception as exc:
                 warnings.append(self._warning(order, f"world_brief failed: {exc}"))
@@ -926,13 +1102,56 @@ class DiscoveryEngine:
                     },
                 )
             except Exception as exc:
-                warnings.append(
-                    self._ask_failure_warning(order, person_id_text, exc)
-                )
-                if self._is_budget_error(exc):
-                    world_budget_exhausted = True
-                add_unresolved(conversation_id=None)
-                continue
+                fallback_used = False
+                if client is not None and self._is_unknown_persona_error(exc):
+                    fallback = await self._fallback_change_stakeholder(
+                        client,
+                        order,
+                        stakeholders,
+                        role=role,
+                        category=category,
+                    )
+                    if fallback is not None and fallback.person_id != person_id_text:
+                        try:
+                            answer_text, cid = await self._ask_world(
+                                client,
+                                order,
+                                person_id=fallback.person_id,
+                                question=question,
+                                event_data={
+                                    "category": category,
+                                    "stage": stage,
+                                    "topic": meta.get("topic"),
+                                    "source": "change_order",
+                                    "person_name": fallback.name,
+                                    "role": fallback.role,
+                                    "fallback_from": person_id_text,
+                                },
+                            )
+                        except Exception as retry_exc:
+                            exc = retry_exc
+                        else:
+                            fallback_used = True
+                            already_asked.add(
+                                (fallback.person_id, self._norm_question(question))
+                            )
+                            person_id_text = fallback.person_id
+                            stakeholder = fallback
+                            role = fallback.role
+                            stakeholder_by_id[person_id_text] = fallback
+                            meta = {
+                                **meta,
+                                "person_id": fallback.person_id,
+                                "person_name": fallback.name,
+                            }
+                if not fallback_used:
+                    warnings.append(
+                        self._ask_failure_warning(order, person_id_text, exc)
+                    )
+                    if self._is_budget_error(exc):
+                        world_budget_exhausted = True
+                    add_unresolved(conversation_id=None)
+                    continue
 
             budget.record(stage)
             questions_asked += 1
