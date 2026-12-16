@@ -221,7 +221,28 @@ docker run --rm -p 8000:8000 \
 
 The image is `python:3.12-slim` with `git`, the package installed via pip, `CMD ["python", "-m", "harness.main"]`, serving on `$PORT` and using `SIMHOURS_WORKDIR`.
 
-**Verified on 2026-12-15 (Sprint 1-2)**: built `forge-harness:sprint1-2` for `linux/amd64` (OrbStack) and ran the full local contract check against the running container (18/18 checks passed; evidence and git product repo written to the mounted `/work`). The image has not yet been pushed to a registry or run inside the Sim Hours sandbox, and the Dockerfile has not been rebuilt or re-verified with the Phase 3 discovery/mold changes.
+**Verified on 2026-12-15 (Sprint 1-2)**: built `forge-harness:sprint1-2` for `linux/amd64` (OrbStack) and ran the full local contract check against the running container (18/18 checks passed; evidence and git product repo written to the mounted `/work`). The image has not yet been pushed to a registry or run inside the Sim Hours sandbox, and the Dockerfile has not been rebuilt or re-verified with the Phase 3 discovery/mold changes. CI rebuilds and smoke-tests the full Dockerfile on every run; production uses the overlay deployment below.
+
+### CI/CD and automatic deployment
+
+`.github/workflows/ci-cd.yml` runs on pull requests, pushes to `main` and `workflow_dispatch` (permissions: `contents: read`). Runs are serialized per ref; PR runs may cancel older PR runs, while `main` runs never cancel an in-flight deploy.
+
+- **`test`** (`ubuntu-latest`, Python 3.12 via `uv`): `uv sync --frozen`, `uv run pytest` (all 206 tests, including integration tests), then `docker build --platform linux/amd64 -t forge-harness:ci .` and a container smoke test of `GET /health` on port 18000.
+- **`deploy`** (only after `test` passes, on `push` to `main` or `workflow_dispatch` on `main`): configures SSH from GitHub secrets and runs `scripts/deploy_vps.sh`, which sends a minimal source archive (`src/harness`, `scripts/Dockerfile.overlay`, `scripts/remote_deploy.sh`, `Dockerfile`, `pyproject.toml`, `README.md`) over SSH to a temporary directory and runs `scripts/remote_deploy.sh`. On the VPS it builds the overlay image `forge-harness:<short-sha>` from `forge-harness:base` (if missing, tags `forge-harness:sprint1-2` as the base or falls back to building the repo `Dockerfile`), replaces container `forge-harness` with the same `--env-file`, `/work` volume, `127.0.0.1:8000:8000` binding and `--restart unless-stopped`, and polls `http://127.0.0.1:8000/health` for up to 30 seconds. The workflow then verifies the public `PUBLIC_URL/health` endpoint reports `"status":"ok"`.
+- **Preserved state and rollback**: `/home/yo/forge-harness/forge.env` is only passed to `docker run --env-file` (never printed or copied) and `/home/yo/forge-harness/work` stays mounted at `/work`. If the new container fails to become healthy, its last 100 log lines are printed, the previous image is restarted with the same env/mounts/port, `/health` is re-checked, and the job exits nonzero (rollback status is reported). Previous images are kept for manual rollback.
+
+Required GitHub secrets: `VPS_HOST`, `VPS_SSH_KEY` (private key for `VPS_USER`), `VPS_KNOWN_HOSTS` (`known_hosts` line(s) for the VPS host key). Optional: `VPS_USER` (default `yo`), `VPS_PORT` (default `22`), `PUBLIC_URL` (default `https://forge.yautomations.com`).
+
+Manual deployment from a workstation (works with an SSH alias or an explicit host/key):
+
+```bash
+VPS_HOST=my-vps ./scripts/deploy_vps.sh
+# or:
+VPS_HOST=62.171.140.128 VPS_USER=yo VPS_SSH_KEY_FILE=~/.ssh/id_ed25519 \
+  PUBLIC_URL=https://forge.yautomations.com ./scripts/deploy_vps.sh
+```
+
+`DEPLOY_TAG` defaults to the 12-character git SHA, and `BASE_IMAGE` defaults to `forge-harness:base`. If `PUBLIC_URL` is set, `scripts/deploy_vps.sh` verifies `${PUBLIC_URL%/}/health` after the remote deployment succeeds. If the local health check fails, the remote script restores the previous container image and exits nonzero; if the public check fails after a successful local deploy, the command also exits nonzero.
 
 ---
 

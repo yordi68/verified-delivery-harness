@@ -1,0 +1,4 @@
+ARG BASE_IMAGE=forge-harness:base
+FROM ${BASE_IMAGE}
+COPY src/harness /usr/local/lib/python3.12/site-packages/harness
+RUN find /usr/local/lib/python3.12/site-packages/harness -name __pycache__ -type d -exec rm -rf {} +

@@ -1,0 +1,136 @@
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Serialize runs per ref. PR runs may cancel each other; main/run deploys must
+# never be cancelled mid-swap, so later runs wait for the in-flight deploy.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Test and verify Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies
+        run: uv sync --frozen
+
+      - name: Run test suite
+        run: uv run pytest
+
+      - name: Build Docker image
+        timeout-minutes: 10
+        run: docker build --platform linux/amd64 -t forge-harness:ci .
+
+      - name: Smoke test container health
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          docker run -d --name forge-ci-smoke \
+            -p 18000:8000 \
+            -e SIMHOURS_REGISTRATION_SECRET=whsec_Zm9yZ2UtbG9jYWwtY29udHJhY3QtY2hlY2sta2V5LTAx \
+            forge-harness:ci
+          cleanup() { docker rm -f forge-ci-smoke >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          healthy=0
+          for _ in $(seq 1 30); do
+            body="$(curl -fsS --max-time 2 http://127.0.0.1:18000/health 2>/dev/null || true)"
+            if printf '%s' "$body" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+              printf 'Health response: %s\n' "$body"
+              healthy=1
+              break
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' forge-ci-smoke 2>/dev/null || echo false)" != "true" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "$healthy" -ne 1 ]; then
+            echo "Container failed health check" >&2
+            docker logs forge-ci-smoke || true
+            exit 1
+          fi
+
+  deploy:
+    name: Deploy to VPS
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER || 'yo' }}
+      VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+      PUBLIC_URL: ${{ secrets.PUBLIC_URL || 'https://forge.yautomations.com' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VPS_HOST:-}" ]; then
+            echo "::error::Missing required GitHub secret: VPS_HOST"
+            exit 1
+          fi
+          if [ -z "${VPS_SSH_KEY:-}" ]; then
+            echo "::error::Missing required GitHub secret: VPS_SSH_KEY"
+            exit 1
+          fi
+          if [ -z "${VPS_KNOWN_HOSTS:-}" ]; then
+            echo "::error::Missing required GitHub secret: VPS_KNOWN_HOSTS"
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          (umask 077 && printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/deploy_key")
+          chmod 600 "$HOME/.ssh/deploy_key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+      - name: Deploy to VPS
+        run: |
+          set -euo pipefail
+          export VPS_SSH_KEY_FILE="$HOME/.ssh/deploy_key"
+          export VPS_KNOWN_HOSTS_FILE="$HOME/.ssh/known_hosts"
+          export DEPLOY_TAG="${GITHUB_SHA::12}"
+          bash scripts/deploy_vps.sh
+
+      - name: Verify public health endpoint
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBLIC_URL:-}" ]; then
+            echo "::error::PUBLIC_URL is not configured"
+            exit 1
+          fi
+          url="${PUBLIC_URL%/}/health"
+          body="$(curl -fsS --retry 5 --retry-delay 2 --retry-connrefused --max-time 10 "$url")"
+          printf 'Public health response: %s\n' "$body"
+          if ! printf '%s' "$body" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+            echo "::error::Public health check did not report status ok: $url"
+            exit 1
+          fi
