@@ -101,6 +101,21 @@ class FakeRuntime:
         self.checked.append(product_id)
         return self.supports
 
+    def handle_delivery(self, request: dict[str, Any]) -> dict[str, Any]:
+        return {"status": "handled", "summary": "Fake generic runtime handled delivery."}
+
+
+def ready_probe(
+    state: Any, product_id: str, context: Any, environ: Any, **kwargs: Any
+) -> dict[str, Any]:
+    return {"ready": True, "code": "ready", "reason": "fake gateway ready"}
+
+
+def unready_probe(
+    state: Any, product_id: str, context: Any, environ: Any, **kwargs: Any
+) -> dict[str, Any]:
+    return {"ready": False, "code": "timeout", "reason": "model gateway request timed out"}
+
 
 def test_select_product_runtime_routes_halden_like_product_to_halden(tmp_path):
     db_path = make_db(tmp_path, client_name="Halden Trail", request_text="Build a refund desk")
@@ -127,6 +142,7 @@ def test_select_product_runtime_routes_configured_generic_product_to_generic(tmp
         db_path=db_path,
         product_id="prod-1",
         environ=GATEWAY_ENV,
+        readiness_probe=ready_probe,
     )
     assert selected is generic
     assert generic.checked == ["prod-1"]
@@ -145,11 +161,12 @@ def test_select_product_runtime_uses_model_gateway_row(tmp_path):
         db_path=db_path,
         product_id="prod-1",
         environ={},
+        readiness_probe=ready_probe,
     )
     assert selected is generic
 
 
-def test_select_product_runtime_falls_back_without_gateway(tmp_path):
+def test_select_product_runtime_blocks_without_gateway_not_halden(tmp_path):
     db_path = make_db(tmp_path)
     halden = FakeRuntime()
     generic = FakeRuntime()
@@ -160,11 +177,17 @@ def test_select_product_runtime_falls_back_without_gateway(tmp_path):
         product_id="prod-1",
         environ={},
     )
-    assert selected is halden
+    assert selected is not halden
+    assert selected is not generic
+    assert selected.code == "not_configured"
+    response = selected.handle_delivery({"product_id": "prod-1"})
+    assert response["status"] == "deferred"
+    assert "not ready" in response["summary"].lower()
+    assert "no unsafe action" in response["summary"].lower()
 
 
-def test_select_product_runtime_falls_back_without_mold(tmp_path):
-    db_path = make_db(tmp_path, with_mold=False)
+def test_select_product_runtime_blocks_unready_gateway_not_halden(tmp_path):
+    db_path = make_db(tmp_path)
     halden = FakeRuntime()
     generic = FakeRuntime()
     selected = select_product_runtime(
@@ -172,9 +195,33 @@ def test_select_product_runtime_falls_back_without_mold(tmp_path):
         generic_runtime=generic,
         db_path=db_path,
         product_id="prod-1",
-        environ={},
+        environ=GATEWAY_ENV,
+        readiness_probe=unready_probe,
     )
-    assert selected is halden
+    assert selected is not halden
+    assert selected is not generic
+    assert selected.code == "timeout"
+    response = selected.handle_delivery({"product_id": "prod-1"})
+    assert response["status"] == "deferred"
+    assert "timed out" in response["summary"]
+    assert generic.checked == ["prod-1"]
+
+
+def test_select_product_runtime_blocks_without_mold_not_halden(tmp_path):
+    db_path = make_db(tmp_path, with_mold=False)
+    halden = FakeRuntime()
+    generic = FakeRuntime(supports=False)
+    selected = select_product_runtime(
+        halden_runtime=halden,
+        generic_runtime=generic,
+        db_path=db_path,
+        product_id="prod-1",
+        environ=GATEWAY_ENV,
+        readiness_probe=ready_probe,
+    )
+    assert selected is not halden
+    assert selected.code == "mold_unavailable"
+    assert "no saved mold" in selected.summary.lower()
 
 
 def test_select_product_runtime_respects_supports_product(tmp_path):
@@ -187,9 +234,92 @@ def test_select_product_runtime_respects_supports_product(tmp_path):
         db_path=db_path,
         product_id="prod-1",
         environ=GATEWAY_ENV,
+        readiness_probe=ready_probe,
     )
-    assert selected is halden
+    assert selected is not halden
+    assert selected.code == "mold_unavailable"
     assert generic.checked == ["prod-1"]
+
+
+async def test_dispatch_readiness_probe_uses_real_gateway_response(tmp_path, monkeypatch):
+    from harness.runtime.model_gateway import clear_readiness_cache
+    from harness.sim.fake_model_gateway import FakeGatewayProcess
+
+    clear_readiness_cache()
+    db_path = make_db(tmp_path)
+    halden = FakeRuntime()
+    generic = FakeRuntime()
+    async with FakeGatewayProcess() as fake_gateway:
+        db = sqlite3.connect(db_path)
+        try:
+            db.execute(
+                "UPDATE orders SET model_gateway_json = ? WHERE product_id = 'prod-1'",
+                (json.dumps(fake_gateway.order_model_gateway()),),
+            )
+            db.commit()
+        finally:
+            db.close()
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", fake_gateway.model)
+        selected = select_product_runtime(
+            halden_runtime=halden,
+            generic_runtime=generic,
+            db_path=db_path,
+            product_id="prod-1",
+            environ={},
+        )
+        assert selected is generic
+        state = fake_gateway.read_state()
+        assert state["call_count"] == 1
+        cached = select_product_runtime(
+            halden_runtime=halden,
+            generic_runtime=generic,
+            db_path=db_path,
+            product_id="prod-1",
+            environ={},
+        )
+        assert cached is generic
+        assert fake_gateway.read_state()["call_count"] == 1
+    clear_readiness_cache()
+
+
+def test_model_gateway_readiness_probe_rejects_empty_and_error_responses():
+    from harness.runtime.model_gateway import ModelGateway
+
+    empty_gateway = ModelGateway(
+        {"openai_base_url": "https://gateway.example.test"},
+        environ={},
+        transport=lambda url, headers, payload, timeout: {
+            "choices": [{"message": {"content": "   "}}]
+        },
+    )
+    empty = empty_gateway.probe_readiness()
+    assert empty["ready"] is False
+    assert empty["code"] == "empty_response"
+
+    def failing_transport(url, headers, payload, timeout):
+        raise TimeoutError("timed out")
+
+    failing_gateway = ModelGateway(
+        {"openai_base_url": "https://gateway.example.test"},
+        environ={},
+        transport=failing_transport,
+    )
+    failed = failing_gateway.probe_readiness()
+    assert failed["ready"] is False
+    assert failed["code"] == "timeout"
+    assert "timed out" in failed["reason"]
+
+    live_gateway = ModelGateway(
+        {"openai_base_url": "https://gateway.example.test"},
+        environ={},
+        transport=lambda url, headers, payload, timeout: {
+            "choices": [{"message": {"content": "FORGE_READY"}}]
+        },
+    )
+    ready = live_gateway.probe_readiness()
+    assert ready["ready"] is True
+    assert ready["code"] == "ready"
+    assert ready["marker"] is True
 
 
 def test_select_product_runtime_missing_context_returns_halden(tmp_path):
@@ -242,9 +372,9 @@ def test_select_webhook_handler_routes_by_product_context(tmp_path):
     assert select_webhook_handler(db_path=generic_db, product_id="missing-product") == "halden"
 
 
-def test_select_webhook_handler_without_mold_or_gateway_falls_back(tmp_path):
+def test_select_webhook_handler_without_mold_or_gateway_routes_generic(tmp_path):
     db_path = make_db(tmp_path, with_mold=False)
-    assert select_webhook_handler(db_path=db_path, product_id="prod-1") == "halden"
+    assert select_webhook_handler(db_path=db_path, product_id="prod-1") == "generic"
 
 
 def test_select_webhook_handler_never_raises(tmp_path, monkeypatch):
@@ -257,11 +387,12 @@ def test_select_webhook_handler_never_raises(tmp_path, monkeypatch):
     assert select_webhook_handler(db_path=db_path, product_id="prod-1") == "halden"
 
 
-def test_placeholder_select_runtime_uses_dispatch_and_legacy_fallback(tmp_path):
+def test_placeholder_select_runtime_uses_dispatch_and_legacy_fallback(tmp_path, monkeypatch):
     db_path = make_db(
         tmp_path,
         model_gateway={"base_url": "https://gateway.example.test/v1", "model": "test-model"},
     )
+    monkeypatch.setattr(dispatch, "_probe_gateway_readiness", ready_probe)
     halden = FakeRuntime()
     generic = FakeRuntime()
     server = types.SimpleNamespace(

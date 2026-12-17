@@ -13,6 +13,7 @@ import math
 import os
 import sqlite3
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -150,6 +151,79 @@ class AppState:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
+
+    def _ensure_ledger_schema(self, conn: sqlite3.Connection) -> bool:
+        try:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'model_calls'"
+            ).fetchone()
+        except sqlite3.Error:
+            return False
+        if row is None:
+            return False
+        try:
+            columns = {
+                str(info["name"])
+                for info in conn.execute("PRAGMA table_info(model_calls)").fetchall()
+            }
+            for name, column_type in (
+                ("request_id", "TEXT"),
+                ("provider", "TEXT"),
+                ("pricing_status", "TEXT"),
+            ):
+                if name not in columns:
+                    conn.execute(
+                        f"ALTER TABLE model_calls ADD COLUMN {name} {column_type}"
+                    )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS model_budget_reservations ("
+                "reservation_id TEXT PRIMARY KEY, run_id TEXT, product_id TEXT, "
+                "order_id TEXT, stage TEXT, request_id TEXT, reserved_usd REAL NOT NULL, "
+                "actual_usd REAL, status TEXT NOT NULL, created_at TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_budget_reservations_run "
+                "ON model_budget_reservations(run_id, status)"
+            )
+        except sqlite3.Error:
+            return False
+        return True
+
+    @staticmethod
+    def _finite_cost(value: Any) -> float | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(parsed) or parsed < 0.0:
+            return None
+        return parsed
+
+    def _committed_budget(self, conn: sqlite3.Connection, run_id: str) -> float:
+        total = 0.0
+        rows = conn.execute(
+            "SELECT cost_usd FROM model_calls WHERE run_id = ?", (run_id,)
+        ).fetchall()
+        for row in rows:
+            cost = self._finite_cost(row["cost_usd"])
+            if cost is not None:
+                total += cost
+        try:
+            reservations = conn.execute(
+                "SELECT reserved_usd FROM model_budget_reservations "
+                "WHERE run_id = ? AND status IN ('reserved', 'unknown')",
+                (run_id,),
+            ).fetchall()
+        except sqlite3.Error:
+            reservations = []
+        for row in reservations:
+            reserved = self._finite_cost(row["reserved_usd"])
+            if reserved is not None:
+                total += reserved
+        return total
 
     def _effect_row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
@@ -1116,6 +1190,293 @@ class AppState:
             if conn is not None:
                 conn.close()
 
+    def get_run(self, run_id: str | None) -> dict[str, Any] | None:
+        if not self.available or not self.path or not run_id:
+            return None
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return dict(row) if row is not None else None
+        except sqlite3.Error:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def ensure_run(self, run_id: str | None, budget_usd: float | None = None) -> dict[str, Any] | None:
+        if not self.available or not self.path or not run_id:
+            return None
+        budget = self._finite_cost(budget_usd)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            now = _utcnow()
+            conn.execute(
+                "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+                "VALUES (?, 'open', ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+                "budget_usd = COALESCE(runs.budget_usd, excluded.budget_usd)",
+                (run_id, budget, now, now),
+            )
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            conn.execute("COMMIT")
+            return dict(row) if row is not None else None
+        except Exception:
+            try:
+                if conn is not None:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def set_run_budget(self, run_id: str | None, budget_usd: float | None) -> dict[str, Any] | None:
+        if not self.available or not self.path or not run_id:
+            return None
+        budget = self._finite_cost(budget_usd)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            now = _utcnow()
+            conn.execute(
+                "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+                "VALUES (?, 'open', ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+                "budget_usd = excluded.budget_usd, updated_at = excluded.updated_at",
+                (run_id, budget, now, now),
+            )
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            conn.execute("COMMIT")
+            return dict(row) if row is not None else None
+        except Exception:
+            try:
+                if conn is not None:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def stop_run(self, run_id: str | None, *, status: str = "stopped") -> bool:
+        if not self.available or not self.path or not run_id:
+            return False
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            now = _utcnow()
+            conn.execute(
+                "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+                "VALUES (?, ?, NULL, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+                "status = excluded.status, updated_at = excluded.updated_at",
+                (run_id, status, now, now),
+            )
+            conn.execute("COMMIT")
+            return True
+        except Exception:
+            try:
+                if conn is not None:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return False
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def get_run_status(self, run_id: str | None) -> str:
+        run = self.get_run(run_id)
+        if not isinstance(run, dict):
+            return ""
+        return str(run.get("status") or "")
+
+    def is_run_stopped(self, run_id: str | None) -> bool:
+        return self.get_run_status(run_id).strip().lower() == "stopped"
+
+    def get_run_budget_summary(self, run_id: str | None) -> dict[str, Any]:
+        run = self.get_run(run_id)
+        budget = self._finite_cost(run.get("budget_usd")) if isinstance(run, dict) else None
+        if not self.available or not self.path or not run_id:
+            return {"mode": "in_memory", "budget_usd": None, "spent_usd": 0.0, "reserved_usd": 0.0, "remaining_usd": None}
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            if not self._ensure_ledger_schema(conn):
+                return {"mode": "in_memory", "budget_usd": budget, "spent_usd": 0.0, "reserved_usd": 0.0, "remaining_usd": budget}
+            rows = conn.execute(
+                "SELECT cost_usd FROM model_calls WHERE run_id = ?", (run_id,)
+            ).fetchall()
+            spent = 0.0
+            for row in rows:
+                cost = self._finite_cost(row["cost_usd"])
+                if cost is not None:
+                    spent += cost
+            reserved = 0.0
+            try:
+                reservations = conn.execute(
+                    "SELECT reserved_usd FROM model_budget_reservations "
+                    "WHERE run_id = ? AND status IN ('reserved', 'unknown')",
+                    (run_id,),
+                ).fetchall()
+                for row in reservations:
+                    value = self._finite_cost(row["reserved_usd"])
+                    if value is not None:
+                        reserved += value
+            except sqlite3.Error:
+                pass
+            remaining = None
+            if budget is not None:
+                remaining = max(0.0, budget - spent - reserved)
+            return {
+                "mode": "sqlite",
+                "status": str((run or {}).get("status") or ""),
+                "budget_usd": budget,
+                "spent_usd": spent,
+                "reserved_usd": reserved,
+                "remaining_usd": remaining,
+            }
+        except sqlite3.Error:
+            return {"mode": "sqlite", "budget_usd": budget, "spent_usd": 0.0, "reserved_usd": 0.0, "remaining_usd": budget}
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def reserve_model_budget(
+        self,
+        *,
+        run_id: str | None,
+        amount_usd: float,
+        product_id: str | None = None,
+        order_id: str | None = None,
+        stage: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        amount = self._finite_cost(amount_usd)
+        if amount is None:
+            return {"ok": False, "reason": "invalid_amount", "message": "reservation amount must be finite and nonnegative"}
+        if not self.available or not self.path or not run_id:
+            return {
+                "ok": True,
+                "mode": "in_memory",
+                "reservation_id": None,
+                "budget_usd": None,
+                "reserved_usd": amount,
+            }
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            if not self._ensure_ledger_schema(conn):
+                return {
+                    "ok": True,
+                    "mode": "in_memory",
+                    "reservation_id": None,
+                    "budget_usd": None,
+                    "reserved_usd": amount,
+                }
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            now = _utcnow()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+                    "VALUES (?, 'open', NULL, ?, ?)",
+                    (run_id, now, now),
+                )
+                row = conn.execute(
+                    "SELECT * FROM runs WHERE run_id = ?", (run_id,)
+                ).fetchone()
+            status = str((row or {})["status"] or "").strip().lower() if row is not None else ""
+            if status == "stopped":
+                conn.execute("COMMIT")
+                return {
+                    "ok": False,
+                    "reason": "run_stopped",
+                    "message": "run is stopped; no new model spending is allowed",
+                    "budget_usd": self._finite_cost(row["budget_usd"]) if row is not None else None,
+                }
+            budget = self._finite_cost(row["budget_usd"]) if row is not None else None
+            committed = self._committed_budget(conn, run_id)
+            if budget is not None:
+                available = budget - committed
+                if available <= 0.0 or amount > available + 1e-9:
+                    conn.execute("COMMIT")
+                    return {
+                        "ok": False,
+                        "reason": "budget_exhausted",
+                        "message": "model run budget exhausted",
+                        "budget_usd": budget,
+                        "committed_usd": committed,
+                        "available_usd": max(0.0, available),
+                        "requested_usd": amount,
+                    }
+            reservation_id = f"res-{uuid.uuid4().hex}"
+            conn.execute(
+                "INSERT INTO model_budget_reservations "
+                "(reservation_id, run_id, product_id, order_id, stage, request_id, "
+                "reserved_usd, actual_usd, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'reserved', ?, ?)",
+                (
+                    reservation_id,
+                    run_id,
+                    product_id,
+                    order_id,
+                    stage,
+                    request_id,
+                    amount,
+                    now,
+                    now,
+                ),
+            )
+            conn.execute("COMMIT")
+            return {
+                "ok": True,
+                "mode": "sqlite",
+                "reservation_id": reservation_id,
+                "run_id": run_id,
+                "budget_usd": budget,
+                "reserved_usd": amount,
+                "committed_usd": committed,
+            }
+        except sqlite3.Error:
+            try:
+                if conn is not None:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            return {
+                "ok": False,
+                "reason": "unavailable",
+                "message": "budget ledger is unavailable",
+            }
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def release_model_budget(self, reservation_id: str | None, *, status: str = "released") -> None:
+        if not self.available or not self.path or not reservation_id:
+            return
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            if not self._ensure_ledger_schema(conn):
+                return
+            now = _utcnow()
+            conn.execute(
+                "UPDATE model_budget_reservations SET status = ?, updated_at = ? "
+                "WHERE reservation_id = ?",
+                (status, now, reservation_id),
+            )
+        except sqlite3.Error:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+
     def get_model_gateway(self, product_id: str) -> dict[str, Any] | None:
         if not self.available or not self.path:
             return None
@@ -1149,34 +1510,88 @@ class AppState:
         model: str | None,
         input_tokens: int,
         output_tokens: int,
-        cost_usd: float,
+        cost_usd: float | None,
         latency_ms: int,
         outcome: str,
+        request_id: str | None = None,
+        provider: str | None = None,
+        pricing_status: str | None = None,
+        reservation_id: str | None = None,
     ) -> None:
         if not self.available or not self.path:
             return
         conn: sqlite3.Connection | None = None
         try:
             conn = self._connect()
+            use_full = self._ensure_ledger_schema(conn)
+            normalized_cost = self._finite_cost(cost_usd)
+            status = pricing_status
+            if not status:
+                status = "unknown" if normalized_cost is None else "known"
+            if normalized_cost is None:
+                status = "unknown" if pricing_status is None else pricing_status
+            if not use_full:
+                conn.execute(
+                    "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, "
+                    "input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        run_id,
+                        product_id,
+                        order_id,
+                        stage,
+                        model,
+                        input_tokens,
+                        output_tokens,
+                        normalized_cost,
+                        latency_ms,
+                        outcome,
+                        _utcnow(),
+                    ),
+                )
+                return
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, "
-                "input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO model_calls (run_id, product_id, order_id, stage, request_id, "
+                "model, provider, input_tokens, output_tokens, cost_usd, pricing_status, "
+                "latency_ms, outcome, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     product_id,
                     order_id,
                     stage,
+                    request_id,
                     model,
+                    provider,
                     input_tokens,
                     output_tokens,
-                    cost_usd,
+                    normalized_cost,
+                    status,
                     latency_ms,
                     outcome,
                     _utcnow(),
                 ),
             )
+            if reservation_id:
+                reservation_status = "reconciled" if normalized_cost is not None else "unknown"
+                conn.execute(
+                    "UPDATE model_budget_reservations SET actual_usd = ?, status = ?, "
+                    "updated_at = ? WHERE reservation_id = ?",
+                    (
+                        normalized_cost,
+                        reservation_status,
+                        _utcnow(),
+                        reservation_id,
+                    ),
+                )
+            conn.execute("COMMIT")
         except Exception:
+            try:
+                if conn is not None:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             return
         finally:
             if conn is not None:
@@ -1184,6 +1599,27 @@ class AppState:
                     conn.close()
                 except Exception:
                     pass
+
+    def list_model_calls(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        if not self.available or not self.path:
+            return []
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            if not self._ensure_ledger_schema(conn):
+                return []
+            if run_id:
+                rows = conn.execute(
+                    "SELECT * FROM model_calls WHERE run_id = ? ORDER BY id", (run_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM model_calls ORDER BY id").fetchall()
+            return [dict(row) for row in rows]
+        except sqlite3.Error:
+            return []
+        finally:
+            if conn is not None:
+                conn.close()
 
     def get_model_spend(self, product_id: str) -> float:
         if not self.available or not self.path:

@@ -24,6 +24,19 @@ from harness.runtime.generic_planner import (
     parse_action,
     prepare_tool_arguments,
 )
+from harness.runtime.decision_policy import (
+    DecisionModuleError,
+    build_policy,
+    decision_module_settings,
+    evaluate_decision,
+    extract_mold_policy,
+    is_approval_request_tool,
+    load_decision_module,
+    release_bound_version,
+    release_info,
+    trusted_identifiers,
+    validate_tool_call,
+)
 from harness.runtime.model_gateway import GatewayError, ModelGateway
 from harness.runtime.world_tools import (
     WorldBusinessError,
@@ -31,6 +44,7 @@ from harness.runtime.world_tools import (
     WorldTools,
     WorldTransientError,
 )
+from harness.storage.database import resolve_order_budget
 
 DEFAULT_DELIVERY_BUDGET_SECONDS = 38.0
 DEFAULT_RECONCILE_INTERVAL_SECONDS = 2.0
@@ -198,28 +212,45 @@ def _valid_mold(mold: Any) -> bool:
 
 
 def _gateway_complete(
-    gateway: Any, messages: list[dict[str, Any]], timeout_seconds: float
+    gateway: Any,
+    messages: list[dict[str, Any]],
+    timeout_seconds: float,
+    *,
+    request_id: str | None = None,
+    stage: str = "deliver",
 ) -> Any:
     kwargs: dict[str, Any] = {"max_tokens": 1200, "temperature": 0.0}
-    accepts_timeout: bool | None
+    parameters: inspect.Signature | None = None
     try:
         parameters = inspect.signature(gateway.complete).parameters
-        accepts_timeout = "timeout_seconds" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in parameters.values()
-        )
+    except (TypeError, ValueError):
+        parameters = None
+    if parameters is not None:
+        if "request_id" in parameters:
+            kwargs["request_id"] = request_id
+        if "stage" in parameters:
+            kwargs["stage"] = stage
+    accepts_timeout: bool | None
+    try:
+        if parameters is None:
+            accepts_timeout = None
+        else:
+            accepts_timeout = "timeout_seconds" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
     except (TypeError, ValueError):
         accepts_timeout = None
     if accepts_timeout is None:
         try:
-            return gateway.complete(
-                messages, timeout_seconds=timeout_seconds, **kwargs
-            )
+            return gateway.complete(messages, timeout_seconds=timeout_seconds, **kwargs)
         except TypeError:
-            return gateway.complete(messages, **kwargs)
+            fallback = {key: value for key, value in kwargs.items() if key not in ("request_id", "stage")}
+            return gateway.complete(messages, timeout_seconds=timeout_seconds, **fallback)
     if accepts_timeout:
         return gateway.complete(messages, timeout_seconds=timeout_seconds, **kwargs)
-    return gateway.complete(messages, **kwargs)
+    fallback = {key: value for key, value in kwargs.items() if key not in ("request_id", "stage")}
+    return gateway.complete(messages, **fallback)
 
 
 def _claimed_event_attempts(event_row: Any) -> int:
@@ -427,12 +458,18 @@ class GenericRuntime:
         clock: Callable[[], float] | None = None,
         reconcile_interval_seconds: float | None = None,
         reconcile_budget_seconds: float | None = None,
+        release_checkout: str | Path | None = None,
+        decision_module: str | None = None,
+        release_commit: str | None = None,
     ) -> None:
         self.product_id = product_id
         self.version = version
         self.run_id = run_id
         self.order_id = order_id
         self.db_path = resolve_db_path(db_path)
+        self.release_checkout = str(release_checkout) if release_checkout else None
+        self.decision_module = decision_module
+        self.release_commit = release_commit
         self._world_tools_factory = world_tools_factory
         self._gateway_factory = gateway_factory
         self._gateway = gateway
@@ -476,6 +513,79 @@ class GenericRuntime:
             return None
         return state if state.available else None
 
+    def _explicit_executing_version(self) -> str | None:
+        raw = str(self.version or "").strip()
+        if not raw or raw in {"0.0.0", "unknown"}:
+            return None
+        return raw
+
+    def _resolved_version(
+        self,
+        state: AppState | None,
+        pctx: Mapping[str, Any] | None,
+        *,
+        version_override: str | None = None,
+    ) -> str:
+        if isinstance(version_override, str) and version_override.strip():
+            return version_override.strip()
+        explicit = self._explicit_executing_version()
+        if explicit:
+            return explicit
+        if isinstance(pctx, Mapping):
+            active = pctx.get("active_version")
+            if isinstance(active, str) and active.strip():
+                return active.strip()
+        raw = str(self.version or "").strip()
+        return raw or "0.0.0"
+
+    def _release_info_for(
+        self,
+        *,
+        version: str | None = None,
+        checkout: str | None = None,
+        module_name: str | None = None,
+        commit_sha: str | None = None,
+    ) -> dict[str, Any]:
+        info = release_info(
+            checkout=checkout if checkout is not None else self.release_checkout,
+            module_name=module_name if module_name is not None else self.decision_module,
+            commit_sha=commit_sha if commit_sha is not None else self.release_commit,
+        )
+        if version is not None:
+            info["version"] = version
+        return info
+
+    def _read_checkout_mold(
+        self,
+        *,
+        checkout: str | None,
+        product_id: str,
+        version: str | None,
+    ) -> dict[str, Any] | None:
+        if not checkout or not version:
+            return None
+        candidate = Path(checkout) / "mold" / f"v{version}.json"
+        if not candidate.is_file():
+            return None
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        if isinstance(parsed.get("content"), dict):
+            content = parsed["content"]
+        else:
+            content = parsed
+        if not content:
+            return None
+        return {
+            "product_id": product_id,
+            "version": version,
+            "content": content,
+            "source": "release_checkout",
+        }
+
     def supports_product(self, product_id: str) -> bool:
         try:
             path = self.db_path or resolve_db_path(None)
@@ -487,14 +597,14 @@ class GenericRuntime:
             pctx = state.get_product_context(product_id)
             if not isinstance(pctx, dict):
                 return False
-            active_version = pctx.get("active_version")
-            if active_version is not None and str(active_version).strip():
-                return _valid_mold(
-                    state.get_mold(product_id, str(active_version).strip())
-                )
-            if _valid_mold(state.get_mold(product_id, None)):
-                return True
-            return _valid_mold(state.get_mold(product_id))
+            version = self._resolved_version(state, pctx)
+            mold = self._load_mold(
+                state,
+                pctx,
+                version_override=version,
+                checkout_override=self.release_checkout,
+            )
+            return _valid_mold(mold)
         except Exception:
             return False
 
@@ -552,7 +662,13 @@ class GenericRuntime:
             return _run_coro(result)
         return result
 
-    def _get_gateway(self, state: AppState) -> Any | None:
+    def _get_gateway(
+        self,
+        state: AppState,
+        *,
+        run_id: str | None = None,
+        order_id: str | None = None,
+    ) -> Any | None:
         if self._gateway is not None:
             candidate = self._gateway
         elif self._cached_gateway is not None:
@@ -568,17 +684,33 @@ class GenericRuntime:
                 )
                 if initial_spent < 0.0:
                     initial_spent = 0.0
+                context_kwargs: dict[str, Any] = {
+                    "db_path": self.db_path,
+                    "state": state,
+                    "run_id": run_id or self.run_id or None,
+                    "product_id": self.product_id,
+                    "order_id": order_id or self.order_id or None,
+                    "stage": "deliver",
+                }
                 try:
                     candidate = ModelGateway(
                         config,
                         timeout_seconds=timeout,
                         initial_spent_usd=initial_spent,
+                        **context_kwargs,
                     )
                 except TypeError:
                     try:
-                        candidate = ModelGateway(config, timeout_seconds=timeout)
+                        candidate = ModelGateway(
+                            config,
+                            timeout_seconds=timeout,
+                            initial_spent_usd=initial_spent,
+                        )
                     except TypeError:
-                        candidate = ModelGateway(config)
+                        try:
+                            candidate = ModelGateway(config, timeout_seconds=timeout)
+                        except TypeError:
+                            candidate = ModelGateway(config)
         if candidate is None:
             return None
         if getattr(candidate, "configured", True) is False:
@@ -587,7 +719,42 @@ class GenericRuntime:
             self._cached_gateway = candidate
         return candidate
 
-    def _load_mold(self, state: AppState, pctx: dict[str, Any]) -> dict[str, Any] | None:
+    def _load_mold(
+        self,
+        state: AppState,
+        pctx: dict[str, Any],
+        *,
+        version_override: str | None = None,
+        checkout_override: str | None = None,
+    ) -> dict[str, Any] | None:
+        checkout = checkout_override if checkout_override is not None else self.release_checkout
+        explicit = None
+        if isinstance(version_override, str) and version_override.strip():
+            candidate_version = version_override.strip()
+            if candidate_version not in {"0.0.0", "unknown"}:
+                explicit = candidate_version
+        if explicit is None:
+            explicit = self._explicit_executing_version()
+        if explicit is not None:
+            mold = self._read_checkout_mold(
+                checkout=checkout,
+                product_id=self.product_id,
+                version=explicit,
+            )
+            if mold is not None:
+                return mold
+            try:
+                saved = state.get_mold(self.product_id, explicit)
+            except Exception:
+                saved = None
+            if not _valid_mold(saved):
+                logger.warning(
+                    "mold missing or empty for product %s release version %s",
+                    self.product_id,
+                    explicit,
+                )
+                return None
+            return saved
         raw_active_version = (
             pctx.get("active_version") if isinstance(pctx, dict) else None
         )
@@ -597,27 +764,32 @@ class GenericRuntime:
             else ""
         )
         if active_version:
-            version = active_version
+            mold = self._read_checkout_mold(
+                checkout=checkout,
+                product_id=self.product_id,
+                version=active_version,
+            )
+            if mold is not None:
+                return mold
             try:
-                mold = state.get_mold(self.product_id, version)
+                saved = state.get_mold(self.product_id, active_version)
             except Exception:
-                mold = None
-            if not _valid_mold(mold):
+                saved = None
+            if not _valid_mold(saved):
                 logger.warning(
                     "mold missing or empty for product %s active version %s",
                     self.product_id,
-                    version,
+                    active_version,
                 )
                 return None
+            return saved
+        mold = self._read_checkout_mold(
+            checkout=checkout,
+            product_id=self.product_id,
+            version="0.0.0",
+        )
+        if mold is not None:
             return mold
-        mold: Any = None
-        if self.version:
-            try:
-                mold = state.get_mold(self.product_id, str(self.version))
-            except Exception:
-                mold = None
-            if _valid_mold(mold):
-                return mold
         try:
             mold = state.get_mold(self.product_id, None)
         except Exception:
@@ -629,6 +801,87 @@ class GenericRuntime:
         except Exception:
             mold = None
         return mold if _valid_mold(mold) else None
+
+    def _decision_context(
+        self,
+        *,
+        state: AppState,
+        pctx: Mapping[str, Any],
+        version_override: str | None = None,
+        checkout_override: str | None = None,
+        module_override: str | None = None,
+        mold_content: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        checkout = checkout_override if checkout_override is not None else self.release_checkout
+        module_name = module_override if module_override is not None else self.decision_module
+        settings = decision_module_settings(
+            checkout=checkout,
+            module_name=module_name,
+        )
+        if not settings.get("expected"):
+            return {"expected": False, "checkout": None, "module_name": None, "decision": None, "error": None}
+        version = self._resolved_version(
+            state, pctx, version_override=version_override
+        )
+        try:
+            loaded = load_decision_module(
+                product_id=self.product_id,
+                version=version,
+                mold_content=mold_content,
+                checkout=settings.get("checkout"),
+                module_name=settings.get("module_name"),
+            )
+        except DecisionModuleError as exc:
+            return {
+                "expected": True,
+                "checkout": settings.get("checkout"),
+                "module_name": settings.get("module_name"),
+                "decision": None,
+                "error": {"code": exc.code, "message": exc.message},
+                "version": version,
+            }
+        return {
+            "expected": True,
+            "checkout": settings.get("checkout"),
+            "module_name": settings.get("module_name"),
+            "decision": loaded,
+            "error": None,
+            "version": version,
+        }
+
+    def _gateway_readiness(
+        self,
+        gateway: Any,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        probe = getattr(gateway, "probe_readiness", None)
+        if callable(probe):
+            probe_timeout = 2.0 if timeout_seconds is None else max(0.1, min(2.0, float(timeout_seconds)))
+            try:
+                result = probe(timeout_seconds=probe_timeout)
+            except TypeError:
+                result = probe()
+            except Exception as exc:
+                return {
+                    "ready": False,
+                    "code": "gateway_error",
+                    "reason": redact_text(str(exc))[:300] or type(exc).__name__,
+                }
+            if isinstance(result, dict):
+                return result
+            return {
+                "ready": False,
+                "code": "gateway_error",
+                "reason": "gateway readiness probe returned an invalid result",
+            }
+        if getattr(gateway, "configured", True) is False:
+            return {
+                "ready": False,
+                "code": "not_configured",
+                "reason": "model gateway is not configured",
+            }
+        return {"ready": True, "code": "injected", "reason": "injected test gateway"}
 
     def _delivery_key_candidate(self, state: AppState | None, request: Any) -> str | None:
         if not isinstance(request, dict):
@@ -743,6 +996,22 @@ class GenericRuntime:
                 "status": "deferred",
                 "summary": "Product context is unavailable; no unsafe action was taken.",
             }
+        run_id = str(pctx.get("run_id") or self.run_id or "")
+        origin_order_id = str(pctx.get("origin_order_id") or self.order_id or "")
+        if run_id and state.is_run_stopped(run_id):
+            return {
+                "status": "deferred",
+                "summary": "Run is stopped; no model spending or actions were taken.",
+            }
+        try:
+            gateway_config = state.get_model_gateway(self.product_id)
+        except Exception:
+            gateway_config = None
+        if run_id:
+            try:
+                state.ensure_run(run_id, resolve_order_budget(gateway_config, os.environ))
+            except Exception:
+                pass
         world = pctx.get("world") if isinstance(pctx.get("world"), dict) else {}
         mcp_url = world.get("mcp_url") if isinstance(world.get("mcp_url"), str) else ""
         app_token = world.get("app_token") if isinstance(world.get("app_token"), str) else ""
@@ -751,8 +1020,6 @@ class GenericRuntime:
                 "status": "deferred",
                 "summary": "World tools are not configured for this product; no unsafe action was taken.",
             }
-        run_id = str(pctx.get("run_id") or self.run_id or "")
-        origin_order_id = str(pctx.get("origin_order_id") or self.order_id or "")
         raw_request = request
         delivery_request = dict(request)
         payload = request.get("payload")
@@ -800,6 +1067,15 @@ class GenericRuntime:
             )
         delivery_key = f"generic:delivery:{self.product_id}:{run_id}:{request_id}"
         stale_seconds = max(45.0, self.delivery_budget_seconds + 35.0)
+        if run_id and state.is_run_stopped(run_id):
+            return {
+                "status": "deferred",
+                "summary": "Run is stopped; no model spending or actions were taken.",
+            }
+        execution_version = self._resolved_version(state, pctx)
+        execution_release = self._release_info_for(version=execution_version)
+        execution_checkout = execution_release.get("checkout")
+        execution_module = execution_release.get("decision_module")
         try:
             claim_status, effect_row = state.claim_effect(
                 delivery_key,
@@ -808,7 +1084,12 @@ class GenericRuntime:
                 order_id=origin_order_id,
                 delivery_id=request_id,
                 operation="generic_delivery",
-                request_data={"request": raw_request, "owner_pid": os.getpid()},
+                request_data={
+                    "request": raw_request,
+                    "owner_pid": os.getpid(),
+                    "policy_version": execution_version,
+                    "release": execution_release,
+                },
                 stale_seconds=stale_seconds,
             )
         except Exception:
@@ -816,6 +1097,24 @@ class GenericRuntime:
                 "status": "deferred",
                 "summary": "Delivery state is unavailable; no unsafe action was taken.",
             }
+        if claim_status == "claimed" and isinstance(effect_row, dict):
+            recorded_request = effect_row.get("request")
+            if isinstance(recorded_request, dict):
+                recorded_version = recorded_request.get("policy_version")
+                if isinstance(recorded_version, str) and recorded_version.strip():
+                    execution_version = recorded_version.strip()
+                recorded_release = recorded_request.get("release")
+                if isinstance(recorded_release, dict):
+                    if isinstance(recorded_release.get("checkout"), str):
+                        execution_checkout = recorded_release.get("checkout")
+                    if isinstance(recorded_release.get("decision_module"), str):
+                        execution_module = recorded_release.get("decision_module")
+                    if recorded_release.get("commit_sha"):
+                        execution_release = dict(recorded_release)
+                    else:
+                        execution_release = dict(recorded_release)
+                execution_release = dict(execution_release or {})
+                execution_release.setdefault("version", execution_version)
         if claim_status == "done":
             stored = _response_from_stored(
                 effect_row.get("response") if isinstance(effect_row, dict) else None
@@ -886,7 +1185,12 @@ class GenericRuntime:
                     },
                     schedule=True,
                 )
-        mold = self._load_mold(state, pctx)
+        mold = self._load_mold(
+            state,
+            pctx,
+            version_override=execution_version,
+            checkout_override=execution_checkout,
+        )
         if not _valid_mold(mold):
             response = {
                 "status": "deferred",
@@ -918,8 +1222,39 @@ class GenericRuntime:
                 except Exception:
                     pass
             return response
+        decision_context = self._decision_context(
+            state=state,
+            pctx=pctx,
+            version_override=execution_version,
+            checkout_override=execution_checkout,
+            module_override=execution_module,
+            mold_content=mold_content if isinstance(mold_content, dict) else None,
+        )
+        if decision_context.get("expected") and decision_context.get("error"):
+            module_error = decision_context["error"] or {}
+            response = {
+                "status": "deferred",
+                "summary": (
+                    "Decision module is missing or invalid: "
+                    f"{module_error.get('message') or module_error.get('code') or 'unknown error'}; "
+                    "no unsafe action was taken."
+                ),
+            }
+            try:
+                state.complete_effect(delivery_key, status="done", response=response)
+            except Exception:
+                pass
+            if event_full_key:
+                try:
+                    state.complete_event(event_full_key, response, state="done")
+                except Exception:
+                    pass
+            return response
+        decision = decision_context.get("decision") if decision_context.get("expected") else None
         try:
-            gateway = self._get_gateway(state)
+            gateway = self._get_gateway(
+                state, run_id=run_id, order_id=origin_order_id
+            )
         except Exception as exc:
             return self._delivery_retry(
                 state,
@@ -951,6 +1286,26 @@ class GenericRuntime:
                 error={"code": "budget", "message": "delivery budget exhausted"},
                 schedule=True,
             )
+        readiness = self._gateway_readiness(gateway, timeout_seconds=min(2.0, remaining))
+        if readiness.get("ready") is not True:
+            response = {
+                "status": "deferred",
+                "summary": (
+                    "Model gateway is not ready: "
+                    f"{readiness.get('reason') or readiness.get('code') or 'not ready'}. "
+                    "No unsafe action was taken."
+                ),
+            }
+            try:
+                state.complete_effect(delivery_key, status="done", response=response)
+            except Exception:
+                pass
+            if event_full_key:
+                try:
+                    state.complete_event(event_full_key, response, state="done")
+                except Exception:
+                    pass
+            return response
         tools = self._make_tools(mcp_url, app_token, remaining)
         try:
             tools_list = self._call_list_tools(tools, max(0.05, remaining))
@@ -983,38 +1338,131 @@ class GenericRuntime:
             return response
         identity = canonical_delivery_identity(payload, kind)
         steps: list[dict[str, Any]] = []
-        try:
-            outcome = self._run_agent_loop(
-                state=state,
-                tools=tools,
-                tools_list=tools_list,
-                gateway=gateway,
+        if decision is not None:
+            try:
+                outcome = self._run_decision_flow(
+                    state=state,
+                    pctx=pctx,
+                    tools=tools,
+                    tools_list=tools_list,
+                    decision=decision,
+                    mold_content=mold_content,
+                    delivery=delivery_request,
+                    steps=steps,
+                    approval_context=None,
+                    identity=identity,
+                    run_id=run_id,
+                    order_id=origin_order_id,
+                    request_id=request_id,
+                    payload=payload,
+                    kind=kind,
+                    deadline=deadline,
+                    delivery_key=delivery_key,
+                    version=execution_version,
+                    release=execution_release,
+                    gateway=gateway,
+                )
+            except Exception:
+                summary = (
+                    _ACTIONS_RECORDED_SUMMARY
+                    if _steps_have_success(steps)
+                    else "Delivery processing failed safely; no unsafe action was taken."
+                )
+                return self._delivery_retry(
+                    state,
+                    delivery_key,
+                    event_full_key,
+                    summary=summary,
+                    error={"code": "error", "message": "decision flow failed"},
+                    schedule=False,
+                )
+            fallback_policy_plan = outcome.pop("_policy_plan", None) if isinstance(outcome, dict) else None
+            if isinstance(outcome, dict) and outcome.get("kind") == "model_loop":
+                policy = build_policy(
+                    mold_content=mold_content,
+                    plan=fallback_policy_plan,
+                    delivery=delivery_request,
+                    approval=None,
+                    steps=steps,
+                )
+                try:
+                    outcome = self._run_agent_loop(
+                        state=state,
+                        tools=tools,
+                        tools_list=tools_list,
+                        gateway=gateway,
+                        mold_content=mold_content,
+                        delivery=delivery_request,
+                        steps=steps,
+                        approval_context=None,
+                        identity=identity,
+                        run_id=run_id,
+                        order_id=origin_order_id,
+                        request_id=request_id,
+                        payload=payload,
+                        deadline=deadline,
+                        delivery_key=delivery_key,
+                        policy=policy,
+                        execution_version=execution_version,
+                        execution_release=execution_release,
+                    )
+                except Exception:
+                    summary = (
+                        _ACTIONS_RECORDED_SUMMARY
+                        if _steps_have_success(steps)
+                        else "Delivery processing failed safely; no unsafe action was taken."
+                    )
+                    return self._delivery_retry(
+                        state,
+                        delivery_key,
+                        event_full_key,
+                        summary=summary,
+                        error={"code": "error", "message": "delivery loop failed"},
+                        schedule=False,
+                    )
+        else:
+            policy = build_policy(
                 mold_content=mold_content,
+                plan=None,
                 delivery=delivery_request,
+                approval=None,
                 steps=steps,
-                approval_context=None,
-                identity=identity,
-                run_id=run_id,
-                order_id=origin_order_id,
-                request_id=request_id,
-                payload=payload,
-                deadline=deadline,
-                delivery_key=delivery_key,
             )
-        except Exception:
-            summary = (
-                _ACTIONS_RECORDED_SUMMARY
-                if _steps_have_success(steps)
-                else "Delivery processing failed safely; no unsafe action was taken."
-            )
-            return self._delivery_retry(
-                state,
-                delivery_key,
-                event_full_key,
-                summary=summary,
-                error={"code": "error", "message": "delivery loop failed"},
-                schedule=False,
-            )
+            try:
+                outcome = self._run_agent_loop(
+                    state=state,
+                    tools=tools,
+                    tools_list=tools_list,
+                    gateway=gateway,
+                    mold_content=mold_content,
+                    delivery=delivery_request,
+                    steps=steps,
+                    approval_context=None,
+                    identity=identity,
+                    run_id=run_id,
+                    order_id=origin_order_id,
+                    request_id=request_id,
+                    payload=payload,
+                    deadline=deadline,
+                    delivery_key=delivery_key,
+                    policy=policy,
+                    execution_version=execution_version,
+                    execution_release=execution_release,
+                )
+            except Exception:
+                summary = (
+                    _ACTIONS_RECORDED_SUMMARY
+                    if _steps_have_success(steps)
+                    else "Delivery processing failed safely; no unsafe action was taken."
+                )
+                return self._delivery_retry(
+                    state,
+                    delivery_key,
+                    event_full_key,
+                    summary=summary,
+                    error={"code": "error", "message": "delivery loop failed"},
+                    schedule=False,
+                )
         outcome_kind = outcome.get("kind") if isinstance(outcome, dict) else ""
         if outcome_kind == "finish":
             result = _public_response(outcome.get("response"), default_status="handled")
@@ -1341,6 +1789,11 @@ class GenericRuntime:
             )
         event_full_key = f"generic:approval_event:{self.product_id}:{event_key}"
         event_type = str(request.get("kind") or "approval.decided")
+        if run_id and state.is_run_stopped(run_id):
+            return {
+                "status": "deferred",
+                "summary": "Run is stopped; no model spending or actions were taken.",
+            }
         try:
             claim_status, event_row = state.claim_event(
                 event_full_key,
@@ -1557,6 +2010,11 @@ class GenericRuntime:
             )
             run_id = str(pctx.get("run_id") or self.run_id or "")
             origin_order_id = str(pctx.get("origin_order_id") or self.order_id or "")
+            if run_id and state.is_run_stopped(run_id):
+                return {
+                    "status": "deferred",
+                    "summary": "Run is stopped; no model spending or actions were taken.",
+                }
             world = pctx.get("world") if isinstance(pctx.get("world"), dict) else {}
             mcp_url = world.get("mcp_url") if isinstance(world.get("mcp_url"), str) else ""
             app_token = (
@@ -1567,6 +2025,35 @@ class GenericRuntime:
                 if isinstance(approval_row.get("request"), dict)
                 else {}
             )
+            recorded_release = (
+                pending.get("release")
+                if isinstance(pending.get("release"), dict)
+                else {}
+            )
+            policy_version = self._resolved_version(
+                state,
+                pctx,
+                version_override=release_bound_version(
+                    runtime_version=self.version, pending=pending
+                ),
+            )
+            recorded_checkout = (
+                recorded_release.get("checkout")
+                or pending.get("release_checkout")
+                or pending.get("checkout")
+            )
+            recorded_module = (
+                recorded_release.get("decision_module")
+                or pending.get("decision_module")
+            )
+            execution_release = dict(recorded_release)
+            execution_release.setdefault(
+                "version", recorded_release.get("version") or policy_version
+            )
+            if execution_release.get("checkout") is None and recorded_checkout:
+                execution_release["checkout"] = recorded_checkout
+            if execution_release.get("decision_module") is None and recorded_module:
+                execution_release["decision_module"] = recorded_module
             if isinstance(pending.get("delivery"), dict):
                 original_delivery = pending["delivery"]
             elif isinstance(pending.get("request"), dict):
@@ -1604,6 +2091,8 @@ class GenericRuntime:
                 "original_delivery": copy.deepcopy(original_delivery),
                 "prior_steps": copy.deepcopy(prior_steps),
             }
+            if pending.get("amount_cents") is not None:
+                approval_context["amount_cents"] = pending.get("amount_cents")
             steps = list(prior_steps) + [
                 {"approval_decision": decision, "approval_id": approval_id}
             ]
@@ -1618,7 +2107,12 @@ class GenericRuntime:
                 },
                 "approval",
             )
-            mold = self._load_mold(state, pctx)
+            mold = self._load_mold(
+                state,
+                pctx,
+                version_override=policy_version,
+                checkout_override=recorded_checkout,
+            )
             if not _valid_mold(mold):
                 return self._approval_fail(
                     state=state,
@@ -1642,8 +2136,42 @@ class GenericRuntime:
                     transient=False,
                     delivery_key=delivery_key,
                 )
+            decision_context = self._decision_context(
+                state=state,
+                pctx=pctx,
+                version_override=policy_version,
+                checkout_override=recorded_checkout,
+                module_override=recorded_module,
+                mold_content=mold_content if isinstance(mold_content, dict) else None,
+            )
+            if decision_context.get("expected") and decision_context.get("error"):
+                module_error = decision_context["error"] or {}
+                return self._approval_fail(
+                    state=state,
+                    approval_id=approval_id,
+                    decision=decision,
+                    event_key_full=event_key_full,
+                    summary=(
+                        "Decision module is missing or invalid: "
+                        f"{module_error.get('message') or module_error.get('code') or 'unknown error'}; "
+                        "no unsafe action was taken."
+                    ),
+                    error={
+                        "code": str(module_error.get("code") or "decision_module_invalid"),
+                        "message": str(module_error.get("message") or "decision module invalid"),
+                    },
+                    transient=False,
+                    delivery_key=delivery_key,
+                )
+            decision_module = (
+                decision_context.get("decision")
+                if decision_context.get("expected")
+                else None
+            )
             try:
-                gateway = self._get_gateway(state)
+                gateway = self._get_gateway(
+                    state, run_id=run_id, order_id=origin_order_id
+                )
             except Exception as exc:
                 return self._approval_fail(
                     state=state,
@@ -1710,23 +2238,89 @@ class GenericRuntime:
             effective_request_id = str(
                 request_id or original_delivery.get("request_id") or ""
             ).strip()
-            outcome = self._run_agent_loop(
-                state=state,
-                tools=tools,
-                tools_list=tools_list,
-                gateway=gateway,
-                mold_content=mold_content,
-                delivery=original_delivery,
-                steps=steps,
-                approval_context=approval_context,
-                identity=identity,
-                run_id=run_id,
-                order_id=origin_order_id,
-                request_id=effective_request_id,
-                payload=payload_for_prompt,
-                deadline=deadline,
-                delivery_key=delivery_key,
-            )
+            if decision_module is not None:
+                outcome = self._run_decision_flow(
+                    state=state,
+                    pctx=pctx,
+                    tools=tools,
+                    tools_list=tools_list,
+                    decision=decision_module,
+                    mold_content=mold_content,
+                    delivery=original_delivery,
+                    steps=steps,
+                    approval_context=approval_context,
+                    identity=identity,
+                    run_id=run_id,
+                    order_id=origin_order_id,
+                    request_id=effective_request_id,
+                    payload=payload_for_prompt,
+                    kind=original_delivery.get("kind"),
+                    deadline=deadline,
+                    delivery_key=delivery_key,
+                    version=policy_version,
+                    release=execution_release,
+                    gateway=gateway,
+                )
+                policy_plan = None
+                if isinstance(outcome, dict) and outcome.get("kind") == "model_loop":
+                    policy_plan = outcome.pop("_policy_plan", None)
+                    approval_fact = self._approval_fact_from_context(approval_context)
+                    policy = build_policy(
+                        mold_content=mold_content,
+                        plan=policy_plan,
+                        delivery=original_delivery,
+                        approval=approval_fact,
+                        steps=steps,
+                    )
+                    outcome = self._run_agent_loop(
+                        state=state,
+                        tools=tools,
+                        tools_list=tools_list,
+                        gateway=gateway,
+                        mold_content=mold_content,
+                        delivery=original_delivery,
+                        steps=steps,
+                        approval_context=approval_context,
+                        identity=identity,
+                        run_id=run_id,
+                        order_id=origin_order_id,
+                        request_id=effective_request_id,
+                        payload=payload_for_prompt,
+                        deadline=deadline,
+                        delivery_key=delivery_key,
+                        policy=policy,
+                        execution_version=policy_version,
+                        execution_release=execution_release,
+                    )
+            else:
+                approval_fact = self._approval_fact_from_context(approval_context)
+                policy = build_policy(
+                    mold_content=mold_content,
+                    plan=None,
+                    delivery=original_delivery,
+                    approval=approval_fact,
+                    steps=steps,
+                )
+                outcome = self._run_agent_loop(
+                    state=state,
+                    tools=tools,
+                    tools_list=tools_list,
+                    gateway=gateway,
+                    mold_content=mold_content,
+                    delivery=original_delivery,
+                    steps=steps,
+                    approval_context=approval_context,
+                    identity=identity,
+                    run_id=run_id,
+                    order_id=origin_order_id,
+                    request_id=effective_request_id,
+                    payload=payload_for_prompt,
+                    deadline=deadline,
+                    delivery_key=delivery_key,
+                    policy=policy,
+                    execution_version=policy_version,
+                    execution_release=execution_release,
+                )
             outcome_kind = outcome.get("kind") if isinstance(outcome, dict) else ""
             if outcome_kind in ("finish", "approval_pending"):
                 result = _public_response(
@@ -1851,8 +2445,28 @@ class GenericRuntime:
         order_id: str,
         run_id: str,
         delivery_key: str | None = None,
+        policy_version: str | None = None,
+        release: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         saved_row: Any = None
+        request_data: dict[str, Any] = {
+            "delivery": copy.deepcopy(delivery),
+            "payload": copy.deepcopy(payload),
+            "steps": copy.deepcopy(steps),
+            "approval_id": approval_id,
+            "tool": tool_name,
+            "arguments": copy.deepcopy(prepared),
+            "delivery_key": delivery_key,
+        }
+        if isinstance(extra, dict):
+            request_data.update(copy.deepcopy(extra))
+        resolved_version = policy_version or self._resolved_version(state, None)
+        request_data["policy_version"] = resolved_version
+        request_data["release_version"] = resolved_version
+        release_info = dict(release) if isinstance(release, dict) else self._release_info_for(version=resolved_version)
+        release_info.setdefault("version", resolved_version)
+        request_data["release"] = release_info
         try:
             saved_row = state.save_approval_pending(
                 approval_id,
@@ -1860,15 +2474,7 @@ class GenericRuntime:
                 order_id=order_id,
                 delivery_id=request_id,
                 run_id=run_id,
-                request_data={
-                    "delivery": copy.deepcopy(delivery),
-                    "payload": copy.deepcopy(payload),
-                    "steps": copy.deepcopy(steps),
-                    "approval_id": approval_id,
-                    "tool": tool_name,
-                    "arguments": copy.deepcopy(prepared),
-                    "delivery_key": delivery_key,
-                },
+                request_data=request_data,
             )
         except Exception:
             saved_row = None
@@ -1905,6 +2511,697 @@ class GenericRuntime:
             "approval_id": approval_id,
         }
 
+    def _decision_delivery_view(self, delivery: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "request_id": delivery.get("request_id"),
+            "kind": delivery.get("kind"),
+            "virtual_now": delivery.get("virtual_now"),
+            "payload": copy.deepcopy(delivery.get("payload")),
+        }
+
+    def _decision_facts(
+        self,
+        delivery: dict[str, Any],
+        *,
+        lookup_results: dict[str, Any] | None,
+        lookup_steps: list[dict[str, Any]],
+        approval: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        return {
+            "lookup_results": copy.deepcopy(lookup_results or {}),
+            "lookup_steps": copy.deepcopy(lookup_steps),
+            "approval": copy.deepcopy(approval),
+            "virtual_now": delivery.get("virtual_now"),
+        }
+
+    def _approval_fact_from_context(
+        self,
+        approval_context: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if not isinstance(approval_context, dict):
+            return None
+        decision = str(
+            approval_context.get("decision")
+            or approval_context.get("status")
+            or ""
+        ).strip().lower()
+        fact = {
+            "approval_id": str(approval_context.get("approval_id") or "").strip(),
+            "decision": decision,
+            "status": decision,
+            "by": str(approval_context.get("by") or "").strip(),
+            "subject": approval_context.get("subject"),
+            "product_id": self.product_id,
+        }
+        amount = approval_context.get("amount_cents")
+        if amount is not None and not isinstance(amount, bool):
+            try:
+                fact["amount_cents"] = int(amount)
+            except (TypeError, ValueError):
+                pass
+        return fact
+
+    def _tool_schema_lookup(
+        self, tools_list: list[Any], tool_name: str
+    ) -> dict[str, Any] | None:
+        for tool in tools_list:
+            if isinstance(tool, dict) and tool.get("name") == tool_name:
+                return tool
+        return None
+
+    def _execute_tool_step(
+        self,
+        *,
+        state: AppState,
+        tools: Any,
+        tools_list: list[Any],
+        policy: dict[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        identity: str,
+        step_index: int,
+        request_id: str,
+        order_id: str,
+        run_id: str,
+        deadline: float,
+        delivery_key: str | None,
+        steps: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        if state.is_run_stopped(run_id):
+            return {
+                "status": "blocked",
+                "code": "run_stopped",
+                "http_status": "deferred",
+                "message": "Run is stopped; no model spending or actions were taken.",
+            }
+        tool_schema = self._tool_schema_lookup(tools_list, tool_name)
+        if tool_schema is None:
+            steps.append({"tool": tool_name, "error": "unknown_tool"})
+            return {"status": "unknown_tool"}
+        blocked = validate_tool_call(policy, tool_name, arguments)
+        if blocked is not None:
+            steps.append(
+                {
+                    "tool": tool_name,
+                    "arguments": copy.deepcopy(arguments),
+                    "error": blocked["message"],
+                    "code": blocked["code"],
+                }
+            )
+            http_status = "deferred" if blocked.get("code") == "approval_required" else "rejected"
+            return {
+                "status": "blocked",
+                "code": blocked["code"],
+                "http_status": http_status,
+                "message": blocked["message"],
+            }
+        key = action_key(self.product_id, identity, step_index, tool_name, arguments)
+        prepared = prepare_tool_arguments(tool_schema, arguments, key)
+        stale_seconds = max(45.0, self.delivery_budget_seconds + 35.0)
+        try:
+            claim_status, action_row = state.claim_effect(
+                key,
+                product_id=self.product_id,
+                run_id=run_id,
+                order_id=order_id,
+                delivery_id=request_id,
+                operation="generic_action",
+                request_data={
+                    "tool": tool_name,
+                    "arguments": prepared,
+                    "delivery_request_id": request_id,
+                    "identity": identity,
+                    "owner_pid": os.getpid(),
+                },
+                stale_seconds=stale_seconds,
+            )
+        except Exception:
+            return {
+                "status": "retry",
+                "summary": "Delivery state is unavailable; no unsafe action was taken.",
+                "error": {"code": "unavailable", "message": "effect claim failed"},
+                "schedule": False,
+            }
+        if claim_status == "done":
+            response = action_row.get("response") if isinstance(action_row, dict) else None
+            if isinstance(response, dict) and response.get("ok") is False:
+                steps.append(
+                    {
+                        "tool": tool_name,
+                        "arguments": prepared,
+                        "error": str(response.get("error") or "tool_error"),
+                        "code": str(response.get("code") or "error"),
+                    }
+                )
+                return {
+                    "status": "error",
+                    "code": str(response.get("code") or "error"),
+                    "message": str(response.get("error") or "tool_error"),
+                    "prepared": prepared,
+                }
+            raw_result = (
+                response.get("result")
+                if isinstance(response, dict) and "result" in response
+                else response
+            )
+            steps.append(
+                {
+                    "tool": tool_name,
+                    "arguments": prepared,
+                    "result": _trim_result(raw_result),
+                }
+            )
+            return {
+                "status": "done",
+                "result": raw_result,
+                "prepared": prepared,
+                "approval_id": extract_approval_id(raw_result),
+                "duplicate": True,
+            }
+        if claim_status == "busy":
+            return {
+                "status": "retry",
+                "summary": "This action is already being processed; no duplicate action was taken.",
+                "error": {"code": "busy", "message": "action effect is busy"},
+                "schedule": True,
+            }
+        if claim_status != "claimed":
+            return {
+                "status": "retry",
+                "summary": "Delivery state is unavailable; no unsafe action was taken.",
+                "error": {"code": "unavailable", "message": "effect claim unavailable"},
+                "schedule": False,
+            }
+        if state.is_run_stopped(run_id):
+            error = {"code": "run_stopped", "message": "run is stopped"}
+            try:
+                state.fail_effect(key, status="retry", error=error)
+            except Exception:
+                pass
+            return {
+                "status": "blocked",
+                "code": "run_stopped",
+                "http_status": "deferred",
+                "message": "Run is stopped; no model spending or actions were taken.",
+            }
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            error = {"code": "budget", "message": "delivery budget exhausted"}
+            try:
+                state.fail_effect(key, status="retry", error=error)
+            except Exception:
+                pass
+            return {
+                "status": "retry",
+                "summary": "The delivery budget was exhausted before the required step; no unsafe action was taken.",
+                "error": error,
+                "schedule": True,
+            }
+        try:
+            raw_result = self._call_tool(
+                tools, tool_name, prepared, max(0.05, remaining - 0.5)
+            )
+        except Exception as exc:
+            error = _error_details(exc)
+            if _is_transient_error(exc):
+                try:
+                    state.fail_effect(key, status="retry", error=error)
+                except Exception:
+                    pass
+                return {
+                    "status": "retry",
+                    "summary": "A world tool is temporarily unavailable; no unsafe action was taken.",
+                    "error": error,
+                    "schedule": True,
+                }
+            try:
+                state.complete_effect(
+                    key,
+                    status="done",
+                    response={
+                        "ok": False,
+                        "error": error["message"],
+                        "code": error["code"],
+                    },
+                )
+            except Exception:
+                pass
+            steps.append(
+                {
+                    "tool": tool_name,
+                    "arguments": prepared,
+                    "error": error["message"],
+                    "code": error["code"],
+                }
+            )
+            return {
+                "status": "error",
+                "code": error["code"],
+                "message": error["message"],
+                "prepared": prepared,
+            }
+        try:
+            state.complete_effect(
+                key, status="done", response={"ok": True, "result": raw_result}
+            )
+        except Exception:
+            pass
+        steps.append(
+            {
+                "tool": tool_name,
+                "arguments": prepared,
+                "result": _trim_result(raw_result),
+            }
+        )
+        return {
+            "status": "done",
+            "result": raw_result,
+            "prepared": prepared,
+            "approval_id": extract_approval_id(raw_result),
+            "duplicate": False,
+        }
+
+    def _run_decision_flow(
+        self,
+        *,
+        state: AppState,
+        pctx: Mapping[str, Any],
+        tools: Any,
+        tools_list: list[Any],
+        decision: dict[str, Any],
+        mold_content: dict[str, Any],
+        delivery: dict[str, Any],
+        steps: list[dict[str, Any]],
+        approval_context: dict[str, Any] | None,
+        identity: str,
+        run_id: str,
+        order_id: str,
+        request_id: str,
+        payload: Any,
+        kind: str | None,
+        deadline: float,
+        delivery_key: str | None,
+        version: str | None,
+        release: dict[str, Any] | None,
+        gateway: Any = None,
+    ) -> dict[str, Any]:
+        delivery_view = self._decision_delivery_view(delivery)
+        approval_fact = self._approval_fact_from_context(approval_context)
+        evaluate = decision.get("evaluate")
+        lookup_results: dict[str, Any] = {}
+        lookup_steps: list[dict[str, Any]] = []
+        plan: dict[str, Any] | None = None
+        for round_index in range(3):
+            if state.is_run_stopped(run_id):
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": "Run is stopped; no model spending or actions were taken.",
+                    },
+                }
+            facts = self._decision_facts(
+                delivery,
+                lookup_results=lookup_results,
+                lookup_steps=lookup_steps,
+                approval=approval_fact,
+            )
+            try:
+                plan = evaluate_decision(evaluate, delivery_view, facts)
+            except DecisionModuleError as exc:
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": (
+                            "Decision module evaluation failed: "
+                            f"{exc.message}; no unsafe action was taken."
+                        ),
+                    },
+                }
+            if not plan.get("lookup"):
+                break
+            if round_index >= 2:
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": "Decision module exceeded lookup rounds; no unsafe action was taken.",
+                    },
+                }
+            lookup_policy = build_policy(
+                mold_content=mold_content,
+                plan=plan,
+                delivery=delivery_view,
+                approval=approval_fact,
+                lookup_results=lookup_results,
+                steps=steps,
+            )
+            for lookup in plan["lookup"]:
+                if state.is_run_stopped(run_id):
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": "deferred",
+                            "summary": "Run is stopped; no model spending or actions were taken.",
+                        },
+                    }
+                tool_name = lookup["tool"]
+                arguments = lookup["arguments"]
+                if self._tool_schema_lookup(tools_list, tool_name) is None:
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": "deferred",
+                            "summary": f"Decision module lookup tool {tool_name} is unavailable; no unsafe action was taken.",
+                        },
+                    }
+                blocked = validate_tool_call(lookup_policy, tool_name, arguments)
+                if blocked is not None:
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": "rejected",
+                            "summary": blocked["message"],
+                        },
+                    }
+                remaining = deadline - self._clock()
+                if remaining <= 0.05:
+                    return {
+                        "kind": "retry",
+                        "summary": "The delivery budget was exhausted before a lookup; no unsafe action was taken.",
+                        "error": {"code": "budget", "message": "delivery budget exhausted"},
+                        "schedule": True,
+                    }
+                try:
+                    raw_result = self._call_tool(
+                        tools, tool_name, arguments, max(0.05, remaining - 0.5)
+                    )
+                except Exception as exc:
+                    error = _error_details(exc)
+                    if _is_transient_error(exc):
+                        return {
+                            "kind": "retry",
+                            "summary": "A lookup tool is temporarily unavailable; no unsafe action was taken.",
+                            "error": error,
+                            "schedule": True,
+                        }
+                    lookup_results[tool_name] = {
+                        "ok": False,
+                        "error": error["code"],
+                        "message": error["message"],
+                    }
+                    lookup_step = {
+                        "tool": tool_name,
+                        "arguments": copy.deepcopy(arguments),
+                        "error": error["message"],
+                        "code": error["code"],
+                    }
+                    lookup_steps.append(lookup_step)
+                    steps.append(copy.deepcopy(lookup_step))
+                    continue
+                lookup_results[tool_name] = _trim_result(raw_result)
+                lookup_step = {
+                    "tool": tool_name,
+                    "arguments": copy.deepcopy(arguments),
+                    "result": _trim_result(raw_result),
+                }
+                lookup_steps.append(lookup_step)
+                steps.append(copy.deepcopy(lookup_step))
+        if plan is None:
+            return {
+                "kind": "finish",
+                "response": {
+                    "status": "deferred",
+                    "summary": "Decision module returned no plan; no unsafe action was taken.",
+                },
+            }
+        has_deterministic = bool(plan.get("has_actions") or plan.get("has_status"))
+        if not has_deterministic:
+            return {"kind": "model_loop", "_policy_plan": plan}
+        policy = build_policy(
+            mold_content=mold_content,
+            plan=plan,
+            delivery=delivery_view,
+            approval=approval_fact,
+            lookup_results=lookup_results,
+            steps=steps,
+        )
+        summary = str(plan.get("summary") or "")
+        actions = list(plan.get("actions") or [])
+        approval = policy.get("approval")
+        approval_decision = ""
+        if isinstance(approval, dict):
+            approval_decision = str(
+                approval.get("decision") or approval.get("status") or ""
+            ).strip().lower()
+        if approval_decision.startswith("reject") or approval_decision in {
+            "denied",
+            "deny",
+            "declined",
+        }:
+            result_status = plan.get("status") if plan.get("status") == "rejected" else "rejected"
+            text = summary or "Approval rejected; no action was taken."
+            return {
+                "kind": "finish",
+                "response": {"status": result_status, "summary": text},
+            }
+        requires_approval = bool(policy.get("requires_approval"))
+        approved_context = approval_decision.startswith("approv")
+        if requires_approval and not approved_context:
+            approval_actions = [
+                action for action in actions if is_approval_request_tool(action["tool"])
+            ]
+            if not approval_actions:
+                approval_tool = "teamchat_request_approval"
+                if self._tool_schema_lookup(tools_list, approval_tool) is not None:
+                    mold_facts = extract_mold_policy(mold_content)
+                    approval_actions = [
+                        {
+                            "tool": approval_tool,
+                            "arguments": {
+                                "channel": mold_facts.get("approval_channel") or "#approvals",
+                                "summary": plan.get("approval_reason")
+                                or summary
+                                or "Approval requested for delivery.",
+                                "amount_cents": int(plan.get("amount_cents") or 0),
+                            },
+                        }
+                    ]
+            if not approval_actions:
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": "Approval is required before this action and no approval tool is available; no action was taken.",
+                    },
+                }
+            step_index = 0
+            for action in approval_actions:
+                step_result = self._execute_tool_step(
+                    state=state,
+                    tools=tools,
+                    tools_list=tools_list,
+                    policy=policy,
+                    tool_name=action["tool"],
+                    arguments=action["arguments"],
+                    identity=identity,
+                    step_index=step_index,
+                    request_id=request_id,
+                    order_id=order_id,
+                    run_id=run_id,
+                    deadline=deadline,
+                    delivery_key=delivery_key,
+                    steps=steps,
+                )
+                step_index += 1
+                status_value = step_result.get("status")
+                if status_value == "blocked":
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": step_result.get("http_status", "rejected"),
+                            "summary": step_result.get("message", "Action blocked; no action was taken."),
+                        },
+                    }
+                if status_value == "retry":
+                    return {
+                        "kind": "retry",
+                        "summary": step_result.get("summary", "A dependency is temporarily unavailable; no unsafe action was taken."),
+                        "error": step_result.get("error") or {"code": "transient", "message": "retry"},
+                        "schedule": bool(step_result.get("schedule", True)),
+                    }
+                if status_value != "done":
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": "deferred",
+                            "summary": "Approval request could not be completed safely; no action was taken.",
+                        },
+                    }
+                approval_id = str(step_result.get("approval_id") or "").strip()
+                if approval_id:
+                    return self._approval_pending_outcome(
+                        state=state,
+                        approval_id=approval_id,
+                        delivery=delivery,
+                        payload=payload,
+                        steps=steps,
+                        tool_name=action["tool"],
+                        prepared=step_result.get("prepared") or action["arguments"],
+                        request_id=request_id,
+                        order_id=order_id,
+                        run_id=run_id,
+                        delivery_key=delivery_key,
+                        policy_version=version,
+                        release=release,
+                        extra={
+                            "requires_approval": True,
+                            "approval_reason": plan.get("approval_reason") or summary,
+                            "amount_cents": plan.get("amount_cents"),
+                        },
+                    )
+            return {
+                "kind": "finish",
+                "response": {
+                    "status": "deferred",
+                    "summary": "Approval request did not return an approval identifier; no action was taken.",
+                },
+            }
+        executable_actions = actions
+        if approved_context:
+            executable_actions = [
+                action for action in actions if not is_approval_request_tool(action["tool"])
+            ]
+        for action in executable_actions:
+            blocked = validate_tool_call(policy, action["tool"], action["arguments"])
+            if blocked is not None and blocked.get("code") != "subject_mismatch":
+                http_status = "deferred" if blocked.get("code") == "approval_required" else "rejected"
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": http_status,
+                        "summary": blocked["message"],
+                    },
+                }
+        successful_tools: set[str] = {
+            str(step.get("tool"))
+            for step in steps
+            if isinstance(step, dict)
+            and step.get("tool")
+            and "result" in step
+            and "error" not in step
+        }
+        executed_names: list[str] = []
+        step_index = 0
+        for action in executable_actions:
+            tool_name = action["tool"]
+            fresh_ids, fresh_values = trusted_identifiers(
+                delivery_view, lookup_results=lookup_results, steps=steps
+            )
+            step_policy = dict(policy)
+            step_policy["trusted_ids"] = fresh_ids
+            step_policy["all_trusted_values"] = fresh_values
+            step_result = self._execute_tool_step(
+                state=state,
+                tools=tools,
+                tools_list=tools_list,
+                policy=step_policy,
+                tool_name=tool_name,
+                arguments=action["arguments"],
+                identity=identity,
+                step_index=step_index,
+                request_id=request_id,
+                order_id=order_id,
+                run_id=run_id,
+                deadline=deadline,
+                delivery_key=delivery_key,
+                steps=steps,
+            )
+            step_index += 1
+            status_value = step_result.get("status")
+            if status_value == "done":
+                successful_tools.add(tool_name)
+                executed_names.append(tool_name)
+                continue
+            if status_value == "blocked":
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": step_result.get("http_status", "rejected"),
+                        "summary": step_result.get("message", "Action blocked; no action was taken."),
+                    },
+                }
+            if status_value == "retry":
+                return {
+                    "kind": "retry",
+                    "summary": step_result.get("summary", "A dependency is temporarily unavailable; no unsafe action was taken."),
+                    "error": step_result.get("error") or {"code": "transient", "message": "retry"},
+                    "schedule": bool(step_result.get("schedule", True)),
+                }
+            if status_value == "error":
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": (
+                            f"Tool {tool_name} failed: {step_result.get('message') or 'error'}; "
+                            "recorded actions will not be repeated automatically."
+                        ),
+                    },
+                }
+            if status_value == "unknown_tool":
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": f"Action tool {tool_name} is unavailable; no unsafe action was taken.",
+                    },
+                }
+        missing_required = [
+            tool for tool in policy.get("required_tools") or [] if tool not in successful_tools
+        ]
+        if missing_required:
+            return {
+                "kind": "finish",
+                "response": {
+                    "status": "deferred",
+                    "summary": (
+                        "Required tool(s) were not executed: "
+                        + ", ".join(missing_required)
+                        + "; no safe completion was claimed."
+                    ),
+                },
+            }
+        result_status = plan.get("status")
+        if result_status not in _ALLOWED_STATUSES:
+            result_status = "handled"
+        if not summary:
+            if result_status == "rejected":
+                summary = "Delivery rejected; no unsafe action was taken."
+            elif result_status == "deferred":
+                summary = "Delivery deferred; no unsafe action was taken."
+            elif executed_names:
+                summary = "Delivery handled."
+            else:
+                summary = "No action was required."
+        return {
+            "kind": "finish",
+            "response": {"status": result_status, "summary": summary},
+        }
+
+    def _result_cost(self, result: Any) -> tuple[float | None, str]:
+        raw_cost = _field(result, "cost_usd", None)
+        if raw_cost is None:
+            return None, str(_field(result, "pricing_status", None) or "unknown")
+        cost = _as_float(raw_cost, -1.0)
+        if cost < 0.0:
+            return None, str(_field(result, "pricing_status", None) or "unknown")
+        status = _field(result, "pricing_status", None)
+        if not isinstance(status, str) or not status.strip():
+            status = "explicit"
+        return cost, status
+
     def _run_agent_loop(
         self,
         *,
@@ -1923,11 +3220,30 @@ class GenericRuntime:
         payload: Any,
         deadline: float,
         delivery_key: str | None = None,
+        policy: dict[str, Any] | None = None,
+        execution_version: str | None = None,
+        execution_release: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         turns = 0
         tool_actions = 0
         tool_index = 0
         tool_succeeded = False
+        if policy is None:
+            approval_fact = self._approval_fact_from_context(approval_context)
+            policy = build_policy(
+                mold_content=mold_content,
+                plan=None,
+                delivery=delivery,
+                approval=approval_fact,
+                steps=steps,
+            )
+        auto_records = bool(getattr(gateway, "records_model_calls", False))
+        resolved_version = execution_version or self._resolved_version(state, None)
+        if execution_release is None:
+            execution_release = self._release_info_for(version=resolved_version)
+        else:
+            execution_release = dict(execution_release)
+            execution_release.setdefault("version", resolved_version)
 
         def failure_summary(default: str) -> str:
             if not tool_succeeded:
@@ -1939,6 +3255,14 @@ class GenericRuntime:
             return _ACTIONS_RECORDED_SUMMARY
 
         while turns < _MAX_MODEL_TURNS:
+            if state.is_run_stopped(run_id):
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": "deferred",
+                        "summary": "Run is stopped; no model spending or actions were taken.",
+                    },
+                }
             remaining = deadline - self._clock()
             if remaining <= 0.2:
                 return {
@@ -1979,28 +3303,93 @@ class GenericRuntime:
                     "schedule": True,
                 }
             timeout_seconds = max(0.05, min(remaining - 0.2, 20.0))
-            started = self._clock()
-            try:
-                result = _gateway_complete(gateway, messages, timeout_seconds)
-            except Exception as exc:
-                latency_ms = max(0, int(round((self._clock() - started) * 1000.0)))
-                state.record_model_call(
+            reservation_id: str | None = None
+            if not auto_records and run_id:
+                bound_fn = getattr(gateway, "call_cost_bound", None)
+                try:
+                    if callable(bound_fn):
+                        reserved_amount = float(bound_fn(messages, 1200))
+                    else:
+                        reserved_amount = float(
+                            os.environ.get("SIMHOURS_MODEL_CALL_MAX_USD", "0.05")
+                        )
+                except Exception:
+                    reserved_amount = 0.05
+                reserved_amount = max(0.0, reserved_amount)
+                reservation = state.reserve_model_budget(
                     run_id=run_id,
+                    amount_usd=reserved_amount,
                     product_id=self.product_id,
                     order_id=order_id,
                     stage="deliver",
-                    model=getattr(gateway, "model", None),
-                    input_tokens=0,
-                    output_tokens=0,
-                    cost_usd=0.0,
-                    latency_ms=latency_ms,
-                    outcome="failed",
+                    request_id=request_id,
                 )
+                if not reservation.get("ok"):
+                    reason = str(reservation.get("reason") or "budget_exhausted")
+                    if reason == "run_stopped":
+                        return {
+                            "kind": "finish",
+                            "response": {
+                                "status": "deferred",
+                                "summary": "Run is stopped; no model spending or actions were taken.",
+                            },
+                        }
+                    return {
+                        "kind": "gateway_failed",
+                        "summary": "Model run budget exhausted; no unsafe action was taken.",
+                        "error": {"code": "budget_exhausted", "message": "model run budget exhausted"},
+                    }
+                reservation_id = reservation.get("reservation_id")
+            started = self._clock()
+            try:
+                result = _gateway_complete(
+                    gateway,
+                    messages,
+                    timeout_seconds,
+                    request_id=request_id,
+                    stage="deliver",
+                )
+            except Exception as exc:
+                latency_ms = max(0, int(round((self._clock() - started) * 1000.0)))
+                if not auto_records:
+                    state.record_model_call(
+                        run_id=run_id,
+                        product_id=self.product_id,
+                        order_id=order_id,
+                        stage="deliver",
+                        request_id=request_id,
+                        model=getattr(gateway, "model", None),
+                        provider=getattr(gateway, "provider", None),
+                        input_tokens=0,
+                        output_tokens=0,
+                        cost_usd=0.0,
+                        pricing_status="not_billed",
+                        latency_ms=latency_ms,
+                        outcome="failed",
+                        reservation_id=reservation_id,
+                    )
                 transient = _is_transient_error(exc) or bool(
                     isinstance(exc, GatewayError) and getattr(exc, "transient", False)
                 )
                 raw_code = getattr(exc, "code", None)
                 error = _error_details(exc)
+                if raw_code == "run_stopped":
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": "deferred",
+                            "summary": "Run is stopped; no model spending or actions were taken.",
+                        },
+                    }
+                if raw_code == "budget_exhausted":
+                    return {
+                        "kind": "gateway_failed",
+                        "summary": "Model run budget exhausted; no unsafe action was taken.",
+                        "error": {
+                            "code": "budget_exhausted",
+                            "message": "model run budget exhausted",
+                        },
+                    }
                 if not isinstance(raw_code, str) or not raw_code:
                     error["code"] = "gateway_transient" if transient else "gateway_error"
                 if transient:
@@ -2022,18 +3411,24 @@ class GenericRuntime:
             latency_ms = max(0, int(round((self._clock() - started) * 1000.0)))
             raw_text = _field(result, "text", "")
             text = raw_text if isinstance(raw_text, str) else ("" if raw_text is None else str(raw_text))
-            state.record_model_call(
-                run_id=run_id,
-                product_id=self.product_id,
-                order_id=order_id,
-                stage="deliver",
-                model=_field(result, "model", None),
-                input_tokens=_as_int(_field(result, "input_tokens", 0)),
-                output_tokens=_as_int(_field(result, "output_tokens", 0)),
-                cost_usd=_as_float(_field(result, "cost_usd", 0.0), 0.0),
-                latency_ms=latency_ms,
-                outcome="succeeded",
-            )
+            cost_value, pricing_status = self._result_cost(result)
+            if not auto_records:
+                state.record_model_call(
+                    run_id=run_id,
+                    product_id=self.product_id,
+                    order_id=order_id,
+                    stage="deliver",
+                    request_id=request_id,
+                    model=_field(result, "model", None),
+                    provider=_field(result, "provider", None) or getattr(gateway, "provider", None),
+                    input_tokens=_as_int(_field(result, "input_tokens", 0)),
+                    output_tokens=_as_int(_field(result, "output_tokens", 0)),
+                    cost_usd=cost_value,
+                    pricing_status=pricing_status,
+                    latency_ms=latency_ms,
+                    outcome="succeeded",
+                    reservation_id=reservation_id,
+                )
             try:
                 action = parse_action(text)
             except (ValueError, TypeError):
@@ -2046,6 +3441,31 @@ class GenericRuntime:
                     status = "handled"
                 raw_summary = action.get("summary")
                 summary = "" if raw_summary is None else str(raw_summary)
+                required_tools = policy.get("required_tools") or []
+                if required_tools and status == "handled":
+                    successful_tools = {
+                        str(step.get("tool"))
+                        for step in steps
+                        if isinstance(step, dict)
+                        and step.get("tool")
+                        and "result" in step
+                        and "error" not in step
+                    }
+                    missing_required = [
+                        tool for tool in required_tools if tool not in successful_tools
+                    ]
+                    if missing_required:
+                        return {
+                            "kind": "finish",
+                            "response": {
+                                "status": "deferred",
+                                "summary": (
+                                    "Required tool(s) were not executed: "
+                                    + ", ".join(missing_required)
+                                    + "; no safe completion was claimed."
+                                ),
+                            },
+                        }
                 return {
                     "kind": "finish",
                     "response": {"status": status, "summary": summary},
@@ -2068,172 +3488,53 @@ class GenericRuntime:
                         "summary": failure_summary(_STEP_BUDGET_SUMMARY),
                     },
                 }
-            tool_schema: dict[str, Any] | None = None
-            for tool in tools_list:
-                if isinstance(tool, dict) and tool.get("name") == tool_name:
-                    tool_schema = tool
-                    break
-            if tool_schema is None:
-                steps.append({"tool": tool_name, "error": "unknown_tool"})
+            fresh_ids, fresh_values = trusted_identifiers(delivery, steps=steps)
+            step_policy = dict(policy)
+            step_policy["trusted_ids"] = fresh_ids
+            step_policy["all_trusted_values"] = fresh_values
+            step_result = self._execute_tool_step(
+                state=state,
+                tools=tools,
+                tools_list=tools_list,
+                policy=step_policy,
+                tool_name=tool_name,
+                arguments=arguments,
+                identity=identity,
+                step_index=step_index,
+                request_id=request_id,
+                order_id=order_id,
+                run_id=run_id,
+                deadline=deadline,
+                delivery_key=delivery_key,
+                steps=steps,
+            )
+            status_value = step_result.get("status")
+            if status_value == "unknown_tool":
                 continue
-            key = action_key(self.product_id, identity, step_index, tool_name, arguments)
-            prepared = prepare_tool_arguments(tool_schema, arguments, key)
-            stale_seconds = max(45.0, self.delivery_budget_seconds + 35.0)
-            try:
-                claim_status, action_row = state.claim_effect(
-                    key,
-                    product_id=self.product_id,
-                    run_id=run_id,
-                    order_id=order_id,
-                    delivery_id=request_id,
-                    operation="generic_action",
-                    request_data={
-                        "tool": tool_name,
-                        "arguments": prepared,
-                        "delivery_request_id": request_id,
-                        "identity": identity,
-                        "owner_pid": os.getpid(),
+            if status_value == "blocked":
+                return {
+                    "kind": "finish",
+                    "response": {
+                        "status": step_result.get("http_status", "rejected"),
+                        "summary": step_result.get("message", "Action blocked; no action was taken."),
                     },
-                    stale_seconds=stale_seconds,
-                )
-            except Exception:
+                }
+            if status_value == "retry":
                 return {
                     "kind": "retry",
                     "summary": failure_summary(
-                        "Delivery state is unavailable; no unsafe action was taken."
+                        step_result.get("summary")
+                        or "A dependency is temporarily unavailable; no unsafe action was taken."
                     ),
-                    "error": {"code": "unavailable", "message": "effect claim failed"},
-                    "schedule": False,
+                    "error": step_result.get("error") or {"code": "transient", "message": "retry"},
+                    "schedule": bool(step_result.get("schedule", True)),
                 }
-            if claim_status == "done":
-                response = action_row.get("response") if isinstance(action_row, dict) else None
-                if isinstance(response, dict) and response.get("ok") is False:
-                    steps.append(
-                        {
-                            "tool": tool_name,
-                            "arguments": prepared,
-                            "error": str(response.get("error") or "tool_error"),
-                            "code": str(response.get("code") or "error"),
-                        }
-                    )
-                    continue
-                raw_result = (
-                    response.get("result")
-                    if isinstance(response, dict) and "result" in response
-                    else response
-                )
-                tool_succeeded = True
-                steps.append(
-                    {
-                        "tool": tool_name,
-                        "arguments": prepared,
-                        "result": _trim_result(raw_result),
-                    }
-                )
-                approval_id = extract_approval_id(raw_result)
-                if approval_id:
-                    return self._approval_pending_outcome(
-                        state=state,
-                        approval_id=approval_id,
-                        delivery=delivery,
-                        payload=payload,
-                        steps=steps,
-                        tool_name=tool_name,
-                        prepared=prepared,
-                        request_id=request_id,
-                        order_id=order_id,
-                        run_id=run_id,
-                        delivery_key=delivery_key,
-                    )
+            if status_value == "error":
                 continue
-            if claim_status == "busy":
-                return {
-                    "kind": "retry",
-                    "summary": failure_summary(
-                        "This action is already being processed; no duplicate action was taken."
-                    ),
-                    "error": {"code": "busy", "message": "action effect is busy"},
-                    "schedule": True,
-                }
-            if claim_status != "claimed":
-                return {
-                    "kind": "retry",
-                    "summary": failure_summary(
-                        "Delivery state is unavailable; no unsafe action was taken."
-                    ),
-                    "error": {"code": "unavailable", "message": "effect claim unavailable"},
-                    "schedule": False,
-                }
-            remaining = deadline - self._clock()
-            if remaining <= 0:
-                error = {"code": "budget", "message": "delivery budget exhausted"}
-                try:
-                    state.fail_effect(key, status="retry", error=error)
-                except Exception:
-                    pass
-                return {
-                    "kind": "retry",
-                    "summary": failure_summary(
-                        "The delivery budget was exhausted before the required step; no unsafe action was taken."
-                    ),
-                    "error": error,
-                    "schedule": True,
-                }
-            try:
-                raw_result = self._call_tool(
-                    tools, tool_name, prepared, max(0.05, remaining - 0.5)
-                )
-            except Exception as exc:
-                error = _error_details(exc)
-                if _is_transient_error(exc):
-                    try:
-                        state.fail_effect(key, status="retry", error=error)
-                    except Exception:
-                        pass
-                    return {
-                        "kind": "retry",
-                        "summary": failure_summary(
-                            "A world tool is temporarily unavailable; no unsafe action was taken."
-                        ),
-                        "error": error,
-                        "schedule": True,
-                    }
-                try:
-                    state.complete_effect(
-                        key,
-                        status="done",
-                        response={
-                            "ok": False,
-                            "error": error["message"],
-                            "code": error["code"],
-                        },
-                    )
-                except Exception:
-                    pass
-                steps.append(
-                    {
-                        "tool": tool_name,
-                        "arguments": prepared,
-                        "error": error["message"],
-                        "code": error["code"],
-                    }
-                )
+            if status_value != "done":
                 continue
             tool_succeeded = True
-            try:
-                state.complete_effect(
-                    key, status="done", response={"ok": True, "result": raw_result}
-                )
-            except Exception:
-                pass
-            steps.append(
-                {
-                    "tool": tool_name,
-                    "arguments": prepared,
-                    "result": _trim_result(raw_result),
-                }
-            )
-            approval_id = extract_approval_id(raw_result)
+            approval_id = str(step_result.get("approval_id") or "").strip()
             if approval_id:
                 return self._approval_pending_outcome(
                     state=state,
@@ -2242,11 +3543,13 @@ class GenericRuntime:
                     payload=payload,
                     steps=steps,
                     tool_name=tool_name,
-                    prepared=prepared,
+                    prepared=step_result.get("prepared") or {},
                     request_id=request_id,
                     order_id=order_id,
                     run_id=run_id,
                     delivery_key=delivery_key,
+                    policy_version=resolved_version,
+                    release=execution_release,
                 )
         return {
             "kind": "deferred",
@@ -2321,6 +3624,9 @@ class GenericRuntime:
                 return False
             approval = state.get_approval(approval_id)
             if not isinstance(approval, dict) or approval.get("product_id") != self.product_id:
+                return False
+            run_id = str(pctx.get("run_id") or self.run_id or "")
+            if run_id and state.is_run_stopped(run_id):
                 return False
             pending = approval.get("request") if isinstance(approval.get("request"), dict) else {}
             meta = (

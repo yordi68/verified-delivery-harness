@@ -338,7 +338,7 @@ def test_supports_product_and_missing_mold(tmp_path):
     gateway = FakeGateway(ticket_responder)
     runtime = GenericRuntime(
         product_id="prod-1",
-        version="9.9.9",
+        version="1.0.0",
         db_path=db,
         world_tools_factory=make_factory(world),
         gateway=gateway,
@@ -346,6 +346,15 @@ def test_supports_product_and_missing_mold(tmp_path):
     )
     assert runtime.supports_product("prod-1") is True
     assert runtime.supports_product("missing-product") is False
+    missing_version_runtime = GenericRuntime(
+        product_id="prod-1",
+        version="9.9.9",
+        db_path=db,
+        world_tools_factory=make_factory(world),
+        gateway=gateway,
+        enable_background_retry=False,
+    )
+    assert missing_version_runtime.supports_product("prod-1") is False
     missing_path = tmp_path / "absent.db"
     missing_runtime = GenericRuntime(
         product_id="prod-1",
@@ -1486,7 +1495,7 @@ def test_generic_corrupt_mold_is_treated_as_missing(tmp_path):
         assert runtime.supports_product("prod-1") is False
 
 
-def test_generic_active_version_missing_mold_does_not_fallback(tmp_path):
+def test_generic_executing_release_serves_own_mold_when_active_missing(tmp_path):
     db = make_db(tmp_path, version="1.0.0", mold_version="1.0.0")
     execute(
         db,
@@ -1495,18 +1504,21 @@ def test_generic_active_version_missing_mold_does_not_fallback(tmp_path):
     world = make_returns_world()
     gateway = FakeGateway(ticket_responder)
     runtime = make_runtime(db, world, gateway, version="1.0.0")
-    assert runtime.supports_product("prod-1") is False
+    assert runtime.supports_product("prod-1") is True
     result = runtime.handle_delivery(ticket_request("req-active-missing"))
-    assert result == {
+    assert result == {"status": "handled", "summary": "Refunded 25 for order-1."}
+    assert [name for name, _args in world.calls] == ["get_ticket", "refund_order"]
+    v2_runtime = make_runtime(db, world, FakeGateway(ticket_responder), version="2.0.0")
+    assert v2_runtime.supports_product("prod-1") is False
+    blocked = v2_runtime.handle_delivery(ticket_request("req-v2-missing"))
+    assert blocked == {
         "status": "deferred",
         "summary": "No saved mold is available for this product.",
     }
-    assert gateway.calls == []
-    assert world.list_tools_calls == 0
-    assert world.calls == []
+    assert v2_runtime._load_mold(AppState(db), {"active_version": "2.0.0"}) is None
 
 
-def test_generic_no_active_version_falls_back_to_latest_mold(tmp_path):
+def test_generic_versionless_runtime_falls_back_to_latest_mold(tmp_path):
     db = make_db(tmp_path, version="1.0.0", mold_version="1.0.0")
     execute(
         db,
@@ -1516,7 +1528,15 @@ def test_generic_no_active_version_falls_back_to_latest_mold(tmp_path):
     gateway = FakeGateway(
         [{"action": "finish", "status": "handled", "summary": "Done."}]
     )
-    runtime = make_runtime(db, world, gateway, version="9.9.9")
+    runtime = GenericRuntime(
+        product_id="prod-1",
+        db_path=db,
+        run_id="run-1",
+        order_id="order-1",
+        world_tools_factory=make_factory(world),
+        gateway=gateway,
+        enable_background_retry=False,
+    )
     assert runtime.supports_product("prod-1") is True
     result = runtime.handle_delivery(ticket_request("req-latest"))
     assert result == {"status": "handled", "summary": "Done."}
