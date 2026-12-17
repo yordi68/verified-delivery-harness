@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -309,6 +310,7 @@ async def test_build_github_template_tokenizes_push_and_records_public_url(
     assert release["repo_url"] == "https://github.com/yordi68/refund-desk"
     assert "ghp_" not in release["repo_url"]
     assert release["issue_ref"] == "#7"
+    assert release["issue_url"] == "https://github.com/yordi68/refund-desk/issues/7"
     assert release["issue_file"] == "issues/issue-7.md"
     assert len(pushed) == 1
     assert pushed[0][1] == (
@@ -323,6 +325,9 @@ async def test_build_github_template_tokenizes_push_and_records_public_url(
     assert (product / "issues" / "issue-7.md").is_file()
     issues = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
     assert len(issues) == 1 and issues[0]["issue_ref"] == "#7"
+    assert issues[0]["url"] == "https://github.com/yordi68/refund-desk/issues/7"
+    sidecar = json.loads(Path(release["build_metadata_path"]).read_text(encoding="utf-8"))
+    assert sidecar["issue_url"] == "https://github.com/yordi68/refund-desk/issues/7"
     config = (product / ".git" / "config").read_text(encoding="utf-8")
     assert token not in config
     assert "x-access-token" not in config
@@ -673,6 +678,229 @@ async def test_build_github_auto_create_disabled_skips_api_and_uses_local_issue(
     repo = remote_settings.products_dir / "refund-desk"
     assert (repo / "issues" / "issue-1.md").is_file()
     assert token not in str(release)
+    assert release["issue_url"] == ""
+    issues = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+    assert len(issues) == 1
+    assert issues[0]["url"] == ""
+
+
+async def test_github_issue_url_persists_and_returns_on_retry_and_reuse(
+    db: Database, settings: Settings, monkeypatch
+):
+    token = "ghp_issue_url_secret_2345"
+    issue_url = "https://github.com/yordi68/refund-desk/issues/7"
+    monkeypatch.setenv("SIMHOURS_GIT_REMOTE", "https://github.com/yordi68/{product_id}.git")
+    monkeypatch.setenv("SIMHOURS_GIT_TOKEN", token)
+    remote_settings = Settings(_env_file=None)
+    api_calls: list[tuple[str, str]] = []
+    push_attempts = {"n": 0}
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload or {}
+
+        def json(self):
+            return self._payload
+
+    def fake_api(method, url, *, token, json_body=None, timeout=15.0):
+        api_calls.append((method, url))
+        if method == "GET" and url.endswith("/repos/yordi68/refund-desk"):
+            return FakeResponse(200, {"full_name": "yordi68/refund-desk"})
+        if method == "GET" and "/issues?" in url:
+            return FakeResponse(200, [])
+        if method == "POST" and url.endswith("/repos/yordi68/refund-desk/issues"):
+            return FakeResponse(201, {"number": 7, "html_url": issue_url})
+        raise AssertionError(f"unexpected GitHub API call: {method} {url}")
+
+    def flaky_push(repo_path, push_target, display, *, secrets):
+        push_attempts["n"] += 1
+        if push_attempts["n"] == 1:
+            from harness.builders.git_remote import GitRemoteError
+
+            raise GitRemoteError("simulated push failure")
+
+    monkeypatch.setattr("harness.builders.git_remote._github_api_request", fake_api)
+    monkeypatch.setattr("harness.builders.git_remote._push_git", flaky_push)
+    builder = PlaceholderBuilder(remote_settings, db)
+    with pytest.raises(BuilderError):
+        await builder.build(_order(), None)
+
+    issues = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+    assert len(issues) == 1
+    assert issues[0]["issue_ref"] == "#7"
+    assert issues[0]["url"] == issue_url
+    issue_calls_after_creation = [
+        call for call in api_calls if "/issues" in call[1]
+    ]
+
+    release = await builder.build(_order(), None)
+    assert release["issue_ref"] == "#7"
+    assert release["issue_url"] == issue_url
+    issues = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+    assert len(issues) == 1
+    assert issues[0]["url"] == issue_url
+    assert [call for call in api_calls if "/issues" in call[1]] == issue_calls_after_creation
+    sidecar_path = Path(release["build_metadata_path"])
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert sidecar["issue_url"] == issue_url
+
+    reused = await builder.build(_order(), None)
+    assert reused["issue_url"] == issue_url
+    assert [call for call in api_calls if "/issues" in call[1]] == issue_calls_after_creation
+
+    sidecar_path.unlink()
+    rebuilt = await builder.build(_order(), None)
+    assert rebuilt["issue_ref"] == "#7"
+    assert rebuilt["issue_url"] == issue_url
+    assert [call for call in api_calls if "/issues" in call[1]] == issue_calls_after_creation
+
+
+async def test_github_api_refreshes_stored_issue_ref_and_url(
+    db: Database, settings: Settings, monkeypatch
+):
+    token = "ghp_issue_refresh_secret_3456"
+    issue_url = "https://github.com/yordi68/refund-desk/issues/7"
+    monkeypatch.setenv("SIMHOURS_GIT_REMOTE", "https://github.com/yordi68/{product_id}.git")
+    monkeypatch.setenv("SIMHOURS_GIT_TOKEN", token)
+    remote_settings = Settings(_env_file=None)
+    await db._write(
+        "INSERT INTO issues (product_id, issue_ref, title, body, status, url, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "refund-desk",
+            "#1",
+            "local issue",
+            "# refund-desk\n\n<!-- forge-issue order_id=order-1 -->\n",
+            "open",
+            "",
+            "2026-12-14T08:00:00+00:00",
+        ),
+    )
+    api_calls: list[tuple[str, str]] = []
+
+    class FakeResponse:
+        def __init__(self, status_code: int, payload: dict | list | None = None) -> None:
+            self.status_code = status_code
+            self._payload = payload if payload is not None else {}
+
+        def json(self):
+            return self._payload
+
+    def fake_api(method, url, *, token, json_body=None, timeout=15.0):
+        api_calls.append((method, url))
+        if method == "GET" and url.endswith("/repos/yordi68/refund-desk"):
+            return FakeResponse(200, {"full_name": "yordi68/refund-desk"})
+        if method == "GET" and "/issues?" in url:
+            return FakeResponse(
+                200,
+                [
+                    {
+                        "number": 7,
+                        "html_url": issue_url,
+                        "body": "<!-- forge-issue order_id=order-1 -->",
+                    }
+                ],
+            )
+        raise AssertionError(f"unexpected GitHub API call: {method} {url}")
+
+    pushed: list[str] = []
+
+    def fake_push(repo_path, push_target, display, *, secrets):
+        pushed.append(push_target)
+
+    monkeypatch.setattr("harness.builders.git_remote._github_api_request", fake_api)
+    monkeypatch.setattr("harness.builders.git_remote._push_git", fake_push)
+    builder = PlaceholderBuilder(remote_settings, db)
+    release = await builder.build(_order(), None)
+    assert release["issue_ref"] == "#7"
+    assert release["issue_url"] == issue_url
+    assert pushed
+    assert not any(method == "POST" for method, _ in api_calls)
+    issues = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+    assert len(issues) == 1
+    assert issues[0]["issue_ref"] == "#7"
+    assert issues[0]["url"] == issue_url
+    repo = remote_settings.products_dir / "refund-desk"
+    body = _git(repo, "show", "-s", "--format=%B", release["commit_sha"])
+    assert "Issue: #7" in body
+    assert (repo / "issues" / "issue-7.md").is_file()
+
+
+async def test_local_issue_stores_empty_url_and_sidecar_metadata(
+    db: Database, settings: Settings
+):
+    builder = PlaceholderBuilder(settings, db)
+    release = await builder.build(_order(), None)
+    assert release["issue_ref"] == "#1"
+    assert release["issue_url"] == ""
+    issues = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+    assert len(issues) == 1
+    assert issues[0]["url"] == ""
+    sidecar = json.loads(Path(release["build_metadata_path"]).read_text(encoding="utf-8"))
+    assert sidecar["issue_ref"] == "#1"
+    assert sidecar["issue_url"] == ""
+    reused = await builder.build(_order(), None)
+    assert reused["issue_ref"] == "#1"
+    assert reused["issue_url"] == ""
+
+
+async def test_old_database_without_issue_url_column_migrates_and_builds(
+    tmp_path, settings: Settings
+):
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE issues ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "product_id TEXT NOT NULL, "
+            "issue_ref TEXT, "
+            "title TEXT, "
+            "body TEXT, "
+            "status TEXT NOT NULL DEFAULT 'open', "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO issues (product_id, issue_ref, title, body, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "refund-desk",
+                "#1",
+                "legacy issue",
+                "# legacy\n\n<!-- forge-issue order_id=order-1 -->\n",
+                "open",
+                "2026-12-14T08:00:00+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    db = Database(db_path)
+    await db.initialize()
+    try:
+        table_info = await db._fetchall("PRAGMA table_info(issues)")
+        assert "url" in {row["name"] for row in table_info}
+        builder = PlaceholderBuilder(settings, db)
+        release = await builder.build(_order(), None)
+        assert release["issue_ref"] == "#1"
+        assert release["issue_url"] == ""
+        rows = await db._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+        assert len(rows) == 1
+        assert rows[0]["issue_ref"] == "#1"
+        assert rows[0]["url"] in (None, "")
+        fresh = await builder.build(
+            _order(order_id="order-2", run_id="run-2", product_id="legacy-desk"), None
+        )
+        assert fresh["issue_ref"] == "#1"
+        assert fresh["issue_url"] == ""
+        fresh_rows = await db._fetchall(
+            "SELECT * FROM issues WHERE product_id = ?", ("legacy-desk",)
+        )
+        assert len(fresh_rows) == 1
+        assert fresh_rows[0]["url"] == ""
+    finally:
+        await db.close()
 
 
 async def test_fresh_checkout_runs_harbor_v1_v2_and_rule_change_decision(

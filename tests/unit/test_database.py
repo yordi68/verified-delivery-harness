@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 
 import pytest
 
@@ -34,6 +35,50 @@ async def _submit(db: Database, **overrides):
 async def test_sqlite_uses_wal_mode(db: Database):
     row = await db._fetchone("PRAGMA journal_mode")
     assert row[0].lower() == "wal"
+
+
+async def test_old_issues_table_migrates_url_column(tmp_path):
+    path = tmp_path / "old-issues.db"
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE issues ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "product_id TEXT NOT NULL, "
+            "issue_ref TEXT, "
+            "title TEXT, "
+            "body TEXT, "
+            "status TEXT NOT NULL DEFAULT 'open', "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO issues (product_id, issue_ref, title, body, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("refund-desk", "#1", "Legacy", "body", "open", "2026-12-14T08:00:00+00:00"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    legacy = Database(path)
+    await legacy.initialize()
+    try:
+        columns = {
+            str(row["name"])
+            for row in await legacy._fetchall("PRAGMA table_info(issues)")
+        }
+        assert "url" in columns
+        rows = await legacy._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+        assert len(rows) == 1
+        assert rows[0]["issue_ref"] == "#1"
+        assert rows[0]["url"] is None
+        await legacy._write(
+            "UPDATE issues SET url = ? WHERE id = ?",
+            ("https://github.com/yordi68/refund-desk/issues/1", rows[0]["id"]),
+        )
+        updated = await legacy._fetchall("SELECT * FROM issues WHERE product_id = ?", ("refund-desk",))
+        assert updated[0]["url"] == "https://github.com/yordi68/refund-desk/issues/1"
+    finally:
+        await legacy.close()
 
 
 async def test_submit_new_product_and_duplicate_order_is_one_order(db: Database):

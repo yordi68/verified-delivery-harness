@@ -13,6 +13,9 @@ from typing import Any
 
 import pytest
 
+from harness.config import Settings
+from harness.evidence.ledger import EvidenceLedger
+from harness.orchestration.orchestrator import Orchestrator
 from harness.runtime.app_state import AppState
 from harness.runtime.generic_handler import GenericRuntime
 from harness.runtime.model_gateway import (
@@ -643,6 +646,124 @@ def test_stage_and_delivery_calls_share_run_budget(tmp_path):
     assert rows[0]["stage"] == "build"
     assert rows[0]["request_id"] == "build-1"
     assert state.get_run_budget_summary("run-1")["spent_usd"] == pytest.approx(0.4)
+
+
+class _StoppedRunBuilder:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def build(self, order, active):
+        self.calls.append("build")
+        raise AssertionError("builder must not run for a stopped run")
+
+
+class _StoppedRunDiscovery:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def discover(self, order):
+        self.calls.append("discover")
+        raise AssertionError("discovery must not run for a stopped run")
+
+
+class _StoppedRunManager:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def start_candidate(self, release):
+        self.calls.append("start_candidate")
+        raise AssertionError("deployment manager must not run for a stopped run")
+
+    async def check_health(self, release):
+        self.calls.append("check_health")
+        raise AssertionError("deployment manager must not run for a stopped run")
+
+    async def activate(self, release):
+        self.calls.append("activate")
+        raise AssertionError("deployment manager must not run for a stopped run")
+
+    def release_to_public_dict(self, release):
+        self.calls.append("release_to_public_dict")
+        raise AssertionError("deployment manager must not run for a stopped run")
+
+
+@pytest.mark.parametrize(
+    "state", ["queued", "discovering", "building", "testing", "deploying"]
+)
+async def test_orchestrator_refuses_stage_work_when_run_already_stopped(
+    tmp_path, monkeypatch, state
+):
+    monkeypatch.setenv("SIMHOURS_WORKDIR", str(tmp_path / "work"))
+    monkeypatch.setenv("SIMHOURS_REGISTRATION_SECRET", "whsec_dGVzdC1zZWNyZXQ=")
+    for name in ("SIMHOURS_GIT_REMOTE", "SIMHOURS_GIT_TOKEN", "SIMHOURS_GIT_AUTO_CREATE"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None)
+    settings.ensure_dirs()
+    db = Database(tmp_path / "orchestrator.db")
+    await db.initialize()
+    try:
+        order_row, created = await db.submit_order_atomic(
+            order_id="order-1",
+            run_id="run-1",
+            kind="new_product",
+            product_id="refund-desk",
+            client_name="Halden Trail",
+            request_text="Build a refund desk",
+            world={
+                "mcp_url": "https://world.example.test/mcp",
+                "factory_token": "f",
+                "app_token": "a",
+            },
+            model_gateway=None,
+            virtual_now="2026-12-14T08:00:00Z",
+        )
+        assert created is True
+        assert order_row["state"] == "queued"
+        await db.update_order("order-1", state=state, stage=state)
+        await db.stop_run("run-1")
+        stored = await db.get_order("order-1")
+        assert stored is not None
+        builder = _StoppedRunBuilder()
+        discovery = _StoppedRunDiscovery()
+        manager = _StoppedRunManager()
+        world_calls: list[str] = []
+
+        def fail_world(*args, **kwargs):
+            world_calls.append("world")
+            raise AssertionError("world must not be called for a stopped run")
+
+        monkeypatch.setattr(
+            "harness.orchestration.orchestrator.world_client_from_order", fail_world
+        )
+        orchestrator = Orchestrator(
+            settings,
+            db,
+            manager,
+            EvidenceLedger(settings, db),
+            builder=builder,
+            discovery=discovery,
+        )
+        await orchestrator.process_order(stored)
+        final = await db.get_order("order-1")
+        assert final is not None
+        assert final["state"] == "failed"
+        assert final["stage"] == "failed"
+        assert final["note"] == "Run is stopped; no further stage work or actions were taken."
+        assert await db.list_stage_runs("run-1") == []
+        effects = await db._fetchone("SELECT COUNT(*) AS n FROM effects")
+        assert effects is not None and effects["n"] == 0
+        checks = await db._fetchone("SELECT COUNT(*) AS n FROM checks")
+        assert checks is not None and checks["n"] == 0
+        model_calls = await db._fetchone("SELECT COUNT(*) AS n FROM model_calls")
+        assert model_calls is not None and model_calls["n"] == 0
+        assert builder.calls == []
+        assert discovery.calls == []
+        assert manager.calls == []
+        assert world_calls == []
+        run = await db.get_run("run-1")
+        assert run is not None and run["status"] == "stopped"
+    finally:
+        await db.close()
 
 
 def test_model_gateway_readiness_probe_respects_budget_and_stop(tmp_path, monkeypatch):
