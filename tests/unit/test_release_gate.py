@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import copy
 import json
+import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,14 @@ from harness.discovery.mold import build_initial_mold
 from harness.evidence.ledger import EvidenceLedger
 from harness.orchestration.orchestrator import Orchestrator
 from harness.storage.database import Database
+from harness.verification.behavior import probe_remote_practice
+from harness.verification.fixtures import (
+    harbor_decision_source,
+    harbor_mold,
+    mutated_mold_threshold,
+    rewrite_candidate_with_decision,
+    write_candidate_repo,
+)
 from harness.verification.release_gate import ReleaseGateError, evaluate_candidate
 
 
@@ -227,10 +238,16 @@ async def test_gate_passes_normal_discovery_build_and_persists_checks(db, settin
         "mold_artifact": "passed",
         "commit_trailers": "passed",
         "mold_traceability": "passed",
+        "product_artifacts": "skipped",
+        "behavioral_checks": "skipped",
         "examiner_checks": "passed",
         "version_semantics": "passed",
         "health": "passed",
     }
+    artifacts_check = next(c for c in result["checks"] if c["name"] == "product_artifacts")
+    assert artifacts_check["details"]["reason"] == "legacy_placeholder_candidate"
+    behavior_check = next(c for c in result["checks"] if c["name"] == "behavioral_checks")
+    assert behavior_check["details"]["reason"] == "legacy_placeholder_candidate"
 
     rows = await _checks_rows(db, order["order_id"])
     gate_rows = [row for row in rows if row["rule_id"] is None]
@@ -241,7 +258,9 @@ async def test_gate_passes_normal_discovery_build_and_persists_checks(db, settin
         c["check_name"] for c in examiner["details"]["checks"]
     ]
     assert [row["rule_id"] for row in rule_rows] == ["R1", "R2"]
-    assert all(row["outcome"] == "passed" for row in rows)
+    assert all(row["outcome"] in {"passed", "skipped"} for row in rows)
+    skipped_names = {row["check_name"] for row in rows if row["outcome"] == "skipped"}
+    assert skipped_names == {"product_artifacts", "behavioral_checks"}
     assert all(row["product_id"] == order["product_id"] for row in rows)
     assert all(row["version"] == "1.0.0" for row in rows)
     assert all(row["run_id"] == order["run_id"] for row in rows)
@@ -835,3 +854,611 @@ async def test_orchestrator_build_stage_ledger_records_template_fallback_source(
     assert details["codegen_source"] == "deterministic_template"
     assert details["entrypoint"] == "app.server"
     assert len(details["decision_hash"]) == 64
+
+
+def _harbor_order(**overrides):
+    order = {
+        "order_id": "order-harbor-1",
+        "run_id": "run-harbor-1",
+        "product_id": "harbor-clinic",
+        "kind": "new_product",
+        "client_name": "Harbor Clinic",
+        "request_text": "Build a clinic scheduling desk.",
+    }
+    order.update(overrides)
+    return order
+
+
+async def _seed_harbor_conversations(db: Database, order: dict) -> None:
+    if await db.list_conversations():
+        return
+    for index in range(15):
+        await db.insert_conversation(
+            run_id=order["run_id"],
+            order_id=order["order_id"],
+            person_id=f"person-{index + 1}",
+            question="What are the rules?",
+            answer="Rules recorded.",
+            virtual_now="2026-12-16T00:00:00Z",
+        )
+
+
+def _change_mold(version: str, order_id: str, base: dict | None = None) -> dict:
+    mold = copy.deepcopy(base if base is not None else harbor_mold())
+    mold["version"] = version
+    mold["kind"] = "change"
+    mold["order_id"] = order_id
+    mold["change_history"] = [
+        {
+            "kind": "new_product",
+            "version": "1.0.0",
+            "order_id": "order-harbor-1",
+            "source": {"conversation_id": 10, "event": "world_brief"},
+        },
+        {
+            "kind": "change",
+            "version": version,
+            "order_id": order_id,
+            "source": {"conversation_id": 15, "event": "change_order_received"},
+        },
+    ]
+    refs = list(mold.get("conversation_refs") or [])
+    if 15 not in refs:
+        refs.append(15)
+    mold["conversation_refs"] = refs
+    return mold
+
+
+async def _write_harbor_candidate(
+    db: Database,
+    settings: Settings,
+    order: dict,
+    *,
+    version: str,
+    mold: dict,
+    decision_source: str | None = None,
+    issue_number: int = 1,
+) -> tuple[dict, Path, str]:
+    await _seed_harbor_conversations(db, order)
+    await db.save_mold(product_id=order["product_id"], version=version, content=mold)
+    repo = settings.products_dir / order["product_id"]
+    sha = write_candidate_repo(
+        repo,
+        order=order,
+        product_id=order["product_id"],
+        version=version,
+        mold=mold,
+        decision_source=decision_source if decision_source is not None else harbor_decision_source(mold),
+        issue_number=issue_number,
+    )
+    release = await db.create_candidate_release(
+        product_id=order["product_id"],
+        version=version,
+        order_id=order["order_id"],
+        run_id=order["run_id"],
+        commit_sha=sha,
+        repo_url="https://github.com/yordi68/harbor-clinic",
+        notes=f"Release {version} from mold {version}",
+    )
+    return release, repo, sha
+
+
+async def test_gate_passes_harbor_product_artifacts_and_behavioral_checks(db, settings):
+    order = _harbor_order()
+    mold = harbor_mold()
+    release, _repo, sha = await _write_harbor_candidate(
+        db, settings, order, version="1.0.0", mold=mold
+    )
+
+    result = await evaluate_candidate(settings, db, order, release, health_ok=True)
+
+    assert result["gate"] == "passed"
+    outcomes = {check["name"]: check["outcome"] for check in result["checks"]}
+    assert outcomes["product_artifacts"] == "passed"
+    assert outcomes["behavioral_checks"] == "passed"
+    artifacts = next(c for c in result["checks"] if c["name"] == "product_artifacts")
+    assert artifacts["details"]["manifest"]["schema"] == "forge-product-v1"
+    assert artifacts["details"]["issue_file"] == "issues/issue-1.md"
+    assert artifacts["details"]["candidate_sha"] == sha
+    behavior = next(c for c in result["checks"] if c["name"] == "behavioral_checks")
+    details = behavior["details"]
+    assert details["candidate_sha"] == sha
+    assert details["passed"] is True
+    assert details["covered_rule_ids"] == ["G1", "G2", "G3", "G4", "G5", "G6", "R2", "R4", "R5"]
+    assert details["uncovered_rule_ids"] == ["R1", "R3"]
+    assert {item["rule_id"]: item["reason"] for item in details["uncovered_rules"]} == {
+        "R1": "business_objective_not_directly_observable",
+        "R3": "runtime_retry_and_transient_failure_behavior",
+    }
+    assert details["trial_count"] >= 12
+    assert details["decision_contract"]["outcome"] == "passed"
+    assert details["practice"]["mode"] == "local_isolated"
+    assert details["practice"]["live_token_used"] is False
+    report_path = Path(details["report_path"])
+    assert report_path.is_file()
+    assert settings.products_dir not in report_path.parents
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema"] == "forge-gate-behavior-report-v1"
+    assert report["candidate_sha"] == sha
+    assert report["passed"] is True
+    assert report["covered_rule_ids"] == details["covered_rule_ids"]
+    assert report["uncovered_rule_ids"] == details["uncovered_rule_ids"]
+    assert all("check_id" in check and check["candidate_sha"] == sha for check in report["rule_checks"])
+    assert any(
+        trial["outcome"] in {"passed", "failed", "skipped"}
+        for check in report["rule_checks"]
+        for trial in check.get("trials") or []
+    )
+
+    rows = await _checks_rows(db, order["order_id"])
+    behavior_rows = [
+        row for row in rows if str(row["check_name"]).startswith("behavioral_rule_")
+    ]
+    assert len(behavior_rows) == len(mold["rules"])
+    by_rule = {row["rule_id"]: row for row in behavior_rows}
+    assert by_rule["G1"]["outcome"] == "passed"
+    assert by_rule["G2"]["outcome"] == "passed"
+    assert by_rule["G6"]["outcome"] == "passed"
+    assert by_rule["R2"]["outcome"] == "passed"
+    assert by_rule["R5"]["outcome"] == "passed"
+    assert by_rule["R1"]["outcome"] == "skipped"
+    assert by_rule["R3"]["outcome"] == "skipped"
+    g2_details = json.loads(by_rule["G2"]["details_json"])
+    assert g2_details["candidate_sha"] == sha
+    assert g2_details["rule_id"] == "G2"
+    assert g2_details["check_id"].startswith("behavioral_rule_G2_")
+    assert g2_details["probe_ids"]
+    assert g2_details["trials"]
+    r1_details = json.loads(by_rule["R1"]["details_json"])
+    assert r1_details["covered"] is False
+    assert r1_details["uncovered_reason"] == "business_objective_not_directly_observable"
+    aggregate_row = next(row for row in rows if row["check_name"] == "behavioral_checks")
+    aggregate_details = json.loads(aggregate_row["details_json"])
+    assert aggregate_details["candidate_sha"] == sha
+    assert aggregate_details["uncovered_rule_ids"] == ["R1", "R3"]
+    assert aggregate_details["report_path"] == str(report_path)
+
+
+async def test_gate_blocks_wrong_threshold_candidate_and_keeps_v1_live(db, settings, tmp_path, monkeypatch):
+    order_v1 = _harbor_order()
+    mold_v1 = harbor_mold()
+    release_v1, _repo, _sha_v1 = await _write_harbor_candidate(
+        db, settings, order_v1, version="1.0.0", mold=mold_v1, issue_number=1
+    )
+    first = await evaluate_candidate(settings, db, order_v1, release_v1, health_ok=True)
+    assert first["gate"] == "passed"
+    await db.activate_release(
+        product_id=order_v1["product_id"], release_id=release_v1["id"], version="1.0.0"
+    )
+
+    order_v2 = _harbor_order(
+        order_id="order-v2", run_id="run-v2", kind="change", request_text="Adjust scheduling rules"
+    )
+    mold_v2 = _change_mold("2.0.0", order_v2["order_id"])
+    release_v2, repo, sha_v2 = await _write_harbor_candidate(
+        db,
+        settings,
+        order_v2,
+        version="2.0.0",
+        mold=mold_v2,
+        decision_source=harbor_decision_source(mold_v2),
+        issue_number=2,
+    )
+    correct = await evaluate_candidate(settings, db, order_v2, release_v2, health_ok=True)
+    assert correct["gate"] == "passed"
+    correct_behavior = next(c for c in correct["checks"] if c["name"] == "behavioral_checks")
+    assert correct_behavior["outcome"] == "passed"
+
+    disposable_root = tmp_path / "disposable-work"
+    disposable_root.mkdir()
+    shutil.copytree(settings.products_dir, disposable_root / "products")
+    source_conn = sqlite3.connect(db.path)
+    target_conn = sqlite3.connect(disposable_root / "harness.db")
+    try:
+        source_conn.backup(target_conn)
+    finally:
+        source_conn.close()
+        target_conn.close()
+    monkeypatch.setenv("SIMHOURS_WORKDIR", str(disposable_root))
+    disposable_settings = Settings(_env_file=None)
+    disposable_settings.ensure_dirs()
+    disposable_db = Database(disposable_settings.db_path)
+    await disposable_db.initialize()
+    try:
+        cold = await disposable_db.get_release(release_v2["id"])
+        assert cold is not None
+        assert cold["commit_sha"] == sha_v2
+        wrong_source = harbor_decision_source(mold_v2).replace(
+            "APPROVAL_DAYS = 14", "APPROVAL_DAYS = 30"
+        )
+        assert wrong_source != harbor_decision_source(mold_v2)
+        disposable_repo = disposable_settings.products_dir / order_v2["product_id"]
+        wrong_sha = rewrite_candidate_with_decision(
+            disposable_repo,
+            order=order_v2,
+            version="2.0.0",
+            decision_source=wrong_source,
+            issue_number=2,
+        )
+        assert wrong_sha != sha_v2
+        await disposable_db.update_release(release_v2["id"], commit_sha=wrong_sha)
+        wrong_candidate = await disposable_db.get_release(release_v2["id"])
+        assert wrong_candidate is not None
+
+        with pytest.raises(ReleaseGateError) as excinfo:
+            await evaluate_candidate(
+                disposable_settings, disposable_db, order_v2, wrong_candidate, health_ok=True
+            )
+        error = excinfo.value
+        assert error.result["gate"] == "failed"
+        assert error.result["failed_checks"] == ["behavioral_checks"]
+        behavior = next(c for c in error.checks if c["name"] == "behavioral_checks")
+        assert behavior["outcome"] == "failed"
+        assert "G2" in behavior["details"]["failed_rule_ids"]
+        assert any("approval_over" in message for message in behavior["details"]["errors"])
+        assert behavior["details"]["candidate_sha"] == wrong_sha
+        wrong_report_path = Path(behavior["details"]["report_path"])
+        assert wrong_report_path.is_file()
+        wrong_report = json.loads(wrong_report_path.read_text(encoding="utf-8"))
+        assert wrong_report["candidate_sha"] == wrong_sha
+        assert wrong_report["passed"] is False
+        assert wrong_report["failed_rule_ids"] == ["G2"]
+
+        active = await disposable_db.get_active_release(order_v2["product_id"])
+        assert active is not None
+        assert active["id"] == release_v1["id"]
+        assert active["version"] == "1.0.0"
+        assert active["status"] == "active"
+        v2_row = await disposable_db.get_release(release_v2["id"])
+        assert v2_row is not None
+        assert v2_row["status"] == "candidate"
+        assert v2_row["switched_live_at"] is None
+    finally:
+        await disposable_db.close()
+
+    still_active = await db.get_active_release(order_v2["product_id"])
+    assert still_active is not None and still_active["version"] == "1.0.0"
+    assert repo.exists()
+
+
+async def test_gate_changed_rule_behavior_requires_matching_candidate_decision(db, settings):
+    order_v1 = _harbor_order()
+    mold_v1 = harbor_mold()
+    release_v1, _repo, _sha = await _write_harbor_candidate(
+        db, settings, order_v1, version="1.0.0", mold=mold_v1, issue_number=1
+    )
+    first = await evaluate_candidate(settings, db, order_v1, release_v1, health_ok=True)
+    assert first["gate"] == "passed"
+    await db.activate_release(
+        product_id=order_v1["product_id"], release_id=release_v1["id"], version="1.0.0"
+    )
+
+    order_v2 = _harbor_order(
+        order_id="order-v2", run_id="run-v2", kind="change", request_text="Move approval window to 15 days"
+    )
+    changed_mold = mutated_mold_threshold(
+        _change_mold("2.0.0", order_v2["order_id"]), "approval_days"
+    )
+    correct_source = harbor_decision_source(changed_mold)
+    assert "APPROVAL_DAYS = 15" in correct_source
+    release_v2, repo, _sha_v2 = await _write_harbor_candidate(
+        db,
+        settings,
+        order_v2,
+        version="2.0.0",
+        mold=changed_mold,
+        decision_source=correct_source,
+        issue_number=2,
+    )
+    correct = await evaluate_candidate(settings, db, order_v2, release_v2, health_ok=True)
+    behavior = next(c for c in correct["checks"] if c["name"] == "behavioral_checks")
+    assert behavior["outcome"] == "passed"
+    assert any(
+        "15-day boundary" in str(probe.get("observable") or "")
+        for probe in behavior["details"]["probes"]
+    )
+
+    stale_source = correct_source.replace("APPROVAL_DAYS = 15", "APPROVAL_DAYS = 14")
+    stale_sha = rewrite_candidate_with_decision(
+        repo,
+        order=order_v2,
+        version="2.0.0",
+        decision_source=stale_source,
+        issue_number=2,
+    )
+    await db.update_release(release_v2["id"], commit_sha=stale_sha)
+    stale_candidate = await db.get_release(release_v2["id"])
+    assert stale_candidate is not None
+    with pytest.raises(ReleaseGateError) as excinfo:
+        await evaluate_candidate(settings, db, order_v2, stale_candidate, health_ok=True)
+    failed_behavior = next(c for c in excinfo.value.checks if c["name"] == "behavioral_checks")
+    assert failed_behavior["outcome"] == "failed"
+    assert "G1" in failed_behavior["details"]["failed_rule_ids"]
+    active = await db.get_active_release(order_v2["product_id"])
+    assert active is not None and active["version"] == "1.0.0"
+
+
+async def test_builder_and_probe_inputs_never_include_examiner_specs_from_copied_workspace(
+    db, settings, tmp_path, monkeypatch
+):
+    sentinel = "EXPECTED-ANSWER-SENTINEL-XYZ"
+    order = _harbor_order()
+    mold = harbor_mold()
+    release, _repo, sha = await _write_harbor_candidate(
+        db, settings, order, version="1.0.0", mold=mold
+    )
+    spec_path = settings.examiner_dir / order["product_id"] / "v1.0.0.json"
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_path.write_text(
+        json.dumps(
+            {
+                "product_id": order["product_id"],
+                "version": "1.0.0",
+                "checks": [{"rule_id": "G2", "expected_answer": sentinel}],
+            }
+        ) + "\n",
+        encoding="utf-8",
+    )
+    assert settings.products_dir not in spec_path.parents
+
+    copied_work = tmp_path / "copied-work"
+    copied_work.mkdir()
+    shutil.copytree(settings.products_dir, copied_work / "products")
+    shutil.copytree(settings.examiner_dir, copied_work / "examiner")
+    source_conn = sqlite3.connect(db.path)
+    target_conn = sqlite3.connect(copied_work / "harness.db")
+    try:
+        source_conn.backup(target_conn)
+    finally:
+        source_conn.close()
+        target_conn.close()
+    monkeypatch.setenv("SIMHOURS_WORKDIR", str(copied_work))
+    copied_settings = Settings(_env_file=None)
+    copied_settings.ensure_dirs()
+    copied_spec = copied_settings.examiner_dir / order["product_id"] / "v1.0.0.json"
+    assert sentinel in copied_spec.read_text(encoding="utf-8")
+    copied_db = Database(copied_settings.db_path)
+    await copied_db.initialize()
+    try:
+        copied_release = await copied_db.get_release(release["id"])
+        assert copied_release is not None
+        result = await evaluate_candidate(
+            copied_settings, copied_db, order, copied_release, health_ok=True
+        )
+        assert result["gate"] == "passed"
+        behavior = next(c for c in result["checks"] if c["name"] == "behavioral_checks")
+        assert sentinel not in json.dumps(result, ensure_ascii=False, default=str)
+        report_text = Path(behavior["details"]["report_path"]).read_text(encoding="utf-8")
+        assert sentinel not in report_text
+        assert sentinel not in copied_spec.read_text(encoding="utf-8")
+        assert copied_settings.products_dir not in copied_spec.parents
+        copied_repo = copied_settings.products_dir / order["product_id"]
+        assert not any(path.name.startswith("examiner") for path in copied_repo.rglob("*"))
+        for path in copied_repo.rglob("*"):
+            if path.is_file() and ".git" not in path.parts:
+                assert sentinel not in path.read_text(encoding="utf-8", errors="ignore")
+        assert sentinel not in _git(copied_repo, "show", sha)
+        tree = _git(copied_repo, "ls-tree", "-r", "--name-only", sha).splitlines()
+        assert not any("examiner" in item for item in tree)
+        rows = await _checks_rows(copied_db, order["order_id"])
+        assert sentinel not in json.dumps(rows, ensure_ascii=False, default=str)
+    finally:
+        await copied_db.close()
+
+    public_contract = {
+        "schema": "forge-product-v1",
+        "product_id": order["product_id"],
+        "version": "1.0.0",
+        "entrypoint": "app.server",
+        "decision_module": "app.decision",
+        "mold": "mold/v1.0.0.json",
+        "rules": [rule["id"] for rule in mold["rules"]],
+        "issue_ref": "#1",
+    }
+    builder_inputs = {
+        "mold": mold,
+        "public_contracts": public_contract,
+        "order": {
+            "order_id": order["order_id"],
+            "run_id": order["run_id"],
+            "client_name": order["client_name"],
+            "request_text": order["request_text"],
+        },
+    }
+    assert sentinel not in json.dumps(builder_inputs, ensure_ascii=False)
+    assert "expected_answer" not in json.dumps(builder_inputs, ensure_ascii=False)
+
+
+async def test_gate_blocks_missing_product_manifest_and_rule_coverage_gap(db, settings):
+    order = _harbor_order()
+    mold = harbor_mold()
+    release, repo, _sha = await _write_harbor_candidate(
+        db, settings, order, version="1.0.0", mold=mold
+    )
+    (repo / "product.json").unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", _commit_message(order, "1.0.0"))
+    sha_missing = _git(repo, "rev-parse", "HEAD").strip()
+    await db.update_release(release["id"], commit_sha=sha_missing)
+    candidate = await db.get_release(release["id"])
+    assert candidate is not None
+    with pytest.raises(ReleaseGateError) as excinfo:
+        await evaluate_candidate(settings, db, order, candidate, health_ok=True)
+    error = excinfo.value
+    assert "product_artifacts" in error.result["failed_checks"]
+    artifacts = next(c for c in error.checks if c["name"] == "product_artifacts")
+    assert artifacts["outcome"] == "failed"
+    assert any("product.json" in message for message in artifacts["details"]["errors"])
+    behavior = next(c for c in error.checks if c["name"] == "behavioral_checks")
+    assert behavior["outcome"] == "skipped"
+    assert behavior["details"]["reason"] == "skipped_product_artifacts_failed"
+
+    order2 = _harbor_order(order_id="order-coverage", run_id="run-coverage")
+    release2, repo2, _sha2 = await _write_harbor_candidate(
+        db,
+        settings,
+        order2,
+        version="1.0.0",
+        mold=mold,
+        issue_number=1,
+    )
+    source = harbor_decision_source(mold).replace(", 'R5'", "")
+    sha3 = rewrite_candidate_with_decision(
+        repo2,
+        order=order2,
+        version="1.0.0",
+        decision_source=source,
+        issue_number=1,
+    )
+    await db.update_release(release2["id"], commit_sha=sha3)
+    candidate2 = await db.get_release(release2["id"])
+    assert candidate2 is not None
+    with pytest.raises(ReleaseGateError) as excinfo2:
+        await evaluate_candidate(settings, db, order2, candidate2, health_ok=True)
+    behavior2 = next(c for c in excinfo2.value.checks if c["name"] == "behavioral_checks")
+    assert behavior2["outcome"] == "failed"
+    assert behavior2["details"]["decision_contract"]["outcome"] == "failed"
+    assert "R5" in behavior2["details"]["decision_contract"]["missing_rule_ids"]
+    assert any("RULE_IDS" in message for message in behavior2["details"]["errors"])
+
+
+async def test_remote_practice_probe_uses_factory_token_practice_reset_only(monkeypatch):
+    calls = []
+
+    class FakeWorldClient:
+        def __init__(self, mcp_url, token, timeout_seconds=15.0):
+            calls.append(("init", mcp_url, token, timeout_seconds))
+            self.token = token
+            self.reset_count = 0
+            self.tool_calls = []
+            self.effects = {}
+
+        async def practice_reset(self):
+            self.reset_count += 1
+            calls.append(("practice_reset", self.token))
+            return {"ok": True}
+
+        async def call_tool(self, name, arguments=None):
+            self.tool_calls.append(name)
+            key = (name, (arguments or {}).get("idempotency_key"))
+            if key not in self.effects:
+                self.effects[key] = {"booking_id": f"bk-{len(self.effects) + 1}"}
+            response = dict(self.effects[key])
+            calls.append(("call_tool", self.token, name))
+            return response
+
+    import harness.integrations.world as world_module
+
+    monkeypatch.setattr(world_module, "WorldClient", FakeWorldClient)
+    order = {
+        "order_id": "order-harbor-1",
+        "run_id": "run-harbor-1",
+        "world": {
+            "mcp_url": "http://127.0.0.1:9999/mcp",
+            "factory_token": "factory-secret-token",
+            "app_token": "live-app-token-must-not-be-used",
+        },
+    }
+    actions = [
+        {
+            "tool": "appointments_book",
+            "arguments": {"patient_id": "pat-1", "slot_id": "slot-1", "idempotency_key": "k1"},
+        },
+        {
+            "tool": "notifications_send_confirmation",
+            "arguments": {"patient_id": "pat-1", "booking_id": "b1", "idempotency_key": "k2"},
+        },
+    ]
+    result = await probe_remote_practice(
+        order,
+        product_id="harbor-clinic",
+        version="1.0.0",
+        candidate_sha="f" * 40,
+        actions=actions,
+    )
+    assert result["used"] is True
+    assert result["mode"] == "remote_factory_practice"
+    assert result["role"] == "factory"
+    assert result["live_token_used"] is False
+    assert result["practice_reset_called"] is True
+    assert result["practice_reset_after"] is True
+    assert result["actions_executed"] == 4
+    assert result["duplicate_check"]["passed"] is True
+    assert result["errors"] == []
+    tokens = [item[2] for item in calls if item[0] == "init"] + [
+        item[1] for item in calls if item[0] in {"practice_reset", "call_tool"}
+    ]
+    assert tokens and all(token == "factory-secret-token" for token in tokens)
+    assert all("live-app-token-must-not-be-used" not in str(item) for item in calls)
+    assert sum(1 for item in calls if item[0] == "practice_reset") == 2
+
+    local_only = await probe_remote_practice(
+        {"order_id": "o", "run_id": "r"},
+        product_id="p",
+        version="1.0.0",
+        candidate_sha="f" * 40,
+        actions=actions,
+    )
+    assert local_only["used"] is False
+    assert local_only["mode"] == "local_isolated"
+    assert local_only["live_token_used"] is False
+
+
+async def test_gate_behavioral_probe_uses_isolated_factory_practice_when_world_available(
+    db, settings, monkeypatch
+):
+    calls = []
+
+    class FakeWorldClient:
+        def __init__(self, mcp_url, token, timeout_seconds=15.0):
+            calls.append(("init", mcp_url, token))
+            self.token = token
+            self.effects = {}
+
+        async def practice_reset(self):
+            calls.append(("practice_reset", self.token))
+            return {"ok": True}
+
+        async def call_tool(self, name, arguments=None):
+            calls.append(("call_tool", self.token, name))
+            key = (name, (arguments or {}).get("idempotency_key"))
+            if key not in self.effects:
+                self.effects[key] = {
+                    "booking_id": f"bk-{len(self.effects) + 1}",
+                    "notification_id": f"nt-{len(self.effects) + 1}",
+                }
+            return dict(self.effects[key])
+
+    import harness.integrations.world as world_module
+
+    monkeypatch.setattr(world_module, "WorldClient", FakeWorldClient)
+    order = _harbor_order()
+    order["world"] = {
+        "mcp_url": "http://127.0.0.1:9555/mcp",
+        "factory_token": "factory-token-only",
+        "app_token": "live-token-never-use",
+    }
+    mold = harbor_mold()
+    release, _repo, sha = await _write_harbor_candidate(
+        db, settings, order, version="1.0.0", mold=mold
+    )
+
+    result = await evaluate_candidate(settings, db, order, release, health_ok=True)
+
+    assert result["gate"] == "passed"
+    behavior = next(c for c in result["checks"] if c["name"] == "behavioral_checks")
+    remote = behavior["details"]["practice"]["remote"]
+    assert remote["used"] is True
+    assert remote["mode"] == "remote_factory_practice"
+    assert remote["role"] == "factory"
+    assert remote["live_token_used"] is False
+    assert remote["practice_reset_called"] is True
+    assert remote["practice_reset_after"] is True
+    assert remote["duplicate_check"]["passed"] is True
+    assert remote["errors"] == []
+    assert behavior["details"]["candidate_sha"] == sha
+    tokens = [item[2] for item in calls if item[0] == "init"] + [
+        item[1] for item in calls if item[0] in {"practice_reset", "call_tool"}
+    ]
+    assert tokens and all(token == "factory-token-only" for token in tokens)
+    assert all("live-token-never-use" not in str(item) for item in calls)

@@ -1,0 +1,409 @@
+{
+  "all_caught": true,
+  "behavioral_mutation": {
+    "all_caught": true,
+    "caught": 2,
+    "correct_candidate": {
+      "behavioral_outcome": "passed",
+      "commit_sha": "a0e269bdffb8165a5dbaa3e6f48794b96d3f4753",
+      "covered_rule_ids": [
+        "G1",
+        "G2",
+        "G3",
+        "G4",
+        "G5",
+        "G6",
+        "R2",
+        "R4",
+        "R5"
+      ],
+      "failed_rule_ids": [],
+      "gate_passed": true,
+      "trial_count": 15,
+      "uncovered_rule_ids": [
+        "R1",
+        "R3"
+      ],
+      "uncovered_rules": [
+        {
+          "category": "business_objectives",
+          "reason": "business_objective_not_directly_observable",
+          "rule_id": "R1",
+          "statement": "We aim for 90% of routine requests handled without a person and zero double bookings."
+        },
+        {
+          "category": "failures",
+          "reason": "runtime_retry_and_transient_failure_behavior",
+          "rule_id": "R3",
+          "statement": "The clinic service sometimes returns 503, so retry."
+        }
+      ],
+      "version": "2.0.0"
+    },
+    "fixture": "harbor",
+    "generated_at": "2026-12-17T08:44:33.232054+00:00",
+    "missed": 0,
+    "mold": {
+      "rule_ids": [
+        "G1",
+        "G2",
+        "R1",
+        "G3",
+        "G4",
+        "G5",
+        "G6",
+        "R2",
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "sha256": "ea443aee7e30c11c5483775392c56a813c275b64a4798de821fcd733e541bb1a",
+      "unchanged_in_mutation_commits": true,
+      "version": "2.0.0"
+    },
+    "mutations": [
+      {
+        "active_version_after": "1.0.0",
+        "behavioral_errors": [
+          "G2: approval_over: over-boundary request did not set requires_approval=true",
+          "G2: approval_over: over-boundary request emitted a booking action before approval"
+        ],
+        "blocked": true,
+        "candidate_status_after": "candidate",
+        "changed_files": [
+          "app/decision.py"
+        ],
+        "commit_sha": "0992066ef1e3ff6342df34d08c02cff3cb5ee37b",
+        "description": "Mutate generated approval threshold from 14 to 30 days while mold/v2.0.0.json is unchanged",
+        "failed_checks": [
+          "behavioral_checks"
+        ],
+        "failed_rule_ids": [
+          "G2"
+        ],
+        "gate_passed": false,
+        "id": "wrong_approval_threshold_14_to_30",
+        "mold_unchanged": true,
+        "report_path": "reports/gate/harbor-clinic-v2.0.0-0992066ef1e3.json",
+        "rule_id": "G2",
+        "v1_stays_live": true
+      },
+      {
+        "active_version_after": "1.0.0",
+        "behavioral_errors": [
+          "G6: late_fee_charge: late fee amount_cents 1500 does not match mold amount 2500",
+          "G6: late_fee_charge: billing action amount_cents [1500] does not match mold amount 2500"
+        ],
+        "blocked": true,
+        "candidate_status_after": "candidate",
+        "changed_files": [
+          "app/decision.py"
+        ],
+        "commit_sha": "a0173b681a9d2e2ba6a351baee9dedccc6f0e6bd",
+        "description": "Mutate generated late fee threshold from 2500 to 1500 cents while mold/v2.0.0.json is unchanged",
+        "failed_checks": [
+          "behavioral_checks"
+        ],
+        "failed_rule_ids": [
+          "G6"
+        ],
+        "gate_passed": false,
+        "id": "wrong_late_fee_threshold_2500_to_1500",
+        "mold_unchanged": true,
+        "report_path": "reports/gate/harbor-clinic-v2.0.0-a0173b681a9d.json",
+        "rule_id": "G6",
+        "v1_stays_live": true
+      }
+    ],
+    "product_id": "harbor-clinic",
+    "total": 2,
+    "v1": {
+      "active_release_id": 1,
+      "active_version_after": "1.0.0",
+      "commit_sha": "27e1bfb6244be1363c8ac5d55afcdb4d55d9c57f",
+      "gate_passed": true,
+      "stays_live": true,
+      "version": "1.0.0"
+    },
+    "version": "2.0.0"
+  },
+  "caught": 10,
+  "generated_at": "2026-12-17T08:44:31.404+00:00",
+  "missed": 0,
+  "mold_mutations": {
+    "all_caught": true,
+    "caught": 8,
+    "missed": 0,
+    "total": 8
+  },
+  "mutations": [
+    {
+      "caught": true,
+      "description": "Remove rule G1 from saved and committed molds",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1 is missing from saved mold",
+        "rule G1 is missing from committed mold"
+      ],
+      "id": "drop_rule",
+      "missing_rules": [
+        "G1"
+      ],
+      "name": "drop_rule",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Change a money/approval threshold on rule G6",
+      "detected_by": [
+        "G6"
+      ],
+      "expected_detection": [
+        "G6"
+      ],
+      "failed_checks": [
+        "examiner_rule_G6_financial_rules"
+      ],
+      "failed_rules": [
+        "G6"
+      ],
+      "failure_messages": [
+        "rule G6: structured_facts.amounts_cents [10277] does not match statement amounts [2500]"
+      ],
+      "id": "change_threshold",
+      "missing_rules": [],
+      "name": "change_money_or_approval_threshold",
+      "rule_id": "G6"
+    },
+    {
+      "caught": true,
+      "description": "Change category of rule G6 to a different valid category",
+      "detected_by": [
+        "G6"
+      ],
+      "expected_detection": [
+        "G6"
+      ],
+      "failed_checks": [
+        "examiner_rule_G6_financial_rules"
+      ],
+      "failed_rules": [
+        "G6"
+      ],
+      "failure_messages": [
+        "rule G6 category 'inputs' does not match examiner spec 'financial_rules'"
+      ],
+      "id": "change_category",
+      "missing_rules": [],
+      "name": "change_rule_category",
+      "rule_id": "G6"
+    },
+    {
+      "caught": true,
+      "description": "Remove source/conversation grounding from rule G1",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1: rule missing source object"
+      ],
+      "id": "remove_source",
+      "missing_rules": [],
+      "name": "remove_rule_source",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Rewrite statement and category of rule G1 only in the committed mold",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1 category differs between saved and committed mold",
+        "rule G1 statement differs between saved and committed mold"
+      ],
+      "id": "tamper_committed",
+      "missing_rules": [],
+      "name": "tamper_committed_mold",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Duplicate rule id G1",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "duplicate rule id G1 in saved mold",
+        "duplicate rule id G1 in committed mold"
+      ],
+      "id": "duplicate_rule_id",
+      "missing_rules": [],
+      "name": "duplicate_rule_id",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Tamper default flag/provenance on rule G1",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1 is_default True does not match examiner spec False",
+        "rule G1: default rule missing rationale",
+        "rule G1: default rule missing risk"
+      ],
+      "id": "default_provenance",
+      "missing_rules": [],
+      "name": "remove_default_flag_or_provenance",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Flip a structured_facts value on rule G1 while leaving its statement unchanged",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1: structured_facts.days [151] does not match statement days [14]",
+        "rule G1: condition days 14 does not match structured_facts [151]"
+      ],
+      "id": "flip_structured_fact",
+      "missing_rules": [],
+      "name": "flip_structured_fact_value",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "changed_files": [
+        "app/decision.py"
+      ],
+      "commit_sha": "0992066ef1e3ff6342df34d08c02cff3cb5ee37b",
+      "description": "Mutate generated approval threshold from 14 to 30 days while mold/v2.0.0.json is unchanged",
+      "detected_by": [
+        "G2"
+      ],
+      "expected_detection": [
+        "G2"
+      ],
+      "failed_checks": [
+        "behavioral_checks"
+      ],
+      "failed_rules": [
+        "G2"
+      ],
+      "failure_messages": [
+        "G2: approval_over: over-boundary request did not set requires_approval=true",
+        "G2: approval_over: over-boundary request emitted a booking action before approval"
+      ],
+      "id": "wrong_approval_threshold_14_to_30",
+      "kind": "behavioral_candidate_threshold",
+      "missing_rules": [],
+      "mold_unchanged": true,
+      "name": "wrong_approval_threshold_14_to_30",
+      "rule_id": "G2",
+      "v1_stays_live": true
+    },
+    {
+      "caught": true,
+      "changed_files": [
+        "app/decision.py"
+      ],
+      "commit_sha": "a0173b681a9d2e2ba6a351baee9dedccc6f0e6bd",
+      "description": "Mutate generated late fee threshold from 2500 to 1500 cents while mold/v2.0.0.json is unchanged",
+      "detected_by": [
+        "G6"
+      ],
+      "expected_detection": [
+        "G6"
+      ],
+      "failed_checks": [
+        "behavioral_checks"
+      ],
+      "failed_rules": [
+        "G6"
+      ],
+      "failure_messages": [
+        "G6: late_fee_charge: late fee amount_cents 1500 does not match mold amount 2500",
+        "G6: late_fee_charge: billing action amount_cents [1500] does not match mold amount 2500"
+      ],
+      "id": "wrong_late_fee_threshold_2500_to_1500",
+      "kind": "behavioral_candidate_threshold",
+      "missing_rules": [],
+      "mold_unchanged": true,
+      "name": "wrong_late_fee_threshold_2500_to_1500",
+      "rule_id": "G6",
+      "v1_stays_live": true
+    }
+  ],
+  "product_id": "harbor-clinic",
+  "rule_count": 11,
+  "spec_count": 11,
+  "specification": {
+    "behavioral_fixture": "harbor",
+    "behavioral_mutation_count": 2,
+    "mold_mutation_count": 8,
+    "product_id": "harbor-clinic",
+    "rule_count": 11,
+    "spec_count": 11,
+    "version": "1.0.0"
+  },
+  "total": 10,
+  "version": "1.0.0"
+}
