@@ -742,9 +742,6 @@ def _seed_live_accounting_workspace(workdir: Path) -> None:
     conn = sqlite3.connect(workdir / "harness.db")
     try:
         conn.executescript(SCHEMA)
-        conn.execute("ALTER TABLE model_calls ADD COLUMN provider TEXT")
-        conn.execute("ALTER TABLE model_calls ADD COLUMN request_id TEXT")
-        conn.execute("ALTER TABLE model_calls ADD COLUMN pricing_status TEXT")
         conn.execute(
             "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
             ("run-1", "closed", 5.0, "2026-12-17T08:00:00Z", "2026-12-17T12:00:00Z"),

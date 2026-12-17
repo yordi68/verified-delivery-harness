@@ -793,6 +793,7 @@ def test_generated_decision_evaluate_contract_phases():
                 "channel": "#scheduling-approvals",
                 "summary": "Approve booking for Blake Rivera",
                 "amount_cents": 0,
+                "idempotency_key": "approval:refund-desk:apt-2",
             },
         }
     ]
@@ -825,12 +826,12 @@ def test_generated_decision_evaluate_contract_phases():
             "approval": {"decision": "approved"},
         },
     )
-    assert approved["actions"] == [
-        {
-            "tool": "appointments_book",
-            "arguments": {"patient_id": "pat-2", "slot_id": "slot-2", "request_id": "apt-2"},
-        }
-    ]
+    assert approved["actions"][0]["tool"] == "appointments_book"
+    assert approved["actions"][0]["arguments"]["patient_id"] == "pat-2"
+    assert approved["actions"][0]["arguments"]["slot_id"] == "slot-2"
+    assert approved["actions"][0]["arguments"]["request_id"] == "apt-2"
+    assert approved["actions"][1]["tool"] == "notifications_send_confirmation"
+    assert approved["actions"][1]["arguments"]["booking_id"] == "{{appointments_book.booking_id}}"
     booked = evaluate(
         delivery,
         {

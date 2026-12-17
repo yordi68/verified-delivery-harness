@@ -1,0 +1,554 @@
+{
+  "checks": [
+    {
+      "detail": "http://host.docker.internal:64973/mcp",
+      "name": "world_payload_uses_public_host",
+      "ok": true
+    },
+    {
+      "detail": "http://host.docker.internal:64980/v1",
+      "name": "gateway_env_uses_public_host",
+      "ok": true
+    },
+    {
+      "detail": "{\"name\": \"forge\", \"status\": \"ok\", \"version\": \"0.1.0\"}",
+      "name": "health_ok",
+      "ok": true
+    },
+    {
+      "detail": "{\"accepted\": true, \"message\": \"Order harbor-new-5bdaef59 accepted for product harbor-clinic\", \"product_id\": \"harbor-clinic\"}",
+      "name": "new_order_accepted",
+      "ok": true
+    },
+    {
+      "detail": "harbor-clinic",
+      "name": "product_id_present",
+      "ok": true
+    },
+    {
+      "detail": "{\"note\": \"Version 1.0.0 is live\", \"release\": \"1.0.0\", \"stage\": \"live\", \"state\": \"live\"}",
+      "name": "new_order_live",
+      "ok": true
+    },
+    {
+      "detail": "{\"note\": \"Version 1.0.0 is live\", \"release\": \"1.0.0\", \"stage\": \"live\", \"state\": \"live\"}",
+      "name": "new_order_release_1_0_0",
+      "ok": true
+    },
+    {
+      "detail": "1",
+      "name": "world_release_count_v1",
+      "ok": true
+    },
+    {
+      "detail": "{\"commit_sha\": \"6aa2c49da6a251de281c67c1794b68630790b03f\", \"notes\": \"Release 1.0.0 from mold 1.0.0 for order harbor-new-5bdaef59\", \"product_id\": \"harbor-clinic\", \"repo_url\": \"https://github.com/yordi68/verified-delivery-harness\", \"version\": \"1.0.0\", \"webhook_url\": \"https://forge.yautomations.com/hooks/harbor-clinic\"}",
+      "name": "world_release_v1_version",
+      "ok": true
+    },
+    {
+      "detail": "https://github.com/yordi68/verified-delivery-harness",
+      "name": "world_release_v1_repo_url_https",
+      "ok": true
+    },
+    {
+      "detail": "6aa2c49da6a251de281c67c1794b68630790b03f",
+      "name": "world_release_v1_commit_sha",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-apt-1\", \"served_by_version\": \"1.0.0\", \"status\": \"handled\", \"summary\": \"Booked and confirmed appointment apt-1.\"}",
+      "name": "apt1_handled",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-apt-1\", \"served_by_version\": \"1.0.0\", \"status\": \"handled\", \"summary\": \"Booked and confirmed appointment apt-1.\"}",
+      "name": "apt1_served_v1",
+      "ok": true
+    },
+    {
+      "detail": "Booked and confirmed appointment apt-1.",
+      "name": "apt1_not_placeholder",
+      "ok": true
+    },
+    {
+      "detail": "{\"booking_id\": \"bk-1\", \"ok\": true, \"patient_id\": \"pat-1\", \"request_id\": \"apt-1\", \"slot_id\": \"slot-1\"}",
+      "name": "apt1_world_booking",
+      "ok": true
+    },
+    {
+      "detail": "{\"booking_id\": \"bk-1\", \"message\": \"Your appointment is confirmed.\", \"notification_id\": \"nt-1\", \"ok\": true, \"patient_id\": \"pat-1\"}",
+      "name": "apt1_world_confirmation",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-cancel-v1\", \"served_by_version\": \"1.0.0\", \"status\": \"handled\", \"summary\": \"Charging late cancellation fee.\"}",
+      "name": "cancel_v1_handled",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-cancel-v1\", \"served_by_version\": \"1.0.0\", \"status\": \"handled\", \"summary\": \"Charging late cancellation fee.\"}",
+      "name": "cancel_v1_served_v1",
+      "ok": true
+    },
+    {
+      "detail": "1",
+      "name": "cancel_v1_charge_count",
+      "ok": true
+    },
+    {
+      "detail": "{\"amount_cents\": 2500, \"charge_id\": \"ch-1\", \"ok\": true, \"patient_id\": \"pat-9\", \"reason\": \"Late cancellation\"}",
+      "name": "cancel_v1_charge_2500",
+      "ok": true
+    },
+    {
+      "detail": "{\"accepted\": true, \"message\": \"Order harbor-change-5bdaef59 accepted for product harbor-clinic\", \"product_id\": \"harbor-clinic\"}",
+      "name": "change_order_accepted",
+      "ok": true
+    },
+    {
+      "detail": "{\"note\": \"Version 2.0.0 is live\", \"release\": \"2.0.0\", \"stage\": \"live\", \"state\": \"live\"}",
+      "name": "change_order_live",
+      "ok": true
+    },
+    {
+      "detail": "{\"note\": \"Version 2.0.0 is live\", \"release\": \"2.0.0\", \"stage\": \"live\", \"state\": \"live\"}",
+      "name": "change_order_release_2_0_0",
+      "ok": true
+    },
+    {
+      "detail": "1",
+      "name": "world_changes_live_count",
+      "ok": true
+    },
+    {
+      "detail": "{\"commit_sha\": \"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"order_id\": \"harbor-change-5bdaef59\", \"version\": \"2.0.0\"}",
+      "name": "world_change_v2_version",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-cancel-v2\", \"served_by_version\": \"2.0.0\", \"status\": \"handled\", \"summary\": \"No late cancellation fee applies.\"}",
+      "name": "cancel_v2_handled",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-cancel-v2\", \"served_by_version\": \"2.0.0\", \"status\": \"handled\", \"summary\": \"No late cancellation fee applies.\"}",
+      "name": "cancel_v2_served_v2",
+      "ok": true
+    },
+    {
+      "detail": "{\"generic:harbor-clinic:appointment.cancel_requested:06367fab8c2c20c8:billing_charge_late_fee:992b5b5a0bebc580\": {\"amount_cents\": 2500, \"charge_id\": \"ch-1\", \"ok\": true, \"patient_id\": \"pat-9\", \"reason\": \"Late cancellation\"}}",
+      "name": "cancel_v2_no_new_charge",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-apt-2-v2\", \"served_by_version\": \"2.0.0\", \"status\": \"handled\", \"summary\": \"Booked and confirmed appointment apt-2.\"}",
+      "name": "apt2_v2_handled",
+      "ok": true
+    },
+    {
+      "detail": "{\"request_id\": \"req-apt-2-v2\", \"served_by_version\": \"2.0.0\", \"status\": \"handled\", \"summary\": \"Booked and confirmed appointment apt-2.\"}",
+      "name": "apt2_v2_served_v2",
+      "ok": true
+    },
+    {
+      "detail": "{\"booking_id\": \"bk-2\", \"ok\": true, \"patient_id\": \"pat-2\", \"request_id\": \"apt-2\", \"slot_id\": \"slot-2\"}",
+      "name": "apt2_v2_world_booking",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "container_logs_no_tracebacks_or_import_errors",
+      "ok": true
+    },
+    {
+      "detail": "{\"conversation_entries\": [\"run-harbor-5bdaef59\"], \"directories\": {\"conversations\": true, \"deliveries\": true, \"ledger\": true, \"logs\": true, \"products\": true, \"remotes\": true, \"reports\": true}, \"entries\": [\"builds\", \"conversations\", \"deliveries\", \"examiner\", \"harness.db\", \"harness.db-shm\", \"harness.db-wal\", \"ledger\", \"logs\", \"products\", \"releases\", \"remotes\", \"reports\"], \"harness_db_exists\": true, \"ledger_entries\": [\"run-harbor-5bdaef59\"], \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66\", \"product_decision_exists\": true, \"product_issue_1_exists\": true, \"product_issue_2_exists\": true, \"product_manifest_exists\": true, \"product_mold_v1_exists\": true, \"product_mold_v2_exists\": true, \"product_repo_exists\": true, \"product_server_exists\": true, \"release_checkouts\": [\"v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f\", \"v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"], \"releases_dir_exists\": true, \"remote_bare_repo_exists\": true, \"remotes_dir_exists\": true}",
+      "name": "workdir_harness_db",
+      "ok": true
+    },
+    {
+      "detail": "{\"conversation_entries\": [\"run-harbor-5bdaef59\"], \"directories\": {\"conversations\": true, \"deliveries\": true, \"ledger\": true, \"logs\": true, \"products\": true, \"remotes\": true, \"reports\": true}, \"entries\": [\"builds\", \"conversations\", \"deliveries\", \"examiner\", \"harness.db\", \"harness.db-shm\", \"harness.db-wal\", \"ledger\", \"logs\", \"products\", \"releases\", \"remotes\", \"reports\"], \"harness_db_exists\": true, \"ledger_entries\": [\"run-harbor-5bdaef59\"], \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66\", \"product_decision_exists\": true, \"product_issue_1_exists\": true, \"product_issue_2_exists\": true, \"product_manifest_exists\": true, \"product_mold_v1_exists\": true, \"product_mold_v2_exists\": true, \"product_repo_exists\": true, \"product_server_exists\": true, \"release_checkouts\": [\"v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f\", \"v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"], \"releases_dir_exists\": true, \"remote_bare_repo_exists\": true, \"remotes_dir_exists\": true}",
+      "name": "workdir_remotes_dir",
+      "ok": true
+    },
+    {
+      "detail": "{\"conversation_entries\": [\"run-harbor-5bdaef59\"], \"directories\": {\"conversations\": true, \"deliveries\": true, \"ledger\": true, \"logs\": true, \"products\": true, \"remotes\": true, \"reports\": true}, \"entries\": [\"builds\", \"conversations\", \"deliveries\", \"examiner\", \"harness.db\", \"harness.db-shm\", \"harness.db-wal\", \"ledger\", \"logs\", \"products\", \"releases\", \"remotes\", \"reports\"], \"harness_db_exists\": true, \"ledger_entries\": [\"run-harbor-5bdaef59\"], \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66\", \"product_decision_exists\": true, \"product_issue_1_exists\": true, \"product_issue_2_exists\": true, \"product_manifest_exists\": true, \"product_mold_v1_exists\": true, \"product_mold_v2_exists\": true, \"product_repo_exists\": true, \"product_server_exists\": true, \"release_checkouts\": [\"v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f\", \"v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"], \"releases_dir_exists\": true, \"remote_bare_repo_exists\": true, \"remotes_dir_exists\": true}",
+      "name": "workdir_bare_remote_repo",
+      "ok": true
+    },
+    {
+      "detail": "{\"conversations\": true, \"deliveries\": true, \"ledger\": true, \"logs\": true, \"products\": true, \"remotes\": true, \"reports\": true}",
+      "name": "workdir_ledger_and_conversations",
+      "ok": true
+    },
+    {
+      "detail": "{\"conversation_entries\": [\"run-harbor-5bdaef59\"], \"directories\": {\"conversations\": true, \"deliveries\": true, \"ledger\": true, \"logs\": true, \"products\": true, \"remotes\": true, \"reports\": true}, \"entries\": [\"builds\", \"conversations\", \"deliveries\", \"examiner\", \"harness.db\", \"harness.db-shm\", \"harness.db-wal\", \"ledger\", \"logs\", \"products\", \"releases\", \"remotes\", \"reports\"], \"harness_db_exists\": true, \"ledger_entries\": [\"run-harbor-5bdaef59\"], \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66\", \"product_decision_exists\": true, \"product_issue_1_exists\": true, \"product_issue_2_exists\": true, \"product_manifest_exists\": true, \"product_mold_v1_exists\": true, \"product_mold_v2_exists\": true, \"product_repo_exists\": true, \"product_server_exists\": true, \"release_checkouts\": [\"v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f\", \"v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"], \"releases_dir_exists\": true, \"remote_bare_repo_exists\": true, \"remotes_dir_exists\": true}",
+      "name": "workdir_product_repo",
+      "ok": true
+    },
+    {
+      "detail": "{\"conversation_entries\": [\"run-harbor-5bdaef59\"], \"directories\": {\"conversations\": true, \"deliveries\": true, \"ledger\": true, \"logs\": true, \"products\": true, \"remotes\": true, \"reports\": true}, \"entries\": [\"builds\", \"conversations\", \"deliveries\", \"examiner\", \"harness.db\", \"harness.db-shm\", \"harness.db-wal\", \"ledger\", \"logs\", \"products\", \"releases\", \"remotes\", \"reports\"], \"harness_db_exists\": true, \"ledger_entries\": [\"run-harbor-5bdaef59\"], \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66\", \"product_decision_exists\": true, \"product_issue_1_exists\": true, \"product_issue_2_exists\": true, \"product_manifest_exists\": true, \"product_mold_v1_exists\": true, \"product_mold_v2_exists\": true, \"product_repo_exists\": true, \"product_server_exists\": true, \"release_checkouts\": [\"v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f\", \"v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"], \"releases_dir_exists\": true, \"remote_bare_repo_exists\": true, \"remotes_dir_exists\": true}",
+      "name": "workdir_product_forge_layout",
+      "ok": true
+    },
+    {
+      "detail": "[\"v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f\", \"v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"]",
+      "name": "workdir_release_checkouts",
+      "ok": true
+    },
+    {
+      "detail": "{\"commits\": [\"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"6aa2c49da6a251de281c67c1794b68630790b03f\"], \"contains_v1_commit\": true, \"contains_v2_commit\": true, \"is_bare\": true, \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66/remotes/harbor-clinic.git\", \"v1_has_decision\": true, \"v1_has_issue\": true, \"v1_has_manifest\": true, \"v1_has_mold_v1\": true, \"v2_has_decision\": true, \"v2_has_issue\": true, \"v2_has_manifest\": true, \"v2_has_mold_v1\": true, \"v2_has_mold_v2\": true}",
+      "name": "remote_is_bare",
+      "ok": true
+    },
+    {
+      "detail": "{\"commits\": [\"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"6aa2c49da6a251de281c67c1794b68630790b03f\"], \"contains_v1_commit\": true, \"contains_v2_commit\": true, \"is_bare\": true, \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66/remotes/harbor-clinic.git\", \"v1_has_decision\": true, \"v1_has_issue\": true, \"v1_has_manifest\": true, \"v1_has_mold_v1\": true, \"v2_has_decision\": true, \"v2_has_issue\": true, \"v2_has_manifest\": true, \"v2_has_mold_v1\": true, \"v2_has_mold_v2\": true}",
+      "name": "remote_contains_both_release_commits",
+      "ok": true
+    },
+    {
+      "detail": "{\"commits\": [\"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"6aa2c49da6a251de281c67c1794b68630790b03f\"], \"contains_v1_commit\": true, \"contains_v2_commit\": true, \"is_bare\": true, \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66/remotes/harbor-clinic.git\", \"v1_has_decision\": true, \"v1_has_issue\": true, \"v1_has_manifest\": true, \"v1_has_mold_v1\": true, \"v2_has_decision\": true, \"v2_has_issue\": true, \"v2_has_manifest\": true, \"v2_has_mold_v1\": true, \"v2_has_mold_v2\": true}",
+      "name": "remote_mold_files_in_commits",
+      "ok": true
+    },
+    {
+      "detail": "{\"commits\": [\"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"6aa2c49da6a251de281c67c1794b68630790b03f\"], \"contains_v1_commit\": true, \"contains_v2_commit\": true, \"is_bare\": true, \"path\": \"/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66/remotes/harbor-clinic.git\", \"v1_has_decision\": true, \"v1_has_issue\": true, \"v1_has_manifest\": true, \"v1_has_mold_v1\": true, \"v2_has_decision\": true, \"v2_has_issue\": true, \"v2_has_manifest\": true, \"v2_has_mold_v1\": true, \"v2_has_mold_v2\": true}",
+      "name": "remote_product_artifacts_in_commits",
+      "ok": true
+    },
+    {
+      "detail": "4",
+      "name": "db_model_calls_present",
+      "ok": true
+    },
+    {
+      "detail": "[{\"cost_usd\": 0.0004, \"input_tokens\": 120, \"model\": \"fake-model\", \"outcome\": \"succeeded\", \"output_tokens\": 30}, {\"cost_usd\": 0.0004, \"input_tokens\": 120, \"model\": \"fake-model\", \"outcome\": \"succeeded\", \"output_tokens\": 30}, {\"cost_usd\": 0.0004, \"input_tokens\": 120, \"model\": \"fake-model\", \"outcome\": \"succeeded\", \"output_tokens\": 30}, {\"cost_usd\": 0.0004, \"input_tokens\": 120, \"model\": \"fake-model\", \"outcome\": \"succeeded\", \"output_tokens\": 30}]",
+      "name": "db_model_calls_cost_positive",
+      "ok": true
+    },
+    {
+      "detail": "{\"req-apt-1\": {\"request_id\": \"req-apt-1\", \"served_by_version\": \"1.0.0\", \"status\": \"handled\", \"summary\": \"Booked and confirmed appointment apt-1.\"}, \"req-apt-2-v2\": {\"request_id\": \"req-apt-2-v2\", \"served_by_version\": \"2.0.0\", \"status\": \"handled\", \"summary\": \"Booked and confirmed appointment apt-2.\"}, \"req-cancel-v1\": {\"request_id\": \"req-cancel-v1\", \"served_by_version\": \"1.0.0\", \"status\": \"handled\", \"summary\": \"Charging late cancellation fee.\"}, \"req-cancel-v2\": {\"request_id\": \"req-cancel-v2\", \"served_by_version\": \"2.0.0\", \"status\": \"handled\", \"summary\": \"No late cancellation fee applies.\"}}",
+      "name": "db_deliveries_recorded",
+      "ok": true
+    },
+    {
+      "detail": "[\"1.0.0\", \"2.0.0\"]",
+      "name": "db_molds_versions",
+      "ok": true
+    },
+    {
+      "detail": "[{\"commit_sha\": \"6aa2c49da6a251de281c67c1794b68630790b03f\", \"repo_url\": \"https://github.com/yordi68/verified-delivery-harness\", \"status\": \"superseded\", \"version\": \"1.0.0\"}, {\"commit_sha\": \"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"repo_url\": \"https://github.com/yordi68/verified-delivery-harness\", \"status\": \"active\", \"version\": \"2.0.0\"}]",
+      "name": "db_release_rows",
+      "ok": true
+    }
+  ],
+  "checks_passed": 48,
+  "checks_total": 48,
+  "completed_at": "2026-12-17T09:18:34.849639+00:00",
+  "container_env_public": {
+    "HARNESS_REPO_URL": "https://github.com/yordi68/verified-delivery-harness",
+    "PORT": "8123",
+    "SIMHOURS_BUDGET_USD": "2.0",
+    "SIMHOURS_GIT_REMOTE": "/work/remotes",
+    "SIMHOURS_MODEL_NAME": "fake-model",
+    "SIMHOURS_MODEL_OPENAI_BASE_URL": "http://host.docker.internal:64980/v1",
+    "SIMHOURS_WORKDIR": "/work"
+  },
+  "container_id": "7e62a2f0d059f8db3bfe35a48b741c29a234499eb63f789925b42120f945c397",
+  "container_logs_no_errors": true,
+  "container_logs_tail": "ttpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.139357+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.142211+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.162514+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.166656+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.170058+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.190479+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.194311+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.196908+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.226149+00:00\", \"level\": \"INFO\", \"logger\": \"harness.verification\", \"message\": \"release_gate_passed\", \"order_id\": \"harbor-change-5bdaef59\", \"product_id\": \"harbor-clinic\", \"version\": \"2.0.0\", \"checks\": [\"release_shape\", \"repo_traceability\", \"mold_artifact\", \"commit_trailers\", \"mold_traceability\", \"product_artifacts\", \"behavioral_checks\", \"examiner_checks\", \"version_semantics\", \"health\"]}\n{\"ts\": \"2026-12-17T09:18:33.236385+00:00\", \"level\": \"INFO\", \"logger\": \"harness.orchestrator\", \"message\": \"order_transition\", \"order_id\": \"harbor-change-5bdaef59\", \"state\": \"deploying\", \"stage\": \"deployment\", \"note\": \"Switching traffic to version 2.0.0\"}\n{\"ts\": \"2026-12-17T09:18:33.238850+00:00\", \"level\": \"INFO\", \"logger\": \"harness.deployment\", \"message\": \"release_activated\", \"product_id\": \"harbor-clinic\", \"version\": \"2.0.0\", \"commit_sha\": \"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\"}\n{\"ts\": \"2026-12-17T09:18:33.256376+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.260513+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.263073+00:00\", \"level\": \"INFO\", \"logger\": \"httpx2\", \"message\": \"HTTP Request: POST http://host.docker.internal:64973/mcp \\\"HTTP/1.1 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.268811+00:00\", \"level\": \"INFO\", \"logger\": \"harness.orchestrator\", \"message\": \"order_live\", \"order_id\": \"harbor-change-5bdaef59\", \"product_id\": \"harbor-clinic\", \"version\": \"2.0.0\", \"commit_sha\": \"269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93\", \"kind\": \"change\"}\n{\"ts\": \"2026-12-17T09:18:33.683113+00:00\", \"level\": \"INFO\", \"logger\": \"httpx\", \"message\": \"HTTP Request: POST http://127.0.0.1:9201/deliver \\\"HTTP/1.0 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.685530+00:00\", \"level\": \"INFO\", \"logger\": \"harness.traffic\", \"message\": \"delivery_completed\", \"request_id\": \"req-cancel-v2\", \"product_id\": \"harbor-clinic\", \"status\": \"handled\", \"served_by_version\": \"2.0.0\", \"duration_ms\": 252}\n{\"ts\": \"2026-12-17T09:18:33.923250+00:00\", \"level\": \"INFO\", \"logger\": \"httpx\", \"message\": \"HTTP Request: POST http://127.0.0.1:9201/deliver \\\"HTTP/1.0 200 OK\\\"\"}\n{\"ts\": \"2026-12-17T09:18:33.925583+00:00\", \"level\": \"INFO\", \"logger\": \"harness.traffic\", \"message\": \"delivery_completed\", \"request_id\": \"req-apt-2-v2\", \"product_id\": \"harbor-clinic\", \"status\": \"handled\", \"served_by_version\": \"2.0.0\", \"duration_ms\": 232}\n",
+  "container_name": "sandbox-rehearsal-5bdaef59",
+  "container_port": 8123,
+  "db": {
+    "deliveries": [
+      {
+        "request_id": "req-apt-1",
+        "served_by_version": "1.0.0",
+        "status": "handled",
+        "summary": "Booked and confirmed appointment apt-1."
+      },
+      {
+        "request_id": "req-apt-2-v2",
+        "served_by_version": "2.0.0",
+        "status": "handled",
+        "summary": "Booked and confirmed appointment apt-2."
+      },
+      {
+        "request_id": "req-cancel-v1",
+        "served_by_version": "1.0.0",
+        "status": "handled",
+        "summary": "Charging late cancellation fee."
+      },
+      {
+        "request_id": "req-cancel-v2",
+        "served_by_version": "2.0.0",
+        "status": "handled",
+        "summary": "No late cancellation fee applies."
+      }
+    ],
+    "model_calls": [
+      {
+        "cost_usd": 0.0004,
+        "input_tokens": 120,
+        "model": "fake-model",
+        "outcome": "succeeded",
+        "output_tokens": 30
+      },
+      {
+        "cost_usd": 0.0004,
+        "input_tokens": 120,
+        "model": "fake-model",
+        "outcome": "succeeded",
+        "output_tokens": 30
+      },
+      {
+        "cost_usd": 0.0004,
+        "input_tokens": 120,
+        "model": "fake-model",
+        "outcome": "succeeded",
+        "output_tokens": 30
+      },
+      {
+        "cost_usd": 0.0004,
+        "input_tokens": 120,
+        "model": "fake-model",
+        "outcome": "succeeded",
+        "output_tokens": 30
+      }
+    ],
+    "model_calls_count": 4,
+    "model_calls_total_cost_usd": 0.0016,
+    "molds": [
+      "1.0.0",
+      "2.0.0"
+    ],
+    "products": [
+      {
+        "active_version": "2.0.0",
+        "product_id": "harbor-clinic"
+      }
+    ],
+    "releases": [
+      {
+        "commit_sha": "6aa2c49da6a251de281c67c1794b68630790b03f",
+        "repo_url": "https://github.com/yordi68/verified-delivery-harness",
+        "status": "superseded",
+        "version": "1.0.0"
+      },
+      {
+        "commit_sha": "269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93",
+        "repo_url": "https://github.com/yordi68/verified-delivery-harness",
+        "status": "active",
+        "version": "2.0.0"
+      }
+    ]
+  },
+  "deliveries": {
+    "req-apt-1": {
+      "request_id": "req-apt-1",
+      "served_by_version": "1.0.0",
+      "status": "handled",
+      "summary": "Booked and confirmed appointment apt-1."
+    },
+    "req-apt-2-v2": {
+      "request_id": "req-apt-2-v2",
+      "served_by_version": "2.0.0",
+      "status": "handled",
+      "summary": "Booked and confirmed appointment apt-2."
+    },
+    "req-cancel-v1": {
+      "request_id": "req-cancel-v1",
+      "served_by_version": "1.0.0",
+      "status": "handled",
+      "summary": "Charging late cancellation fee."
+    },
+    "req-cancel-v2": {
+      "request_id": "req-cancel-v2",
+      "served_by_version": "2.0.0",
+      "status": "handled",
+      "summary": "No late cancellation fee applies."
+    }
+  },
+  "docker_platform": "linux/amd64",
+  "gateway": {
+    "call_count": 4,
+    "total_cost_usd": 0.0016
+  },
+  "gateway_port": 64980,
+  "health": {
+    "name": "forge",
+    "status": "ok",
+    "version": "0.1.0"
+  },
+  "host_port": 64972,
+  "image": "forge-harness:final-candidate-overlay",
+  "image_id": "sha256:f62483bfbda637a1329d593dd03d001066fe1c45b86907f6369609623fdff0ac",
+  "model_calls": {
+    "all_cost_positive": true,
+    "count": 4,
+    "models": [
+      "fake-model"
+    ],
+    "total_cost_usd": 0.0016
+  },
+  "ok": true,
+  "order_ids": {
+    "change": "harbor-change-5bdaef59",
+    "new_product": "harbor-new-5bdaef59"
+  },
+  "port_env": "8123",
+  "product_id": "harbor-clinic",
+  "public_host": "host.docker.internal",
+  "releases": {
+    "v1": {
+      "commit_sha": "6aa2c49da6a251de281c67c1794b68630790b03f",
+      "notes": "Release 1.0.0 from mold 1.0.0 for order harbor-new-5bdaef59",
+      "product_id": "harbor-clinic",
+      "repo_url": "https://github.com/yordi68/verified-delivery-harness",
+      "version": "1.0.0",
+      "webhook_url": "https://forge.yautomations.com/hooks/harbor-clinic"
+    },
+    "v2": {
+      "commit_sha": "269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93",
+      "order_id": "harbor-change-5bdaef59",
+      "product_id": "harbor-clinic",
+      "repo_url": "https://github.com/yordi68/verified-delivery-harness",
+      "version": "2.0.0"
+    }
+  },
+  "remote": {
+    "commits": [
+      "269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93",
+      "6aa2c49da6a251de281c67c1794b68630790b03f"
+    ],
+    "contains_v1_commit": true,
+    "contains_v2_commit": true,
+    "is_bare": true,
+    "path": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66/remotes/harbor-clinic.git",
+    "v1_has_decision": true,
+    "v1_has_issue": true,
+    "v1_has_manifest": true,
+    "v1_has_mold_v1": true,
+    "v2_has_decision": true,
+    "v2_has_issue": true,
+    "v2_has_manifest": true,
+    "v2_has_mold_v1": true,
+    "v2_has_mold_v2": true
+  },
+  "remote_commits": [
+    "269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93",
+    "6aa2c49da6a251de281c67c1794b68630790b03f"
+  ],
+  "report_path": "var/final-rehearsal.json",
+  "requested_platform": "linux/amd64",
+  "run_id": "run-harbor-5bdaef59",
+  "timestamp": "2026-12-17T09:18:17.480907+00:00",
+  "workdir": {
+    "conversation_entries": [
+      "run-harbor-5bdaef59"
+    ],
+    "directories": {
+      "conversations": true,
+      "deliveries": true,
+      "ledger": true,
+      "logs": true,
+      "products": true,
+      "remotes": true,
+      "reports": true
+    },
+    "entries": [
+      "builds",
+      "conversations",
+      "deliveries",
+      "examiner",
+      "harness.db",
+      "harness.db-shm",
+      "harness.db-wal",
+      "ledger",
+      "logs",
+      "products",
+      "releases",
+      "remotes",
+      "reports"
+    ],
+    "harness_db_exists": true,
+    "ledger_entries": [
+      "run-harbor-5bdaef59"
+    ],
+    "path": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66",
+    "product_decision_exists": true,
+    "product_issue_1_exists": true,
+    "product_issue_2_exists": true,
+    "product_manifest_exists": true,
+    "product_mold_v1_exists": true,
+    "product_mold_v2_exists": true,
+    "product_repo_exists": true,
+    "product_server_exists": true,
+    "release_checkouts": [
+      "v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f",
+      "v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93"
+    ],
+    "releases_dir_exists": true,
+    "remote_bare_repo_exists": true,
+    "remotes_dir_exists": true
+  },
+  "workdir_path": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66",
+  "workdir_structure": {
+    "conversation_entries": [
+      "run-harbor-5bdaef59"
+    ],
+    "directories": {
+      "conversations": true,
+      "deliveries": true,
+      "ledger": true,
+      "logs": true,
+      "products": true,
+      "remotes": true,
+      "reports": true
+    },
+    "entries": [
+      "builds",
+      "conversations",
+      "deliveries",
+      "examiner",
+      "harness.db",
+      "harness.db-shm",
+      "harness.db-wal",
+      "ledger",
+      "logs",
+      "products",
+      "releases",
+      "remotes",
+      "reports"
+    ],
+    "harness_db_exists": true,
+    "ledger_entries": [
+      "run-harbor-5bdaef59"
+    ],
+    "path": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-jufbcd66",
+    "product_decision_exists": true,
+    "product_issue_1_exists": true,
+    "product_issue_2_exists": true,
+    "product_manifest_exists": true,
+    "product_mold_v1_exists": true,
+    "product_mold_v2_exists": true,
+    "product_repo_exists": true,
+    "product_server_exists": true,
+    "release_checkouts": [
+      "v1.0.0-6aa2c49da6a251de281c67c1794b68630790b03f",
+      "v2.0.0-269cbfa0e7bb2ed3bf5c5aabb20f129a2da0ff93"
+    ],
+    "releases_dir_exists": true,
+    "remote_bare_repo_exists": true,
+    "remotes_dir_exists": true
+  },
+  "world_port": 64973,
+  "world_state_summary": {
+    "changes_live": 1,
+    "live_approvals": 0,
+    "live_bookings": 2,
+    "live_charges": 1,
+    "live_notifications": 2,
+    "phase": "shift",
+    "releases": 1
+  }
+}

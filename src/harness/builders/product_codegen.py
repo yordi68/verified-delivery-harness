@@ -594,11 +594,15 @@ def evaluate(delivery, facts):
     kind = str(delivery.get("kind") or "")
     payload_request_id = payload.get("request_id") or payload.get("appointment_id")
     request_id = payload_request_id if payload_request_id is not None else delivery.get("request_id")
-    if request_id is None:
-        request_id = "apt-1"
-    request_id = str(request_id)
+    request_id = "" if request_id is None else str(request_id).strip()
     base = _base()
     if kind == "appointment.requested":
+        if not request_id:
+            base["status"] = "rejected"
+            base["summary"] = "A request_id is required before acting."
+            base["allowed_tools"] = []
+            base["forbidden_tools"] = ["appointments_book", "appointments_waitlist", "billing_charge_late_fee", "notifications_send_confirmation", "notifications_send_reminder", "teamchat_request_approval"]
+            return base
         request = _lookup_result(facts, "clinic_get_request")
         if request is None:
             base["summary"] = "Looking up appointment request."
@@ -630,6 +634,7 @@ def evaluate(delivery, facts):
                                 "channel": channel,
                                 "summary": "Approve booking for " + str(patient_label),
                                 "amount_cents": 0,
+                                "idempotency_key": "approval:" + PRODUCT_ID + ":" + request_id,
                             },
                         }
                     ]
@@ -652,34 +657,53 @@ def evaluate(delivery, facts):
                 return base
         book_result = _lookup_result(facts, "appointments_book")
         if book_result is None:
-            request_type = str(request.get("request_type") or request.get("service") or payload.get("request_type") or "").lower()
-            is_tour = bool(payload.get("tour")) or "tour" in request_type
-            if is_tour and not request.get("slot_id") and POLICY.get("waitlist_required", True):
-                base["summary"] = "Adding tour request to the waitlist."
+            slot_id = request.get("slot_id")
+            slot_available = request.get("slot_available") is not False and bool(slot_id)
+            if not slot_available and POLICY.get("waitlist_required", True):
+                base["status"] = "handled"
+                base["summary"] = "No slot available; added to the waitlist."
                 base["required_tools"] = ["appointments_waitlist"]
                 base["actions"] = [
                     {
                         "tool": "appointments_waitlist",
                         "arguments": {
                             "patient_id": request.get("patient_id"),
-                            "slot_id": request.get("slot_id") or "waitlist",
+                            "slot_id": slot_id or "waitlist",
                             "reason": "no slot available",
+                            "idempotency_key": "waitlist:" + PRODUCT_ID + ":" + request_id,
                         },
                     }
                 ]
                 return base
-            base["summary"] = "Booking appointment."
-            base["required_tools"] = ["appointments_book"]
-            base["actions"] = [
+            booking_actions = [
                 {
                     "tool": "appointments_book",
                     "arguments": {
                         "patient_id": request.get("patient_id"),
-                        "slot_id": request.get("slot_id"),
+                        "slot_id": slot_id,
                         "request_id": request_id,
+                        "idempotency_key": "booking:" + PRODUCT_ID + ":" + request_id,
                     },
                 }
             ]
+            required_tools = ["appointments_book"]
+            if POLICY.get("confirmation_required", True):
+                booking_actions.append(
+                    {
+                        "tool": "notifications_send_confirmation",
+                        "arguments": {
+                            "patient_id": request.get("patient_id"),
+                            "booking_id": "{{appointments_book.booking_id}}",
+                            "message": "Your appointment is confirmed.",
+                            "idempotency_key": "confirmation:" + PRODUCT_ID + ":" + request_id,
+                        },
+                    }
+                )
+                required_tools.append("notifications_send_confirmation")
+            base["status"] = "handled"
+            base["summary"] = "Booked and confirmed appointment " + request_id + "."
+            base["required_tools"] = required_tools
+            base["actions"] = booking_actions
             return base
         if _error_result(book_result):
             base["status"] = "deferred"
@@ -728,6 +752,7 @@ def evaluate(delivery, facts):
                         "patient_id": patient_id,
                         "request_id": req,
                         "message": "Appointment reminder.",
+                        "idempotency_key": "reminder:" + PRODUCT_ID + ":" + req,
                     },
                 }
             ]
@@ -754,6 +779,7 @@ def evaluate(delivery, facts):
                             "patient_id": patient_id,
                             "amount_cents": amount,
                             "reason": "Late cancellation",
+                            "idempotency_key": "charge:" + PRODUCT_ID + ":" + request_id,
                         },
                     }
                 ]

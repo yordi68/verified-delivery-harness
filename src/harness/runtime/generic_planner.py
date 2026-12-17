@@ -429,6 +429,63 @@ def _hard_fit_mold(value: dict[str, Any], limit: int) -> dict[str, Any]:
     return minimal
 
 
+def _curated_mold(mold: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(mold, dict):
+        return {}
+    rule_keys = (
+        "id",
+        "name",
+        "category",
+        "statement",
+        "structured_facts",
+        "condition",
+        "action",
+        "applies_to",
+        "is_default",
+        "status",
+        "previous_statement",
+        "source",
+    )
+    rules: list[dict[str, Any]] = []
+    for rule in mold.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for key in rule_keys:
+            if key in rule:
+                entry[key] = copy.deepcopy(rule[key])
+        rules.append(entry)
+    result: dict[str, Any] = {
+        "client_name": mold.get("client_name"),
+        "version": mold.get("version"),
+        "source_request": copy.deepcopy(mold.get("source_request")),
+        "rules": rules,
+    }
+    delivery_types = mold.get("delivery_types")
+    if isinstance(delivery_types, list):
+        result["delivery_types"] = [
+            {
+                "kind": item.get("kind"),
+                "description": item.get("description"),
+            }
+            for item in delivery_types
+            if isinstance(item, dict)
+        ]
+    change_history = mold.get("change_history")
+    if isinstance(change_history, list):
+        result["change_history"] = [
+            {
+                "version": item.get("version"),
+                "kind": item.get("kind"),
+                "summary": item.get("summary"),
+                "modified_rule_ids": item.get("modified_rule_ids"),
+            }
+            for item in change_history
+            if isinstance(item, dict)
+        ]
+    return result
+
+
 def compact_mold(mold: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(mold, dict):
         return {}
@@ -571,6 +628,21 @@ def compact_mold(mold: dict[str, Any] | None) -> dict[str, Any]:
     out = _cap_structured_facts(out, 60)
     if _mold_size(out) <= _MOLD_LIMIT:
         return out
+    curated = _curated_mold(mold)
+    if _mold_size(curated) <= _MOLD_LIMIT:
+        return curated
+    curated = _cap_all_strings(curated, 300)
+    if _mold_size(curated) <= _MOLD_LIMIT:
+        return curated
+    curated = _cap_all_strings(curated, 120)
+    for rule in curated.get("rules") or []:
+        facts = rule.get("structured_facts")
+        if isinstance(facts, dict):
+            rule["structured_facts"] = {
+                str(k): v for k, v in facts.items() if str(k) in {"days", "amounts_cents", "approval_limit_cents", "fee_cents", "previous_days", "waitlist_required", "confirmation_required"}
+            }
+    if _mold_size(curated) <= _MOLD_LIMIT:
+        return curated
     rules = out.get("rules")
     while isinstance(rules, list) and rules and _mold_size(out) > _MOLD_LIMIT:
         rules.pop()

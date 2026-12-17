@@ -447,6 +447,9 @@ def build_behavioral_probes(
             if rid in rule_probes and probe["probe_id"] not in rule_probes[rid]:
                 rule_probes[rid].append(probe["probe_id"])
 
+    from harness.builders.product_codegen import derive_mold_policy
+
+    effective = derive_mold_policy(mold)
     statements = {_rule_id(rule): _statement(rule).lower() for rule in rules}
     categories = {_rule_id(rule): str(rule.get("category") or "") for rule in rules}
     appointment_domain = any(
@@ -481,15 +484,24 @@ def build_behavioral_probes(
             ),
             within_ids or over_ids,
         )
+        approval_required = effective.get("approval_required_over_days")
+        if approval_required is None:
+            approval_required = True
         attach(
             _appointment_probe(
                 "approval_over",
-                observable=f"appointment beyond {threshold} days requires coordinator approval",
+                observable=(
+                    f"appointment beyond {threshold} days requires coordinator approval"
+                    if approval_required
+                    else f"appointment beyond {threshold} days no longer requires coordinator approval"
+                ),
                 request_id=f"probe-over-{threshold}",
                 delta_days=threshold + 1,
                 threshold=threshold,
                 repeat_runs=2,
-                expectation={"type": "approval_over"},
+                expectation={
+                    "type": "approval_over" if approval_required else "approval_not_required"
+                },
             ),
             over_ids or within_ids,
         )
@@ -532,7 +544,10 @@ def build_behavioral_probes(
         ]
         attach(_missing_request_id_probe(), request_id_ids)
         fee_cents, fee_rule_ids = _financial_amount_cents(mold)
-        if fee_cents is not None and fee_cents > 0:
+        fee_waived = bool(effective.get("late_fee_waived")) or (
+            effective.get("late_fee_cents") == 0 and fee_rule_ids
+        )
+        if fee_cents is not None and fee_cents > 0 and not fee_waived:
             attach(
                 _cancellation_probe(
                     "late_fee_charge",
@@ -574,6 +589,19 @@ def build_behavioral_probes(
                     expectation={"type": "duplicate_effect", "tools": ["billing_charge_late_fee"]},
                 ),
                 duplicate_charge_ids,
+            )
+        elif fee_rule_ids and fee_waived:
+            attach(
+                _cancellation_probe(
+                    "late_fee_waived",
+                    observable="late cancellation fee is waived under the changed rule",
+                    request_id=f"probe-waived-{fee_cents or 0}",
+                    late=True,
+                    repeat_runs=2,
+                    calls_per_trial=1,
+                    expectation={"type": "no_late_fee"},
+                ),
+                fee_rule_ids,
             )
         duplicate_booking_ids = [
             rid
@@ -847,6 +875,16 @@ def _evaluate_expectation(
             failures.append("over-boundary request did not set requires_approval=true")
         if "appointments_book" in tools:
             failures.append("over-boundary request emitted a booking action before approval")
+    elif kind == "approval_not_required":
+        requires = first.get("requires_approval") is True
+        tools = set(_action_tools(first))
+        status = str(first.get("status") or "")
+        if requires:
+            failures.append("changed rule no longer requires approval but requires_approval was true")
+        if "teamchat_request_approval" in tools:
+            failures.append("changed rule emitted an approval request action")
+        if "appointments_book" not in tools and status not in {"handled", "deferred"}:
+            failures.append("changed rule did not emit a booking action or completed status")
     elif kind == "late_fee_charge":
         expected_fee = int(expectation.get("fee_cents") or 0)
         result_amount = first.get("amount_cents")

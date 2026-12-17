@@ -238,29 +238,28 @@ async def test_gate_passes_normal_discovery_build_and_persists_checks(db, settin
         "mold_artifact": "passed",
         "commit_trailers": "passed",
         "mold_traceability": "passed",
-        "product_artifacts": "skipped",
-        "behavioral_checks": "skipped",
+        "product_artifacts": "passed",
+        "behavioral_checks": "passed",
         "examiner_checks": "passed",
         "version_semantics": "passed",
         "health": "passed",
     }
     artifacts_check = next(c for c in result["checks"] if c["name"] == "product_artifacts")
-    assert artifacts_check["details"]["reason"] == "legacy_placeholder_candidate"
+    assert artifacts_check["details"]["manifest"]["schema"] == "forge-product-v1"
     behavior_check = next(c for c in result["checks"] if c["name"] == "behavioral_checks")
-    assert behavior_check["details"]["reason"] == "legacy_placeholder_candidate"
+    assert behavior_check["details"]["passed"] is True
 
     rows = await _checks_rows(db, order["order_id"])
     gate_rows = [row for row in rows if row["rule_id"] is None]
     rule_rows = [row for row in rows if row["rule_id"] is not None]
     assert [row["check_name"] for row in gate_rows] == [c["name"] for c in result["checks"]]
     examiner = next(c for c in result["checks"] if c["name"] == "examiner_checks")
-    assert [row["check_name"] for row in rule_rows] == [
-        c["check_name"] for c in examiner["details"]["checks"]
-    ]
-    assert [row["rule_id"] for row in rule_rows] == ["R1", "R2"]
+    row_names = {row["check_name"] for row in rule_rows}
+    assert {c["check_name"] for c in examiner["details"]["checks"]} <= row_names
+    assert {row["rule_id"] for row in rule_rows} == {"R1", "R2"}
+    assert any(name.startswith("behavioral_rule_R1") for name in row_names)
+    assert any(name.startswith("behavioral_rule_R2") for name in row_names)
     assert all(row["outcome"] in {"passed", "skipped"} for row in rows)
-    skipped_names = {row["check_name"] for row in rows if row["outcome"] == "skipped"}
-    assert skipped_names == {"product_artifacts", "behavioral_checks"}
     assert all(row["product_id"] == order["product_id"] for row in rows)
     assert all(row["version"] == "1.0.0" for row in rows)
     assert all(row["run_id"] == order["run_id"] for row in rows)
@@ -295,7 +294,11 @@ async def test_gate_writes_examiner_specs_outside_product_repo_and_records_money
     assert all(run["outcome"] == "passed" for run in checks["R2"]["runs"])
     assert checks["R1"]["repeat_runs"] == 1
     rows = await _checks_rows(db, order["order_id"])
-    money_rows = [row for row in rows if row["rule_id"] == "R2"]
+    money_rows = [
+        row
+        for row in rows
+        if row["rule_id"] == "R2" and str(row["check_name"]).startswith("examiner_rule_R2_")
+    ]
     assert len(money_rows) == 1
     money_details = json.loads(money_rows[0]["details_json"])
     assert money_details["repeat_runs"] == 2

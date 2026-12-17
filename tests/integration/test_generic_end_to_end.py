@@ -468,9 +468,8 @@ async def test_nonhalden_order_rehearsal_delivery_approval_and_change(tmp_path):
         assert gateway_state["call_count"] > 0
         assert len(gateway_state["calls"]) == gateway_state["call_count"]
         assert gateway_state["total_cost_usd"] > 0
-        assert {"appointment.requested", "schedule.reminder_due", "appointment.cancel_requested"} <= {
-            call["kind"] for call in gateway_state["calls"]
-        }
+        assert any(call.get("kind") == "codegen" for call in gateway_state["calls"])
+        assert all(call.get("kind") in {"", "codegen"} for call in gateway_state["calls"])
 
 
 async def test_nonhalden_rejected_approval_books_nothing(tmp_path):

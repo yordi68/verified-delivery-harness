@@ -6,6 +6,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -439,6 +440,49 @@ def _extract_delivery_event_key(payload: Any) -> str:
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 return str(value).strip()
     return ""
+
+
+_ACTION_REF_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}")
+
+
+def _resolve_action_arguments(value: Any, steps: list[dict[str, Any]]) -> Any:
+    if isinstance(value, dict):
+        return {key: _resolve_action_arguments(item, steps) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve_action_arguments(item, steps) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def _lookup(path: str) -> Any:
+        parts = path.split(".")
+        tool = parts[0]
+        fields = parts[1:]
+        for step in reversed(steps):
+            if not isinstance(step, dict):
+                continue
+            if step.get("tool") != tool or "result" not in step or "error" in step:
+                continue
+            current = step.get("result")
+            for field in fields:
+                if isinstance(current, dict) and field in current:
+                    current = current[field]
+                else:
+                    current = None
+                    break
+            if current is not None:
+                return current
+        return None
+
+    full = _ACTION_REF_RE.fullmatch(value.strip())
+    if full is not None:
+        resolved = _lookup(full.group(1))
+        return resolved if resolved is not None else value
+
+    def _replace(match: re.Match[str]) -> str:
+        resolved = _lookup(match.group(1))
+        return str(resolved) if resolved is not None else match.group(0)
+
+    return _ACTION_REF_RE.sub(_replace, value)
 
 
 class GenericRuntime:
@@ -2960,7 +3004,11 @@ class GenericRuntime:
             "deny",
             "declined",
         }:
-            result_status = plan.get("status") if plan.get("status") == "rejected" else "rejected"
+            result_status = (
+                plan.get("status")
+                if plan.get("status") in _ALLOWED_STATUSES
+                else "rejected"
+            )
             text = summary or "Approval rejected; no action was taken."
             return {
                 "kind": "finish",
@@ -3074,7 +3122,8 @@ class GenericRuntime:
                 action for action in actions if not is_approval_request_tool(action["tool"])
             ]
         for action in executable_actions:
-            blocked = validate_tool_call(policy, action["tool"], action["arguments"])
+            resolved_preview = _resolve_action_arguments(action["arguments"], steps)
+            blocked = validate_tool_call(policy, action["tool"], resolved_preview)
             if blocked is not None and blocked.get("code") != "subject_mismatch":
                 http_status = "deferred" if blocked.get("code") == "approval_required" else "rejected"
                 return {
@@ -3102,13 +3151,14 @@ class GenericRuntime:
             step_policy = dict(policy)
             step_policy["trusted_ids"] = fresh_ids
             step_policy["all_trusted_values"] = fresh_values
+            resolved_arguments = _resolve_action_arguments(action["arguments"], steps)
             step_result = self._execute_tool_step(
                 state=state,
                 tools=tools,
                 tools_list=tools_list,
                 policy=step_policy,
                 tool_name=tool_name,
-                arguments=action["arguments"],
+                arguments=resolved_arguments,
                 identity=identity,
                 step_index=step_index,
                 request_id=request_id,
