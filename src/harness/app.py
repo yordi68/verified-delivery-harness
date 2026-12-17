@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
@@ -50,6 +51,19 @@ class HarnessRuntime:
             register_secret(settings.model_api_key.get_secret_value())
         if settings.git_token is not None:
             register_secret(settings.git_token.get_secret_value())
+        if settings.github_app_private_key is not None:
+            register_secret(settings.github_app_private_key.get_secret_value())
+        if settings.github_app_private_key_b64 is not None:
+            register_secret(settings.github_app_private_key_b64.get_secret_value())
+        if settings.github_app_private_key_path:
+            try:
+                register_secret(
+                    Path(settings.github_app_private_key_path)
+                    .expanduser()
+                    .read_text(encoding="utf-8")
+                )
+            except OSError:
+                pass
         configure_logging(settings.logs_dir, settings.log_level)
 
         self.db = Database(settings.db_path)
