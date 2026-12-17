@@ -32,6 +32,11 @@ from typing import Any
 from harness.config import Settings
 from harness.discovery.mold import validate_mold_traceability
 from harness.storage.database import Database
+from harness.verification.artifacts import validate_candidate_artifacts
+from harness.verification.behavior import (
+    evaluate_candidate_behavior,
+    probe_remote_practice,
+)
 from harness.verification.examiner import (
     evaluate_checks,
     generate_checks,
@@ -677,6 +682,217 @@ def _health_check(candidate: dict[str, Any], health_ok: bool | None) -> dict[str
     )
 
 
+async def _product_artifacts_check(
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    mold: dict[str, Any] | None,
+    repo_path: Path,
+    repo_ready: bool,
+    commit_exists: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    commit_sha = candidate.get("commit_sha")
+    try:
+        result = await asyncio.to_thread(
+            validate_candidate_artifacts,
+            repo_path,
+            commit_sha=commit_sha if isinstance(commit_sha, str) else "",
+            order=order,
+            candidate=candidate,
+            mold=mold,
+            repo_ready=repo_ready,
+            commit_exists=commit_exists,
+        )
+    except Exception as exc:
+        failed = {
+            "applicable": True,
+            "legacy_placeholder": False,
+            "skipped": False,
+            "skip_reason": None,
+            "passed": False,
+            "errors": [f"product artifact validation failed: {type(exc).__name__}: {exc}"],
+            "details": {
+                "candidate_sha": commit_sha,
+                "errors": [f"product artifact validation failed: {type(exc).__name__}: {exc}"],
+            },
+            "manifest": None,
+            "issue_number": None,
+        }
+        return _check("product_artifacts", "failed", failed["details"]), failed
+    if result.get("skipped"):
+        details = dict(result.get("details") or {})
+        details["reason"] = result.get("skip_reason") or "legacy_placeholder_candidate"
+        details["legacy_placeholder"] = True
+        details["candidate_sha"] = commit_sha
+        return _check("product_artifacts", "skipped", details), result
+    details = dict(result.get("details") or {})
+    details["candidate_sha"] = commit_sha
+    details["manifest"] = result.get("manifest")
+    details["legacy_placeholder"] = False
+    if result.get("errors"):
+        details["errors"] = list(result["errors"])
+    outcome = "passed" if result.get("passed") else "failed"
+    return _check("product_artifacts", outcome, details), result
+
+
+async def _behavioral_checks(
+    settings: Settings,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    artifact_result: dict[str, Any],
+    mold: dict[str, Any] | None,
+    repo_path: Path,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    product_id = str(order.get("product_id") or candidate.get("product_id") or "")
+    version = candidate.get("version")
+    version_text = version if isinstance(version, str) else ""
+    commit_sha = candidate.get("commit_sha")
+    sha_text = commit_sha if isinstance(commit_sha, str) else ""
+    if artifact_result.get("skipped"):
+        reason = artifact_result.get("skip_reason") or "legacy_placeholder_candidate"
+        return (
+            _check(
+                "behavioral_checks",
+                "skipped",
+                {
+                    "reason": reason,
+                    "legacy_placeholder": True,
+                    "candidate_sha": commit_sha,
+                    "product_id": product_id,
+                    "version": version_text,
+                },
+            ),
+            [],
+        )
+    if not artifact_result.get("passed"):
+        return (
+            _check(
+                "behavioral_checks",
+                "skipped",
+                {
+                    "reason": "skipped_product_artifacts_failed",
+                    "candidate_sha": commit_sha,
+                    "product_id": product_id,
+                    "version": version_text,
+                },
+            ),
+            [],
+        )
+    mold_dict = mold if isinstance(mold, dict) else {}
+    try:
+        behavior = await asyncio.to_thread(
+            evaluate_candidate_behavior,
+            repo_path,
+            commit_sha=sha_text,
+            product_id=product_id,
+            version=version_text,
+            mold=mold_dict,
+            order=order,
+        )
+    except Exception as exc:
+        error = f"behavioral probe failed: {type(exc).__name__}: {exc}"
+        return (
+            _check(
+                "behavioral_checks",
+                "failed",
+                {
+                    "candidate_sha": commit_sha,
+                    "product_id": product_id,
+                    "version": version_text,
+                    "errors": [error],
+                    "rule_count": len(mold_dict.get("rules") or []),
+                },
+            ),
+            [],
+        )
+    practice_actions = behavior.pop("practice_actions", [])
+    remote_practice = await probe_remote_practice(
+        order,
+        product_id=product_id,
+        version=version_text,
+        candidate_sha=sha_text,
+        actions=practice_actions if isinstance(practice_actions, list) else [],
+    )
+    behavior.setdefault("practice", {})["remote"] = remote_practice
+    if remote_practice.get("used"):
+        remote_errors = [str(item) for item in remote_practice.get("errors") or []]
+        duplicate_check = remote_practice.get("duplicate_check")
+        duplicate_failed = isinstance(duplicate_check, dict) and duplicate_check.get("passed") is False
+        if remote_errors or duplicate_failed:
+            behavior["passed"] = False
+            errors = behavior.setdefault("errors", [])
+            for item in remote_errors:
+                errors.append("remote factory practice: " + item)
+            if duplicate_failed:
+                errors.append("remote factory practice duplicate effect check failed")
+    errors = list(behavior.get("errors") or [])
+    for check in behavior.get("rule_checks") or []:
+        if check.get("outcome") != "failed":
+            continue
+        for failure in check.get("failures") or []:
+            message = f"{check.get('rule_id')}: {failure}"
+            if message not in errors:
+                errors.append(message)
+    if not behavior.get("passed") and not errors:
+        errors.append("behavioral checks failed")
+    behavior["errors"] = errors
+    report = {
+        "schema": "forge-gate-behavior-report-v1",
+        "product_id": product_id,
+        "version": version_text,
+        "candidate_sha": sha_text,
+        "passed": bool(behavior.get("passed")),
+        "rule_count": behavior.get("rule_count"),
+        "covered_rule_count": behavior.get("covered_rule_count"),
+        "covered_rule_ids": behavior.get("covered_rule_ids") or [],
+        "uncovered_rule_ids": behavior.get("uncovered_rule_ids") or [],
+        "uncovered_rules": behavior.get("uncovered_rules") or [],
+        "failed_rule_ids": behavior.get("failed_rule_ids") or [],
+        "trial_count": behavior.get("trial_count"),
+        "decision_contract": behavior.get("decision_contract"),
+        "rule_checks": behavior.get("rule_checks") or [],
+        "probes": behavior.get("probes") or [],
+        "practice": behavior.get("practice") or {},
+        "errors": errors,
+    }
+    safe_product = re.sub(r"[^A-Za-z0-9._-]+", "_", product_id).strip("._-") or "product"
+    safe_version = re.sub(r"[^A-Za-z0-9._-]+", "_", version_text).strip("._-") or "version"
+    safe_sha = re.sub(r"[^A-Za-z0-9]+", "", sha_text)[:12] or "unknown"
+    report_path = settings.reports_dir / "gate" / f"{safe_product}-v{safe_version}-{safe_sha}.json"
+    report_error: str | None = None
+    try:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        report_error = f"failed to write behavioral report: {exc}"
+        errors.append(report_error)
+    details = {
+        "schema": report["schema"],
+        "candidate_sha": commit_sha,
+        "product_id": product_id,
+        "version": version_text,
+        "passed": report["passed"] and report_error is None,
+        "rule_count": report["rule_count"],
+        "covered_rule_count": report["covered_rule_count"],
+        "covered_rule_ids": report["covered_rule_ids"],
+        "uncovered_rule_ids": report["uncovered_rule_ids"],
+        "uncovered_rules": report["uncovered_rules"],
+        "failed_rule_ids": report["failed_rule_ids"],
+        "trial_count": report["trial_count"],
+        "decision_contract": report["decision_contract"],
+        "rule_checks": report["rule_checks"],
+        "checks": report["rule_checks"],
+        "practice": report["practice"],
+        "probes": report["probes"],
+        "errors": errors,
+        "report_path": str(report_path),
+    }
+    outcome = "passed" if details["passed"] else "failed"
+    return _check("behavioral_checks", outcome, details), list(behavior.get("rule_checks") or [])
+
+
 def _failure_message(order: dict[str, Any], candidate: dict[str, Any], failed: list[dict[str, Any]]) -> str:
     # Preserve the pre-gate health failure note when health is the only failure.
     if len(failed) == 1 and failed[0].get("name") == "health":
@@ -751,6 +967,32 @@ async def evaluate_candidate(
             artifact_check["outcome"] != "failed",
         )
     )
+    if isinstance(saved_content, dict) and not _is_placeholder_mold(saved_content):
+        behavior_mold: dict[str, Any] | None = saved_content
+    elif isinstance(committed_mold, dict):
+        behavior_mold = committed_mold
+    elif isinstance(saved_content, dict):
+        behavior_mold = saved_content
+    else:
+        behavior_mold = None
+    product_artifacts_check, product_artifacts_result = await _product_artifacts_check(
+        order,
+        candidate,
+        behavior_mold,
+        repo_path,
+        repo_ready,
+        commit_exists,
+    )
+    checks.append(product_artifacts_check)
+    behavioral_check, behavioral_rule_checks = await _behavioral_checks(
+        settings,
+        order,
+        candidate,
+        product_artifacts_result,
+        behavior_mold,
+        repo_path,
+    )
+    checks.append(behavioral_check)
     examiner_check, examiner_rule_checks = await _examiner_checks(
         settings,
         db,
@@ -802,6 +1044,17 @@ async def evaluate_candidate(
                 "runs": rule_check.get("runs"),
                 "details": rule_check.get("details"),
             },
+        )
+    for rule_check in behavioral_rule_checks:
+        await db.insert_check(
+            product_id=product_id,
+            version=candidate.get("version"),
+            run_id=order.get("run_id"),
+            order_id=order.get("order_id"),
+            rule_id=rule_check.get("rule_id"),
+            check_name=rule_check.get("check_name"),
+            outcome=rule_check.get("outcome"),
+            details=rule_check,
         )
 
     if failed:

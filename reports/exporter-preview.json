@@ -1,91 +1,247 @@
 {
-  "claims_backing_files_checked": 10,
+  "accounting_excerpt": {
+    "live_by_run": {
+      "run-harbor-preview": {
+        "avg_delivery_latency_ms": "192.5",
+        "avg_live_model_latency_ms": "96.7",
+        "deferred": 2,
+        "delivery_duration_ms_total": 770,
+        "delivery_latency_samples": 4,
+        "duplicate_delivery_rows_ignored": 0,
+        "fully_allocated_known_cost_per_unique_served_request_usd": "0.027375",
+        "fully_allocated_known_cost_usd": "0.109500",
+        "fully_allocated_model_calls": 9,
+        "fully_allocated_unknown_cost_calls": 1,
+        "handled": 2,
+        "live_known_cost_per_unique_served_request_usd": "0.001875",
+        "live_known_cost_usd": "0.007500",
+        "live_model_calls": 3,
+        "live_model_latency_samples": 3,
+        "live_unknown_cost_calls": 1,
+        "max_delivery_latency_ms": 300,
+        "products": [
+          "harbor-clinic"
+        ],
+        "rejected": 0,
+        "run_id": "run-harbor-preview",
+        "unique_served_requests": 4
+      }
+    },
+    "results_headings": [
+      "## Cost and time per stage",
+      "## Cost and time per accepted change",
+      "## Time per delivery",
+      "## Live cost and time per unique served delivery",
+      "## Model calls and cost",
+      "## Routing changes"
+    ]
+  },
+  "accounting_totals": {
+    "changes": {
+      "accepted": {
+        "count": 1,
+        "failed_model_calls": 1,
+        "failed_stage_runs": 1,
+        "model_calls": 4,
+        "model_known_cost_usd": "0.041500",
+        "model_unknown_cost_calls": 1,
+        "stage_duration_ms": 3200,
+        "stage_input_tokens": 350,
+        "stage_known_cost_usd": "0.038000",
+        "stage_output_tokens": 190,
+        "stage_runs": 5,
+        "stage_unknown_cost_rows": 0
+      },
+      "accepted_orders": [
+        "order-harbor-change"
+      ],
+      "all_attempts": {
+        "count": 2,
+        "failed_model_calls": 1,
+        "failed_stage_runs": 2,
+        "model_calls": 6,
+        "model_known_cost_usd": "0.073500",
+        "model_unknown_cost_calls": 1,
+        "stage_duration_ms": 5700,
+        "stage_input_tokens": 670,
+        "stage_known_cost_usd": "0.070000",
+        "stage_output_tokens": 355,
+        "stage_runs": 8,
+        "stage_unknown_cost_rows": 0
+      },
+      "unaccepted": {
+        "count": 1,
+        "failed_model_calls": 0,
+        "failed_stage_runs": 1,
+        "model_calls": 2,
+        "model_known_cost_usd": "0.032000",
+        "model_unknown_cost_calls": 0,
+        "stage_duration_ms": 2500,
+        "stage_input_tokens": 320,
+        "stage_known_cost_usd": "0.032000",
+        "stage_output_tokens": 165,
+        "stage_runs": 3,
+        "stage_unknown_cost_rows": 0
+      },
+      "unaccepted_orders": [
+        "order-harbor-bad-change"
+      ]
+    },
+    "live": {
+      "avg_delivery_latency_ms": "192.5",
+      "avg_live_model_latency_ms": "96.7",
+      "deferred": 2,
+      "delivery_duration_ms_total": 770,
+      "delivery_latency_samples": 4,
+      "duplicate_delivery_rows_ignored": 0,
+      "fully_allocated_known_cost_per_unique_served_request_usd": "0.027375",
+      "fully_allocated_known_cost_usd": "0.109500",
+      "fully_allocated_model_calls": 9,
+      "fully_allocated_unknown_cost_calls": 1,
+      "handled": 2,
+      "live_known_cost_per_unique_served_request_usd": "0.001875",
+      "live_known_cost_usd": "0.007500",
+      "live_model_calls": 3,
+      "live_model_latency_samples": 3,
+      "live_unknown_cost_calls": 1,
+      "max_delivery_latency_ms": 300,
+      "rejected": 0,
+      "run_ids": [
+        "run-harbor-preview"
+      ],
+      "unique_served_requests": 4
+    },
+    "model_calls": {
+      "avg_latency_ms": "397.8",
+      "count": 9,
+      "input_tokens": 1090,
+      "known_cost_usd": "0.109500",
+      "output_tokens": 565,
+      "unknown_cost_calls": 1
+    },
+    "stage": {
+      "avg_duration_ms": "741.7",
+      "count": 12,
+      "duration_ms": 8900,
+      "duration_samples": 12,
+      "input_tokens": 990,
+      "known_cost_usd": "0.102000",
+      "outcomes": {
+        "failed": 2,
+        "succeeded": 10
+      },
+      "output_tokens": 515,
+      "unknown_cost_rows": 0
+    }
+  },
+  "claims_backing_files_checked": 15,
   "counts": {
-    "checks": 38,
-    "conversation_files": 2,
+    "checks": 3,
+    "conversation_files": 1,
+    "conversations_copied_files": 0,
+    "conversations_copied_records": 0,
+    "conversations_db": 3,
+    "conversations_fallback_records": 3,
     "deliveries": 4,
-    "model_calls": 11,
+    "model_calls": 9,
     "molds": 2,
-    "releases": 2,
-    "stage_runs": 8,
-    "total_cost_usd": 0.0044,
-    "total_stage_duration_ms": 7341
+    "orders": 3,
+    "products": 1,
+    "releases": 3,
+    "runs": 1,
+    "stage_runs": 12
   },
   "files": [
     {
       "path": "CLAIMS.md",
-      "size_bytes": 3565
+      "size_bytes": 6165
     },
     {
       "path": "RELEASES.md",
-      "size_bytes": 1091
+      "size_bytes": 1186
     },
     {
       "path": "RESULTS.md",
-      "size_bytes": 3564
+      "size_bytes": 8030
+    },
+    {
+      "path": "accounting.json",
+      "size_bytes": 9003
     },
     {
       "path": "checks/checks.jsonl",
-      "size_bytes": 30173
+      "size_bytes": 1400
     },
     {
-      "path": "conversations/run-harbor-08abbb9f/harbor-change-08abbb9f.jsonl",
-      "size_bytes": 1358
-    },
-    {
-      "path": "conversations/run-harbor-08abbb9f/harbor-new-08abbb9f.jsonl",
-      "size_bytes": 24593
+      "path": "conversations/run-harbor-preview/db_conversations.jsonl",
+      "size_bytes": 1064
     },
     {
       "path": "deliveries/all_deliveries.jsonl",
-      "size_bytes": 2274
+      "size_bytes": 1662
     },
     {
-      "path": "deliveries/raw/run-harbor-08abbb9f/deliveries.jsonl",
-      "size_bytes": 1867
-    },
-    {
-      "path": "deliveries/run-harbor-08abbb9f/deliveries.jsonl",
-      "size_bytes": 2274
+      "path": "deliveries/run-harbor-preview/deliveries.jsonl",
+      "size_bytes": 1662
     },
     {
       "path": "ledger/model_calls.jsonl",
-      "size_bytes": 3335
+      "size_bytes": 3338
     },
     {
-      "path": "ledger/raw/run-harbor-08abbb9f/stages.jsonl",
-      "size_bytes": 20917
+      "path": "ledger/orders.jsonl",
+      "size_bytes": 772
     },
     {
-      "path": "ledger/run-harbor-08abbb9f/model_calls.jsonl",
-      "size_bytes": 3335
+      "path": "ledger/products.jsonl",
+      "size_bytes": 230
     },
     {
-      "path": "ledger/run-harbor-08abbb9f/stages.jsonl",
-      "size_bytes": 20917
+      "path": "ledger/releases.jsonl",
+      "size_bytes": 1306
+    },
+    {
+      "path": "ledger/run-harbor-preview/model_calls.jsonl",
+      "size_bytes": 3338
+    },
+    {
+      "path": "ledger/run-harbor-preview/stages.jsonl",
+      "size_bytes": 4705
     },
     {
       "path": "ledger/stage_runs.jsonl",
-      "size_bytes": 20917
+      "size_bytes": 4705
     },
     {
       "path": "molds/molds.json",
-      "size_bytes": 162915
+      "size_bytes": 1129
     }
   ],
   "key_assertions": {
+    "candidate_row_not_accepted": true,
     "claims_backed_files_exist": true,
-    "known_gaps_present": true,
-    "releases_present": true,
-    "results_totals_present": true
+    "failed_change_attempt_cost_included": true,
+    "live_vs_fully_allocated": true,
+    "recomputed_from_exported_rows": true,
+    "uncovered_rules_disclosed": [
+      "R1",
+      "R3"
+    ],
+    "unique_served_latency_avg": "192.5",
+    "unknown_pricing_not_zero": true
   },
   "known_gaps": [
+    "1 model_calls rows have unknown pricing (NULL cost_usd or pricing_status='unknown'); known model costs exclude those rows and understate total cost. 0 rows have known zero cost.",
+    "3 conversation rows had no matching raw JSONL record and were reconstructed from harness.db.",
+    "Release harbor-clinic 3.0.0 has no mold row in harness.db.",
     "Release commit SHAs are recorded in RELEASES.md but were not verified against remote product repositories by this exporter.",
-    "No planted-bug report matching reports/planted-bugs*.json was found.",
-    "No passing front-door contract check report (reports/contract-check-vps-*.json) was found.",
-    "No routing_changes.json file was found; no routing changes are recorded."
+    "Deterministic checks in checks/checks.jsonl cover mold/examiner contracts, forge-product-v1 artifacts, decision behavior probes and isolated practice replay; they do not prove live-world outcome equivalence or runtime policy/retry behavior beyond the recorded rows.",
+    "Behavioral checks do not cover rule(s): harbor-clinic 2.0.0 R1 (business_objective_not_directly_observable); harbor-clinic 2.0.0 R3 (runtime_retry_and_transient_failure_behavior). These rules are not verified by the deterministic gate."
   ],
-  "output_dir": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-export-preview",
-  "source_workdir": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-tiiapr84",
-  "timestamp": "2026-12-17T05:19:57.778857+00:00"
+  "live_data": false,
+  "output_dir": "temporary sanitized export directory (not committed)",
+  "sanitized": true,
+  "schema": "forge-exporter-preview-v2",
+  "source_workspace": "copied synthetic Harbor fixture workspace (no live data, no secrets)",
+  "timestamp": "2026-12-17T08:36:22.122919+00:00"
 }

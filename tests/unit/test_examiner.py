@@ -409,3 +409,65 @@ async def test_cli_writes_report_from_mold_file_and_saved_db_mold(tmp_path):
     assert db_report["all_caught"] is True
     assert db_report["caught"] == db_report["total"]
     assert db_report["mutations"]
+
+
+async def test_cli_behavioral_fixture_includes_wrong_threshold_candidate_mutations(tmp_path):
+    report_path = tmp_path / "out" / "planted-bugs-behavioral.json"
+    script = Path(__file__).resolve().parents[2] / "scripts" / "examiner_mutation_check.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--behavioral-fixture",
+            "harbor",
+            "--out",
+            str(report_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["all_caught"] is True
+    assert report["mold_mutations"] == {
+        "total": 8,
+        "caught": 8,
+        "missed": 0,
+        "all_caught": True,
+    }
+    behavioral = report["behavioral_mutation"]
+    assert behavioral["fixture"] == "harbor"
+    assert behavioral["all_caught"] is True
+    assert behavioral["total"] == 2
+    assert behavioral["caught"] == 2
+    assert behavioral["missed"] == 0
+    assert behavioral["v1"]["gate_passed"] is True
+    assert behavioral["v1"]["stays_live"] is True
+    assert behavioral["v1"]["active_version_after"] == "1.0.0"
+    assert behavioral["correct_candidate"]["gate_passed"] is True
+    assert behavioral["correct_candidate"]["behavioral_outcome"] == "passed"
+    assert behavioral["correct_candidate"]["failed_rule_ids"] == []
+    assert "R1" in behavioral["correct_candidate"]["uncovered_rule_ids"]
+    assert "R3" in behavioral["correct_candidate"]["uncovered_rule_ids"]
+    assert {item["rule_id"] for item in behavioral["mutations"]} == {"G2", "G6"}
+    for item in behavioral["mutations"]:
+        assert item["blocked"] is True
+        assert item["gate_passed"] is False
+        assert item["failed_checks"] == ["behavioral_checks"]
+        assert item["rule_id"] in item["failed_rule_ids"]
+        assert item["mold_unchanged"] is True
+        assert item["changed_files"] == ["app/decision.py"]
+        assert item["v1_stays_live"] is True
+        assert item["active_version_after"] == "1.0.0"
+        assert item["candidate_status_after"] == "candidate"
+        assert item["report_path"]
+    assert report["total"] == 10
+    assert report["caught"] == 10
+    assert len(report["mutations"]) == 10
+    behavioral_entries = [item for item in report["mutations"] if item.get("kind") == "behavioral_candidate_threshold"]
+    assert len(behavioral_entries) == 2
+    assert all(item["caught"] is True for item in behavioral_entries)
+    assert report["specification"]["behavioral_fixture"] == "harbor"
+    assert report["specification"]["mold_mutation_count"] == 8
+    assert report["specification"]["behavioral_mutation_count"] == 2

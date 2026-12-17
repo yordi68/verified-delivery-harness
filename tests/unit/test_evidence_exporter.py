@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from harness.evidence.exporter import export_artifacts
+from harness.evidence.exporter import (
+    _live_accounting,
+    _unique_served_deliveries,
+    export_artifacts,
+)
 from harness.storage.database import SCHEMA
 from scripts.export_artifacts import main as export_main
 
@@ -237,7 +241,11 @@ async def test_export_artifacts_full_workspace_and_idempotent_rerun(tmp_path):
     expected_files = [
         out_dir / "ledger" / "stage_runs.jsonl",
         out_dir / "ledger" / "model_calls.jsonl",
+        out_dir / "ledger" / "orders.jsonl",
+        out_dir / "ledger" / "releases.jsonl",
+        out_dir / "ledger" / "products.jsonl",
         out_dir / "ledger" / "run-1" / "stages.jsonl",
+        out_dir / "ledger" / "run-1" / "model_calls.jsonl",
         out_dir / "ledger" / "run-2" / "stages.jsonl",
         out_dir / "ledger" / "raw" / "run-1" / "stages.jsonl",
         out_dir / "conversations" / "run-1" / "order-1.jsonl",
@@ -249,6 +257,7 @@ async def test_export_artifacts_full_workspace_and_idempotent_rerun(tmp_path):
         out_dir / "deliveries" / "raw" / "run-1" / "deliveries.jsonl",
         out_dir / "checks" / "checks.jsonl",
         out_dir / "molds" / "molds.json",
+        out_dir / "accounting.json",
         out_dir / "RELEASES.md",
         out_dir / "RESULTS.md",
         out_dir / "CLAIMS.md",
@@ -304,7 +313,20 @@ async def test_export_artifacts_full_workspace_and_idempotent_rerun(tmp_path):
     assert len(_read_jsonl(out_dir / "ledger" / "run-1" / "stages.jsonl")) == 7
     assert len(_read_jsonl(out_dir / "ledger" / "run-2" / "stages.jsonl")) == 5
     assert (out_dir / "ledger" / "raw" / "run-1" / "stages.jsonl").read_text(encoding="utf-8") == '{"raw":"original-ledger-line"}\n'
-    assert len(_read_jsonl(out_dir / "ledger" / "model_calls.jsonl")) == 6
+    model_ledger = _read_jsonl(out_dir / "ledger" / "model_calls.jsonl")
+    assert len(model_ledger) == 6
+    for record in model_ledger:
+        assert "provider" in record and record["provider"] is None
+        assert "request_id" in record and record["request_id"] is None
+        assert "pricing_status" in record and record["pricing_status"] is None
+    assert len(_read_jsonl(out_dir / "ledger" / "orders.jsonl")) == 3
+    assert len(_read_jsonl(out_dir / "ledger" / "releases.jsonl")) == 3
+    assert len(_read_jsonl(out_dir / "ledger" / "products.jsonl")) == 2
+    order_ledger_record = _read_jsonl(out_dir / "ledger" / "orders.jsonl")[1]
+    assert order_ledger_record["order_id"] == "order-change"
+    assert order_ledger_record["kind"] == "change"
+    assert "release_version" in order_ledger_record
+    assert "request_text" not in order_ledger_record and "world" not in order_ledger_record
 
     assert (out_dir / "conversations" / "run-1" / "order-1.jsonl").read_bytes() == (
         workdir / "conversations" / "run-1" / "order-1.jsonl"
@@ -359,6 +381,7 @@ async def test_export_artifacts_full_workspace_and_idempotent_rerun(tmp_path):
         "## Cost and time per stage",
         "## Cost and time per accepted change",
         "## Time per delivery",
+        "## Live cost and time per unique served delivery",
         "## Model calls and cost",
         "## Routing changes",
     ):
@@ -367,12 +390,16 @@ async def test_export_artifacts_full_workspace_and_idempotent_rerun(tmp_path):
     total_input = sum(row[7] for row in stage_seed)
     total_output = sum(row[8] for row in stage_seed)
     total_stage_cost = sum((Decimal(str(row[9])) for row in stage_seed), Decimal("0"))
-    assert f"| **Totals** | 12 | {total_duration} | {total_duration / 12:.1f} | {total_input} | {total_output} | {total_stage_cost:.6f} |" in results_md
-    assert "| build | 3 | 6300 | 2100.0 | 630 | 340 | 0.068000 | succeeded=3 |" in results_md
-    assert "| test | 3 | 1100 | 366.7 | 0 | 0 | 0.000000 | failed=1; succeeded=2 |" in results_md
+    assert f"| **Totals** | 12 | {total_duration} | {total_duration / 12:.1f} | {total_input} | {total_output} | {total_stage_cost:.6f} | 0 | failed=1; succeeded=11 |" in results_md
+    assert "| build | 3 | 6300 | 2100.0 | 630 | 340 | 0.068000 | 0 | succeeded=3 |" in results_md
+    assert "| test | 3 | 1100 | 366.7 | 0 | 0 | 0.000000 | 0 | failed=1; succeeded=2 |" in results_md
     change_line = next(line for line in results_md.splitlines() if line.startswith("| order-change |"))
-    assert "| 3 | 3650 | 370 | 210 | 0.042000 | 2.0.0 | " + "b" * 40 in change_line
-    assert "| **Totals** | 1 changes |  |  | 3 | 3650 | 370 | 210 | 0.042000 |" in results_md
+    assert "| yes | 2.0.0:product_active_release_id; 2.0.0:product_active_version; 2.0.0:release_status_active; 2.0.0:switched_live_at |" in change_line
+    assert "| 3 | 0 | 3650 | 370 | 210 | 0.042000 | 0 | 2 | 0 | 0.042000 | 0 | 2.0.0 | active | " + "b" * 40 in change_line
+    assert "| **Accepted totals** (1 accepted changes) |" in results_md
+    assert "| **All change attempts totals** (1 attempts) |" in results_md
+    accepted_line = next(line for line in results_md.splitlines() if line.startswith("| **Accepted totals**"))
+    assert "| 3 | 0 | 3650 | 370 | 210 | 0.042000 | 0 | 2 | 0 | 0.042000 | 0 |" in accepted_line
     assert "| handled | 3 | 150.0 | 200 |" in results_md
     assert "| deferred | 1 | 300.0 | 300 |" in results_md
     assert "| rejected | 1 | 50.0 | 50 |" in results_md
@@ -380,16 +407,33 @@ async def test_export_artifacts_full_workspace_and_idempotent_rerun(tmp_path):
     assert "| halden-trail | run-1 | 4 | 3 | 1 | 0 | 0 | 187.5 | 300 | 1.0.0, 2.0.0 |" in results_md
     assert "| friday-client | run-2 | 1 | 0 | 0 | 1 | 0 | 50.0 | 50 |  |" in results_md
     assert "| **Totals** | 5 | 160.0 | 300 |" in results_md
-    model_totals = "| **Totals** | 6 | 890 | 470 | 0.098000 | 308.3 |"
-    assert results_md.count(model_totals) == 3
-    assert "| claude-sonnet | 3 | 590 | 320 | 0.068000 | 416.7 |" in results_md
-    assert "| gpt-4o-mini | 3 | 300 | 150 | 0.030000 | 200.0 |" in results_md
-    assert "| friday-client | 2 | 240 | 120 | 0.026000 | 265.0 |" in results_md
-    assert "Total model calls: 6; input tokens: 890; output tokens: 470; cost USD: 0.098000; avg latency ms: 308.3." in results_md
+    live_line = next(line for line in results_md.splitlines() if line.startswith("| run-1 |"))
+    assert "| halden-trail | 4 | 0 | 3 | 1 | 0 | 0 | 0.000000 | 0 | 0.000000 | 4 | 0.072000 | 0 | 0.018000 | 187.5 | 300 | 0.0 |" in live_line
+    live_line_run2 = next(line for line in results_md.splitlines() if line.startswith("| run-2 |"))
+    assert "| friday-client | 1 | 0 | 0 | 0 | 1 | 0 | 0.000000 | 0 | 0.000000 | 2 | 0.026000 | 0 | 0.026000 | 50.0 | 50 | 0.0 |" in live_line_run2
+    live_section = results_md.split("## Live cost and time per unique served delivery")[1].split("## Model calls and cost")[0]
+    live_totals = next(line for line in live_section.splitlines() if line.startswith("| **Totals** |"))
+    assert "| 5 | 0 | 3 | 1 | 1 | 0 | 0.000000 | 0 | 0.000000 | 6 | 0.098000 | 0 | 0.019600 | 160.0 | 300 | 0.0 |" in live_totals
+    model_totals = "| **Totals** | 6 | 890 | 470 | 0.098000 | 0 | 308.3 |"
+    assert results_md.count(model_totals) == 4
+    assert "| claude-sonnet | 3 | 590 | 320 | 0.068000 | 0 | 416.7 |" in results_md
+    assert "| gpt-4o-mini | 3 | 300 | 150 | 0.030000 | 0 | 200.0 |" in results_md
+    assert "| friday-client | 2 | 240 | 120 | 0.026000 | 0 | 265.0 |" in results_md
+    assert "| (none) | 6 | 890 | 470 | 0.098000 | 0 | 308.3 |" in results_md
+    assert "Total model calls: 6; input tokens: 890; output tokens: 470; known cost USD: 0.098000; unknown cost calls: 0; avg latency ms: 308.3." in results_md
     assert "Change order needs stronger model" in results_md
     assert "Change stages cost 0.042 USD over 3 stage runs" in results_md
     assert "Routine discovery only" in results_md
     assert "Discovery latency lowered" in results_md
+    accounting = json.loads((out_dir / "accounting.json").read_text(encoding="utf-8"))
+    assert accounting["schema"] == "forge-accounting-v1"
+    assert accounting["changes"]["accepted_orders"] == ["order-change"]
+    assert accounting["changes"]["accepted"]["stage_known_cost_usd"] == "0.042000"
+    assert accounting["changes"]["accepted"]["model_known_cost_usd"] == "0.042000"
+    assert accounting["live"]["by_run"]["run-1"]["unique_served_requests"] == 4
+    assert accounting["live"]["by_run"]["run-1"]["fully_allocated_known_cost_per_unique_served_request_usd"] == "0.018000"
+    assert accounting["live"]["totals"]["live_known_cost_per_unique_served_request_usd"] == "0.000000"
+    assert accounting["live"]["totals"]["fully_allocated_known_cost_per_unique_served_request_usd"] == "0.019600"
 
     claims_md = (out_dir / "CLAIMS.md").read_text(encoding="utf-8")
     assert "## Known gaps" in claims_md
@@ -531,3 +575,334 @@ async def test_export_discloses_missing_refs_placeholder_and_routing_gaps(tmp_pa
     assert "placeholder" in claims_md
     assert "Every mold conversation_ref resolves" not in claims_md
     assert "routing change(s) are listed" not in claims_md
+
+
+def _seed_change_accounting_workspace(workdir: Path) -> None:
+    workdir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(workdir / "harness.db")
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("run-1", "closed", 10.0, "2026-12-14T08:00:00Z", "2026-12-14T12:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO products (product_id, run_id, origin_order_id, client_name, active_release_id, active_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("demo", "run-1", "order-new", "Demo", 2, "2.0.0", "2026-12-14T08:00:00Z", "2026-12-14T09:04:00Z"),
+        )
+        conn.executemany(
+            "INSERT INTO orders (order_id, run_id, kind, product_id, client_name, request_text, world_json, model_gateway_json, virtual_now, state, stage, note, release_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("order-new", "run-1", "new_product", "demo", "Demo", "Build", '{"factory_token":"do-not-export"}', "{}", "2026-12-14T08:00:00Z", "live", "live", "live", '{"version":"1.0.0"}', "2026-12-14T08:00:00Z", "2026-12-14T08:15:00Z"),
+                ("order-accepted", "run-1", "change", "demo", "Demo", "Change one", "{}", "{}", "2026-12-14T09:00:00Z", "live", "live", "live", '{"version":"2.0.0"}', "2026-12-14T09:00:00Z", "2026-12-14T09:04:00Z"),
+                ("order-unaccepted", "run-1", "change", "demo", "Demo", "Change two", "{}", "{}", "2026-12-14T10:00:00Z", "failed", "failed", "gate failed", None, "2026-12-14T10:00:00Z", "2026-12-14T10:02:00Z"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO releases (id, product_id, version, order_id, run_id, status, commit_sha, repo_url, notes, created_at, updated_at, switched_live_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "demo", "1.0.0", "order-new", "run-1", "superseded", "a" * 40, "https://github.com/example/demo", "Release 1.0.0", "2026-12-14T08:16:00Z", "2026-12-14T09:04:00Z", "2026-12-14T08:15:00Z"),
+                (2, "demo", "2.0.0", "order-accepted", "run-1", "active", "b" * 40, "https://github.com/example/demo", "Release 2.0.0", "2026-12-14T09:04:00Z", "2026-12-14T09:04:00Z", "2026-12-14T09:04:00Z"),
+                (3, "demo", "3.0.0", "order-unaccepted", "run-1", "candidate", "c" * 40, "https://github.com/example/demo", "Release 3.0.0 candidate", "2026-12-14T10:02:00Z", "2026-12-14T10:02:00Z", None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO stage_runs (run_id, product_id, order_id, stage, harness, model, issue_id, input_tokens, output_tokens, cost_usd, duration_ms, outcome, commit_sha, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("run-1", "demo", "order-new", "discover", "forge", "m", None, 1, 1, 0.02, 100, "succeeded", None, "{}", "2026-12-14T08:01:00Z"),
+                ("run-1", "demo", "order-accepted", "discover", "forge", "m", None, 10, 5, 0.01, 100, "succeeded", None, "{}", "2026-12-14T09:01:00Z"),
+                ("run-1", "demo", "order-accepted", "build", "forge", "m", "Issue: #2", 20, 10, 0.02, 200, "succeeded", "b" * 40, "{}", "2026-12-14T09:02:00Z"),
+                ("run-1", "demo", "order-accepted", "test", "forge", None, None, 0, 0, 0.03, 400, "failed", "b" * 40, '{"gate":"failed"}', "2026-12-14T09:03:00Z"),
+                ("run-1", "demo", "order-accepted", "test", "forge", None, None, 0, 0, 0.0, 150, "succeeded", "b" * 40, '{"gate":"passed"}', "2026-12-14T09:03:30Z"),
+                ("run-1", "demo", "order-accepted", "deploy", "forge", None, None, 0, 0, 0.0, 50, "succeeded", "b" * 40, "{}", "2026-12-14T09:04:00Z"),
+                ("run-1", "demo", "order-unaccepted", "build", "forge", "m", "Issue: #3", 30, 15, 0.04, 700, "failed", "c" * 40, '{"gate":"failed"}', "2026-12-14T10:01:00Z"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("run-1", "demo", "order-new", "build", "m", 5, 2, 0.01, 100, "succeeded", "2026-12-14T08:02:00Z"),
+                ("run-1", "demo", "order-accepted", "discover", "m", 10, 5, 0.015, 100, "succeeded", "2026-12-14T09:01:00Z"),
+                ("run-1", "demo", "order-accepted", "build", "m", 20, 10, 0.025, 300, "failed", "2026-12-14T09:02:00Z"),
+                ("run-1", "demo", "order-unaccepted", "discover", "m", 10, 5, 0.01, 100, "succeeded", "2026-12-14T10:00:30Z"),
+                ("run-1", "demo", "order-unaccepted", "build", "m", 30, 15, 0.05, 500, "failed", "2026-12-14T10:01:00Z"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def test_export_accounting_unaccepted_change_excluded_and_failed_attempts_included(tmp_path):
+    workdir = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    _seed_change_accounting_workspace(workdir)
+
+    summary = await export_artifacts(workdir, out_dir)
+
+    accounting = json.loads((out_dir / "accounting.json").read_text(encoding="utf-8"))
+    changes = accounting["changes"]
+    assert changes["accepted_orders"] == ["order-accepted"]
+    assert changes["unaccepted_orders"] == ["order-unaccepted"]
+    rows = {row["order_id"]: row for row in changes["orders"]}
+    accepted = rows["order-accepted"]
+    assert accepted["accepted"] is True
+    assert "2.0.0:switched_live_at" in accepted["live_evidence"]
+    assert accepted["stage_runs"] == 5
+    assert accepted["failed_stage_runs"] == 1
+    assert accepted["stage_duration_ms"] == 900
+    assert accepted["stage_known_cost_usd"] == "0.060000"
+    assert accepted["model_calls"] == 2
+    assert accepted["failed_model_calls"] == 1
+    assert accepted["model_known_cost_usd"] == "0.040000"
+    unaccepted = rows["order-unaccepted"]
+    assert unaccepted["accepted"] is False
+    assert unaccepted["live_evidence"] == []
+    assert unaccepted["release_statuses"] == ["candidate"]
+    assert unaccepted["stage_runs"] == 1
+    assert unaccepted["failed_stage_runs"] == 1
+    assert unaccepted["stage_duration_ms"] == 700
+    assert unaccepted["stage_known_cost_usd"] == "0.040000"
+    assert unaccepted["model_calls"] == 2
+    assert unaccepted["failed_model_calls"] == 1
+    assert unaccepted["model_known_cost_usd"] == "0.060000"
+    assert changes["accepted"]["count"] == 1
+    assert changes["accepted"]["stage_known_cost_usd"] == "0.060000"
+    assert changes["accepted"]["model_known_cost_usd"] == "0.040000"
+    assert changes["unaccepted"]["count"] == 1
+    assert changes["unaccepted"]["stage_known_cost_usd"] == "0.040000"
+    assert changes["unaccepted"]["model_known_cost_usd"] == "0.060000"
+    assert changes["all_attempts"]["count"] == 2
+    assert changes["all_attempts"]["stage_runs"] == 6
+    assert changes["all_attempts"]["failed_stage_runs"] == 2
+    assert changes["all_attempts"]["stage_duration_ms"] == 1600
+    assert changes["all_attempts"]["stage_known_cost_usd"] == "0.100000"
+    assert changes["all_attempts"]["model_known_cost_usd"] == "0.100000"
+    assert summary["accounting"]["changes"]["accepted_orders"] == ["order-accepted"]
+
+    results_md = (out_dir / "RESULTS.md").read_text(encoding="utf-8")
+    unaccepted_line = next(line for line in results_md.splitlines() if line.startswith("| order-unaccepted |"))
+    assert "| no |  | 1 | 1 | 700 | 30 | 15 | 0.040000 | 0 | 2 | 1 | 0.060000 | 0 | 3.0.0 | candidate | " + "c" * 40 in unaccepted_line
+    accepted_totals = next(line for line in results_md.splitlines() if line.startswith("| **Accepted totals**"))
+    assert "| **Accepted totals** (1 accepted changes) |" in accepted_totals
+    assert "| 5 | 1 | 900 | 30 | 15 | 0.060000 | 0 | 2 | 1 | 0.040000 | 0 |" in accepted_totals
+    all_totals = next(line for line in results_md.splitlines() if line.startswith("| **All change attempts totals**"))
+    assert "| **All change attempts totals** (2 attempts) |" in all_totals
+    assert "| 6 | 2 | 1600 | 60 | 30 | 0.100000 | 0 | 4 | 2 | 0.100000 | 0 |" in all_totals
+
+    orders_rows = _read_jsonl(out_dir / "ledger" / "orders.jsonl")
+    releases_rows = _read_jsonl(out_dir / "ledger" / "releases.jsonl")
+    products_rows = _read_jsonl(out_dir / "ledger" / "products.jsonl")
+    stage_ledger = _read_jsonl(out_dir / "ledger" / "stage_runs.jsonl")
+    model_ledger = _read_jsonl(out_dir / "ledger" / "model_calls.jsonl")
+    assert "do-not-export" not in json.dumps(orders_rows)
+    releases_by_order = {row["order_id"]: row for row in releases_rows}
+    products_by_id = {row["product_id"]: row for row in products_rows}
+    recomputed: dict[str, dict] = {}
+    for order in orders_rows:
+        if order["kind"] != "change":
+            continue
+        release = releases_by_order.get(order["order_id"])
+        evidence = []
+        if release is not None:
+            if release.get("switched_live_at"):
+                evidence.append("switched")
+            if release.get("status") in {"active", "superseded"}:
+                evidence.append("status")
+            product = products_by_id.get(order["product_id"])
+            if product and product.get("active_version") == release.get("version"):
+                evidence.append("product")
+            if order.get("state") == "live" and order.get("release_version") == release.get("version"):
+                evidence.append("order")
+        order_stages = [row for row in stage_ledger if row.get("order_id") == order["order_id"]]
+        order_models = [row for row in model_ledger if row.get("order_id") == order["order_id"]]
+        recomputed[order["order_id"]] = {
+            "accepted": bool(evidence),
+            "stage_runs": len(order_stages),
+            "failed_stage_runs": sum(1 for row in order_stages if str(row.get("outcome") or "").startswith("failed")),
+            "stage_duration_ms": sum(row.get("duration_ms") or 0 for row in order_stages),
+            "stage_known_cost": f"{sum((Decimal(str(row['cost_usd'])) for row in order_stages if row.get('cost_usd') is not None), Decimal('0')):.6f}",
+            "model_calls": len(order_models),
+            "failed_model_calls": sum(1 for row in order_models if str(row.get("outcome") or "").startswith("failed")),
+            "model_known_cost": f"{sum((Decimal(str(row['cost_usd'])) for row in order_models if row.get('cost_usd') is not None), Decimal('0')):.6f}",
+        }
+    for order_id, row in rows.items():
+        assert recomputed[order_id]["accepted"] is row["accepted"]
+        assert recomputed[order_id]["stage_runs"] == row["stage_runs"]
+        assert recomputed[order_id]["failed_stage_runs"] == row["failed_stage_runs"]
+        assert recomputed[order_id]["stage_duration_ms"] == row["stage_duration_ms"]
+        assert recomputed[order_id]["stage_known_cost"] == row["stage_known_cost_usd"]
+        assert recomputed[order_id]["model_calls"] == row["model_calls"]
+        assert recomputed[order_id]["failed_model_calls"] == row["failed_model_calls"]
+        assert recomputed[order_id]["model_known_cost"] == row["model_known_cost_usd"]
+
+
+def _seed_live_accounting_workspace(workdir: Path) -> None:
+    workdir.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(workdir / "harness.db")
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute("ALTER TABLE model_calls ADD COLUMN provider TEXT")
+        conn.execute("ALTER TABLE model_calls ADD COLUMN request_id TEXT")
+        conn.execute("ALTER TABLE model_calls ADD COLUMN pricing_status TEXT")
+        conn.execute(
+            "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("run-1", "closed", 5.0, "2026-12-17T08:00:00Z", "2026-12-17T12:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO products (product_id, run_id, origin_order_id, client_name, active_release_id, active_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("harbor-clinic", "run-1", "order-1", "Harbor Clinic", 1, "1.0.0", "2026-12-17T08:00:00Z", "2026-12-17T08:15:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO orders (order_id, run_id, kind, product_id, client_name, request_text, world_json, model_gateway_json, virtual_now, state, stage, note, release_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("order-1", "run-1", "new_product", "harbor-clinic", "Harbor Clinic", "Build", "{}", "{}", "2026-12-17T08:00:00Z", "live", "live", "live", '{"version":"1.0.0"}', "2026-12-17T08:00:00Z", "2026-12-17T08:15:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO releases (id, product_id, version, order_id, run_id, status, commit_sha, repo_url, notes, created_at, updated_at, switched_live_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (1, "harbor-clinic", "1.0.0", "order-1", "run-1", "active", "d" * 40, "https://github.com/example/harbor-clinic", "Release 1.0.0", "2026-12-17T08:16:00Z", "2026-12-17T08:16:00Z", "2026-12-17T08:15:00Z"),
+        )
+        conn.executemany(
+            "INSERT INTO deliveries (request_id, product_id, run_id, order_id, kind, virtual_now, payload_json, status, served_by_version, summary, response_json, received_at, completed_at, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("req-1", "harbor-clinic", "run-1", "order-1", "appointment.requested", "2026-12-17T09:00:00Z", "{}", "handled", "1.0.0", "ok", "{}", "2026-12-17T09:00:00Z", "2026-12-17T09:00:00.100Z", 100),
+                ("req-2", "harbor-clinic", "run-1", "order-1", "appointment.requested", "2026-12-17T09:01:00Z", "{}", "handled", "1.0.0", "ok", "{}", "2026-12-17T09:01:00Z", "2026-12-17T09:01:00.200Z", 200),
+                ("req-3", "harbor-clinic", "run-1", "order-1", "appointment.requested", "2026-12-17T09:02:00Z", "{}", "deferred", "1.0.0", "wait", "{}", "2026-12-17T09:02:00Z", "2026-12-17T09:02:00.300Z", 300),
+                ("req-incomplete", "harbor-clinic", "run-1", "order-1", "appointment.requested", "2026-12-17T09:03:00Z", "{}", None, None, None, None, "2026-12-17T09:03:00Z", None, None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at, provider, request_id, pricing_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("run-1", "harbor-clinic", "order-1", "discover", "gpt-4o-mini", 100, 50, 0.10, 500, "succeeded", "2026-12-17T08:05:00Z", "openai", "build-call-1", "priced"),
+                ("run-1", "harbor-clinic", "order-1", "deliver", "gpt-4o-mini", 20, 10, 0.02, 100, "succeeded", "2026-12-17T09:00:00Z", "openai", "req-1", "priced"),
+                ("run-1", "harbor-clinic", "order-1", "deliver", "claude-sonnet", 10, 5, 0.01, 300, "succeeded", "2026-12-17T09:00:05Z", "anthropic", "req-1", "priced"),
+                ("run-1", "harbor-clinic", "order-1", "deliver", "gpt-4o-mini", 0, 0, None, 50, "failed", "2026-12-17T09:01:00Z", "openai", "req-2", "unknown"),
+                ("run-1", "harbor-clinic", "order-1", "deliver", "gpt-4o-mini", 15, 8, 0.0, 20, "succeeded", "2026-12-17T09:02:00Z", "openai", "req-3", "priced"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def test_export_live_cost_unknown_pricing_new_columns_and_recompute(tmp_path):
+    workdir = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    _seed_live_accounting_workspace(workdir)
+
+    summary = await export_artifacts(workdir, out_dir)
+
+    accounting = json.loads((out_dir / "accounting.json").read_text(encoding="utf-8"))
+    live = accounting["live"]
+    run = live["by_run"]["run-1"]
+    assert run["unique_served_requests"] == 3
+    assert run["duplicate_delivery_rows_ignored"] == 0
+    assert run["handled"] == 2
+    assert run["deferred"] == 1
+    assert run["live_model_calls"] == 4
+    assert run["live_known_cost_usd"] == "0.030000"
+    assert run["live_unknown_cost_calls"] == 1
+    assert run["live_known_cost_per_unique_served_request_usd"] == "0.010000"
+    assert run["fully_allocated_model_calls"] == 5
+    assert run["fully_allocated_known_cost_usd"] == "0.130000"
+    assert run["fully_allocated_unknown_cost_calls"] == 1
+    assert run["fully_allocated_known_cost_per_unique_served_request_usd"] == "0.043333"
+    assert run["avg_delivery_latency_ms"] == "200.0"
+    assert run["max_delivery_latency_ms"] == 300
+    assert run["avg_live_model_latency_ms"] == "117.5"
+    totals = live["totals"]
+    assert totals["unique_served_requests"] == 3
+    assert totals["live_known_cost_usd"] == "0.030000"
+    assert totals["live_unknown_cost_calls"] == 1
+    assert totals["live_known_cost_per_unique_served_request_usd"] == "0.010000"
+    assert totals["fully_allocated_known_cost_usd"] == "0.130000"
+    assert totals["fully_allocated_known_cost_per_unique_served_request_usd"] == "0.043333"
+
+    model_ledger = _read_jsonl(out_dir / "ledger" / "model_calls.jsonl")
+    records = {(row["request_id"], row["stage"], row["provider"]) for row in model_ledger}
+    assert ("build-call-1", "discover", "openai") in records
+    assert ("req-1", "deliver", "anthropic") in records
+    unknown_record = next(row for row in model_ledger if row["request_id"] == "req-2")
+    assert unknown_record["cost_usd"] is None
+    assert unknown_record["pricing_status"] == "unknown"
+    zero_record = next(row for row in model_ledger if row["request_id"] == "req-3")
+    assert zero_record["cost_usd"] == 0.0
+    assert zero_record["pricing_status"] == "priced"
+    assert model_ledger[0]["provider"] == "openai"
+
+    deliveries_ledger = _read_jsonl(out_dir / "deliveries" / "all_deliveries.jsonl")
+    served_rows, duplicate_rows = _unique_served_deliveries(deliveries_ledger)
+    assert len(served_rows) == 3
+    assert duplicate_rows == 0
+    live_calls = [row for row in model_ledger if row.get("stage") in {"deliver", "delivery", "live", "serve", "serving"}]
+    known = sum((Decimal(str(row["cost_usd"])) for row in live_calls if row.get("cost_usd") is not None and str(row.get("pricing_status") or "").lower() != "unknown"), Decimal("0"))
+    unknown_count = sum(1 for row in live_calls if row.get("cost_usd") is None or str(row.get("pricing_status") or "").lower() == "unknown")
+    all_known = sum((Decimal(str(row["cost_usd"])) for row in model_ledger if row.get("cost_usd") is not None and str(row.get("pricing_status") or "").lower() != "unknown"), Decimal("0"))
+    assert f"{known:.6f}" == totals["live_known_cost_usd"]
+    assert unknown_count == totals["live_unknown_cost_calls"]
+    assert f"{known / Decimal(len(served_rows)):.6f}" == totals["live_known_cost_per_unique_served_request_usd"]
+    assert f"{all_known:.6f}" == totals["fully_allocated_known_cost_usd"]
+    assert f"{all_known / Decimal(len(served_rows)):.6f}" == totals["fully_allocated_known_cost_per_unique_served_request_usd"]
+    durations = [row["duration_ms"] for row in served_rows if row.get("duration_ms") is not None]
+    assert f"{Decimal(sum(durations)) / Decimal(len(durations)):.1f}" == totals["avg_delivery_latency_ms"]
+    assert max(durations) == totals["max_delivery_latency_ms"]
+    assert summary["accounting"]["live"]["totals"]["live_known_cost_usd"] == "0.030000"
+
+    duplicate_modelled = [
+        {"request_id": "req-1", "status": "handled", "duration_ms": 100, "received_at": "2026-12-17T09:00:00Z"},
+        {"request_id": "req-1", "status": "handled", "duration_ms": 999, "received_at": "2026-12-17T09:00:01Z"},
+        {"request_id": "req-2", "status": "deferred", "duration_ms": 200, "received_at": "2026-12-17T09:01:00Z"},
+        {"request_id": "req-3", "status": None, "duration_ms": 50, "received_at": "2026-12-17T09:02:00Z"},
+    ]
+    unique_served, duplicates = _unique_served_deliveries(duplicate_modelled)
+    assert [row["request_id"] for row in unique_served] == ["req-1", "req-2"]
+    assert duplicates == 1
+    deduped_live = _live_accounting(
+        duplicate_modelled,
+        [
+            {"run_id": "run-1", "product_id": "p", "stage": "deliver", "request_id": "req-1", "cost_usd": 0.03, "pricing_status": "priced", "latency_ms": 100},
+            {"run_id": "run-1", "product_id": "p", "stage": "deliver", "request_id": "req-2", "cost_usd": 0.01, "pricing_status": "priced", "latency_ms": 50},
+        ],
+    )
+    assert deduped_live["totals"]["unique_served_requests"] == 2
+    assert deduped_live["totals"]["live_known_cost_usd"] == "0.040000"
+    assert deduped_live["totals"]["live_known_cost_per_unique_served_request_usd"] == "0.020000"
+
+    results_md = (out_dir / "RESULTS.md").read_text(encoding="utf-8")
+    live_section = results_md.split("## Live cost and time per unique served delivery")[1].split("## Model calls and cost")[0]
+    assert "| run-1 | harbor-clinic | 3 | 0 | 2 | 1 | 0 | 4 | 0.030000 | 1 | 0.010000 | 5 | 0.130000 | 1 | 0.043333 | 200.0 | 300 | 117.5 |" in live_section
+    assert "Total model calls: 5; input tokens: 145; output tokens: 73; known cost USD: 0.130000; unknown cost calls: 1; avg latency ms: 194.0." in results_md
+    claims_md = (out_dir / "CLAIMS.md").read_text(encoding="utf-8")
+    assert "unknown-priced rows are counted separately and excluded from known cost totals" in claims_md
+    assert "1 model_calls rows have unknown pricing" in claims_md
+    assert "never as zero" in claims_md
+
+
+async def test_export_discloses_behavioral_coverage_and_deterministic_scope(tmp_path):
+    workdir = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    workdir.mkdir(parents=True)
+    conn = sqlite3.connect(workdir / "harness.db")
+    try:
+        conn.executescript(SCHEMA)
+        conn.executemany(
+            "INSERT INTO checks (product_id, version, run_id, order_id, rule_id, check_name, outcome, details_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("harbor-clinic", "1.0.0", "run-1", "order-1", None, "behavioral_checks", "passed", json.dumps({"candidate_sha": "e" * 40, "covered_rule_ids": ["G1", "G2"], "uncovered_rules": [{"rule_id": "R1", "reason": "business_objective_not_directly_observable"}, {"rule_id": "R3", "reason": "runtime_retry_and_transient_failure_behavior"}]}), "2026-12-17T08:20:00Z"),
+                ("harbor-clinic", "1.0.0", "run-1", "order-1", "R1", "behavioral_rule_R1_uncovered", "skipped", json.dumps({"covered": False, "uncovered_reason": "business_objective_not_directly_observable"}), "2026-12-17T08:20:01Z"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    summary = await export_artifacts(workdir, out_dir)
+
+    gaps_text = "\n".join(summary["known_gaps"])
+    assert "Deterministic checks in checks/checks.jsonl cover mold/examiner contracts" in gaps_text
+    assert "Behavioral checks do not cover rule(s):" in gaps_text
+    assert "harbor-clinic 1.0.0 R1 (business_objective_not_directly_observable)" in gaps_text
+    assert "harbor-clinic 1.0.0 R3 (runtime_retry_and_transient_failure_behavior)" in gaps_text
+    claims_md = (out_dir / "CLAIMS.md").read_text(encoding="utf-8")
+    assert "Deterministic checks cover 2 rule id(s) with behavioral probes and disclose 2 uncovered rule id(s)" in claims_md
+    assert "do not prove live-world outcome equivalence" in claims_md
