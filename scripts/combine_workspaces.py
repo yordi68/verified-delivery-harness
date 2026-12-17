@@ -611,10 +611,19 @@ def _build_database(metas: list[dict[str, Any]], out_db: Path) -> dict[str, Any]
                 "combined harness.db failed integrity_check: " + "; ".join(integrity_messages)
             )
         counts: dict[str, int] = {}
+        present_tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
         for table in TABLES:
-            counts[table] = int(
-                conn.execute(f"SELECT COUNT(*) FROM {_quote_ident(table)}").fetchone()[0]
-            )
+            if table in present_tables:
+                counts[table] = int(
+                    conn.execute(f"SELECT COUNT(*) FROM {_quote_ident(table)}").fetchone()[0]
+                )
+            else:
+                counts[table] = 0
             table_stats[table]["rows"] = counts[table]
             expected = table_stats[table]["expected_unique_rows"]
             if counts[table] != expected:

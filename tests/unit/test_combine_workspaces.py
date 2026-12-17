@@ -1357,3 +1357,35 @@ def test_combine_cli_refuses_nonempty_output_without_overwrite(tmp_path, capsys)
     assert summary["counts"]["runs"] == 1
     assert not sentinel.exists()
     assert (out / "harness.db").is_file()
+
+
+def test_combine_handles_legacy_schema_without_new_reservation_table(tmp_path):
+    sources = []
+    for name in ("old-a", "old-b"):
+        workdir = tmp_path / name
+        conn = _new_db(workdir)
+        try:
+            conn.execute("DROP TABLE model_budget_reservations")
+            _insert_rows(
+                conn,
+                "runs",
+                [
+                    {
+                        "run_id": "run-1",
+                        "status": "open",
+                        "budget_usd": None,
+                        "created_at": "2026-12-14T08:00:00.000+00:00",
+                        "updated_at": "2026-12-14T08:00:00.000+00:00",
+                    }
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        sources.append(workdir)
+    out = tmp_path / "combined"
+    solver = combine_workspaces(sources, out)
+    assert solver["validation"]["integrity_check"] == "ok"
+    assert solver["validation"]["table_counts_match"] is True
+    assert solver["counts"]["runs"] == 1
+    assert solver["counts"]["model_budget_reservations"] == 0
