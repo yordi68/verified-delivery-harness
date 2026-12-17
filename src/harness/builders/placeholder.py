@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from harness.builders.github_app import GitHubAppError, resolve_github_token
 from harness.builders.git_remote import (
     GitRemoteError,
     default_public_repo_url,
@@ -65,9 +66,15 @@ class PlaceholderBuilder:
         self.settings = settings
         self.db = db
         self.codegen_gateway = codegen_gateway
+        self._build_github_token: str | None = None
+        self._build_installation_info: dict[str, Any] | None = None
+        self._build_installation_resolved = False
 
     async def build(self, order: dict[str, Any], active_release: dict[str, Any] | None) -> dict[str, Any]:
         """Create (or reuse) a candidate release for this order."""
+        self._build_github_token = None
+        self._build_installation_info = None
+        self._build_installation_resolved = False
         existing = await self.db.get_candidate_release_for_order(order["order_id"])
         if existing is not None:
             metadata = await self._load_metadata(existing["product_id"], existing["version"])
@@ -398,12 +405,6 @@ class PlaceholderBuilder:
         order_id = str(order["order_id"])
         marker = self._order_marker(order_id)
         existing = await self._find_issue(product_id, marker)
-        token = (
-            self.settings.git_token.get_secret_value()
-            if self.settings.git_token is not None
-            else None
-        )
-        token_text = token.strip() if isinstance(token, str) and token.strip() else None
         if existing is not None and str(existing.get("url") or "").strip():
             return existing, False
         subject = f"{product_id}: {order.get('kind') or 'order'} {order_id}"
@@ -419,7 +420,7 @@ class PlaceholderBuilder:
         )
         repo_ensured = False
         github_info: dict[str, Any] | None = None
-        if self._git_remote_configured() and token_text and self.settings.git_auto_create:
+        if self._git_remote_configured() and self.settings.git_auto_create:
             remote = str(self.settings.git_remote or "").strip()
             try:
                 resolved = resolve_remote_target(
@@ -435,23 +436,43 @@ class PlaceholderBuilder:
                 and resolved.owner
                 and resolved.repo
             ):
-                if self.settings.git_auto_create:
+                token_text, github_app, metadata = self._resolve_github_remote_auth(
+                    resolved
+                )
+                if token_text:
+                    self._validate_installation_owner(resolved, metadata)
+                    account_type = (
+                        str(metadata.get("account_type") or "") or None
+                        if metadata
+                        else None
+                    )
                     try:
-                        ensure_github_repository(resolved.owner, resolved.repo, token_text)
+                        if github_app:
+                            ensure_github_repository(
+                                resolved.owner,
+                                resolved.repo,
+                                token_text,
+                                account_type=account_type,
+                                github_app=True,
+                            )
+                        else:
+                            ensure_github_repository(
+                                resolved.owner, resolved.repo, token_text
+                            )
                     except GitRemoteError as exc:
                         raise BuilderError(redact_text(str(exc))[:500]) from None
                     repo_ensured = True
-                try:
-                    github_info = find_or_create_github_issue(
-                        resolved.owner,
-                        resolved.repo,
-                        token_text,
-                        title=subject,
-                        body=body,
-                        marker=marker,
-                    )
-                except GitRemoteError as exc:
-                    raise BuilderError(redact_text(str(exc))[:500]) from None
+                    try:
+                        github_info = find_or_create_github_issue(
+                            resolved.owner,
+                            resolved.repo,
+                            token_text,
+                            title=subject,
+                            body=body,
+                            marker=marker,
+                        )
+                    except GitRemoteError as exc:
+                        raise BuilderError(redact_text(str(exc))[:500]) from None
         if github_info is not None:
             ref = str(github_info["ref"])
             number = int(github_info["number"])
@@ -807,6 +828,73 @@ class PlaceholderBuilder:
         remote = self.settings.git_remote
         return isinstance(remote, str) and bool(remote.strip())
 
+    def _explicit_git_token(self) -> str | None:
+        token = self.settings.git_token
+        if token is None:
+            return None
+        value = token.get_secret_value() if hasattr(token, "get_secret_value") else str(token)
+        stripped = value.strip() if isinstance(value, str) else ""
+        return stripped or None
+
+    def _resolve_github_remote_auth(
+        self, resolved: Any
+    ) -> tuple[str | None, bool, dict[str, Any] | None]:
+        explicit = self._explicit_git_token()
+        if explicit:
+            return explicit, False, None
+        if (
+            resolved is None
+            or getattr(resolved, "kind", "") != "https"
+            or getattr(resolved, "hostname", "") != "github.com"
+        ):
+            return None, False, None
+        token_value = self._build_github_token
+        if token_value is None:
+            try:
+                token_value = resolve_github_token(self.settings)
+            except GitHubAppError as exc:
+                raise BuilderError(redact_text(str(exc))[:500]) from None
+            if token_value:
+                self._build_github_token = token_value
+        if not token_value:
+            return None, False, None
+        token_text = str(token_value)
+        auth = getattr(token_value, "auth", None)
+        github_app = bool(
+            getattr(token_value, "source", "") == "app"
+            or auth is not None
+            or getattr(self.settings, "github_app_configured", False)
+        )
+        if self._build_installation_resolved:
+            metadata = self._build_installation_info
+        else:
+            metadata = getattr(token_value, "installation", None)
+            if auth is not None and not (
+                isinstance(metadata, dict)
+                and (metadata.get("account_login") or metadata.get("account_type"))
+            ):
+                try:
+                    metadata = auth.installation_info()
+                except Exception:
+                    metadata = None
+            self._build_installation_info = metadata if isinstance(metadata, dict) else None
+            self._build_installation_resolved = True
+            metadata = self._build_installation_info
+        return token_text, github_app, metadata
+
+    def _validate_installation_owner(
+        self, resolved: Any, metadata: dict[str, Any] | None
+    ) -> None:
+        owner = getattr(resolved, "owner", None)
+        if not owner or not metadata:
+            return
+        login = str(metadata.get("account_login") or "").strip()
+        if login and login.lower() != str(owner).strip().lower():
+            raise BuilderError(
+                f"configured git remote owner '{owner}' does not match GitHub App "
+                f"installation account '{login}'"
+            )
+
     def _publish_product_repo(
         self,
         repo_path: Path,
@@ -820,20 +908,46 @@ class PlaceholderBuilder:
             assert resolved is not None
             return resolved
         remote = str(self.settings.git_remote or "").strip()
-        token = (
-            self.settings.git_token.get_secret_value()
-            if self.settings.git_token is not None
-            else None
-        )
         try:
-            public_url = push_product_repo(
-                repo_path,
-                product_id,
+            resolved_remote = resolve_remote_target(
                 remote,
-                token=token,
-                auto_create=self.settings.git_auto_create and not repo_ensured,
+                product_id,
                 fallback_repo_url=self.settings.repo_url,
             )
+        except GitRemoteError as exc:
+            safe_message = redact_text(str(exc))
+            logger.error(
+                "product_repo_publish_failed",
+                extra={"product_id": product_id, "error": safe_message[:300]},
+            )
+            raise BuilderError(safe_message) from None
+        token, github_app, metadata = self._resolve_github_remote_auth(resolved_remote)
+        if github_app and token:
+            self._validate_installation_owner(resolved_remote, metadata)
+        account_type = (
+            str(metadata.get("account_type") or "") or None if metadata else None
+        )
+        try:
+            if github_app:
+                public_url = push_product_repo(
+                    repo_path,
+                    product_id,
+                    remote,
+                    token=token,
+                    auto_create=self.settings.git_auto_create and not repo_ensured,
+                    fallback_repo_url=self.settings.repo_url,
+                    account_type=account_type,
+                    github_app=True,
+                )
+            else:
+                public_url = push_product_repo(
+                    repo_path,
+                    product_id,
+                    remote,
+                    token=token,
+                    auto_create=self.settings.git_auto_create and not repo_ensured,
+                    fallback_repo_url=self.settings.repo_url,
+                )
         except GitRemoteError as exc:
             safe_message = redact_text(str(exc))
             logger.error(

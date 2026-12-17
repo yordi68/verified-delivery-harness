@@ -88,6 +88,39 @@ class Settings(BaseSettings):
     git_remote: str | None = Field(default=None, validation_alias="SIMHOURS_GIT_REMOTE")
     git_token: SecretStr | None = Field(default=None, validation_alias="SIMHOURS_GIT_TOKEN")
     git_auto_create: bool = Field(default=True, validation_alias="SIMHOURS_GIT_AUTO_CREATE")
+    github_app_id: str | None = Field(default=None, validation_alias="SIMHOURS_GITHUB_APP_ID")
+    github_app_installation_id: str | None = Field(
+        default=None, validation_alias="SIMHOURS_GITHUB_APP_INSTALLATION_ID"
+    )
+    github_app_private_key_b64: SecretStr | None = Field(
+        default=None, validation_alias="SIMHOURS_GITHUB_APP_PRIVATE_KEY_B64"
+    )
+    github_app_private_key: SecretStr | None = Field(
+        default=None, validation_alias="SIMHOURS_GITHUB_APP_PRIVATE_KEY"
+    )
+    github_app_private_key_path: str | None = Field(
+        default=None, validation_alias="SIMHOURS_GITHUB_APP_PRIVATE_KEY_PATH"
+    )
+
+    @property
+    def github_app_configured(self) -> bool:
+        if not (self.github_app_id or "").strip():
+            return False
+        for field in (
+            self.github_app_private_key_b64,
+            self.github_app_private_key,
+            self.github_app_private_key_path,
+        ):
+            if field is None:
+                continue
+            value = (
+                field.get_secret_value()
+                if isinstance(field, SecretStr)
+                else str(field)
+            )
+            if value and value.strip():
+                return True
+        return False
 
     @property
     def models_list(self) -> list[str]:

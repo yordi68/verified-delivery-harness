@@ -26,7 +26,8 @@ from typing import Any
 
 import httpx
 
-from harness.builders.git_remote import verify_remote_commit_exists
+from harness.builders.github_app import GitHubAppError, resolve_github_token
+from harness.builders.git_remote import resolve_remote_target, verify_remote_commit_exists
 from harness.config import Settings
 from harness.storage.database import Database
 
@@ -277,6 +278,11 @@ class DeploymentManager:
             "HARNESS_GIT_TOKEN",
             "GITHUB_TOKEN",
             "GH_TOKEN",
+            "SIMHOURS_GITHUB_APP_ID",
+            "SIMHOURS_GITHUB_APP_INSTALLATION_ID",
+            "SIMHOURS_GITHUB_APP_PRIVATE_KEY",
+            "SIMHOURS_GITHUB_APP_PRIVATE_KEY_B64",
+            "SIMHOURS_GITHUB_APP_PRIVATE_KEY_PATH",
         ):
             env.pop(secret_key, None)
         env.update(
@@ -343,6 +349,26 @@ class DeploymentManager:
             if self.settings.git_token is not None
             else None
         )
+        if isinstance(token, str):
+            token = token.strip() or None
+        if not token:
+            try:
+                resolved_remote = resolve_remote_target(
+                    remote,
+                    product_id,
+                    fallback_repo_url=self.settings.repo_url,
+                )
+            except Exception:
+                resolved_remote = None
+            if (
+                resolved_remote is not None
+                and resolved_remote.kind == "https"
+                and resolved_remote.hostname == "github.com"
+            ):
+                try:
+                    token = resolve_github_token(self.settings)
+                except GitHubAppError:
+                    token = None
         repo_path = self._product_repo(product_id)
 
         def _check() -> bool:

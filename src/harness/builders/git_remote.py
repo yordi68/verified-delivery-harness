@@ -361,7 +361,14 @@ def _response_message(response: Any) -> str:
     return ""
 
 
-def ensure_github_repository(owner: str, repo: str, token: str) -> None:
+def ensure_github_repository(
+    owner: str,
+    repo: str,
+    token: str,
+    *,
+    account_type: str | None = None,
+    github_app: bool = False,
+) -> None:
     """Ensure a public GitHub repository exists, creating it if missing.
 
     A 422 response is treated as idempotent success (the repository already
@@ -370,6 +377,9 @@ def ensure_github_repository(owner: str, repo: str, token: str) -> None:
     secrets = [token, quote(token, safe=""), quote_plus(token)]
     owner_q = quote(owner, safe="")
     repo_q = quote(repo, safe="")
+    normalized_account_type = str(account_type or "").strip().lower()
+    is_personal_account = normalized_account_type == "user"
+    is_organization_account = normalized_account_type == "organization"
     try:
         check = _github_api_request(
             "GET",
@@ -385,30 +395,39 @@ def ensure_github_repository(owner: str, repo: str, token: str) -> None:
                 f"GitHub repository lookup for {owner}/{repo} failed with HTTP {status}{detail}"
             )
 
-        login: str | None = None
-        try:
-            user_response = _github_api_request("GET", f"{_GITHUB_API}/user", token=token)
-            if int(user_response.status_code) == 200:
-                user_payload = user_response.json()
-                if isinstance(user_payload, dict) and isinstance(user_payload.get("login"), str):
-                    login = user_payload["login"]
-        except GitRemoteError:
-            raise
-        except Exception:
-            login = None
+        if github_app and is_personal_account:
+            raise GitRemoteError(
+                f"GitHub Apps cannot create repositories on personal account '{owner}'; "
+                "install the GitHub App on an organization or create the repository manually"
+            )
 
-        if login and login.lower() == owner.lower():
-            endpoints = [
-                f"{_GITHUB_API}/user/repos",
-                f"{_GITHUB_API}/orgs/{owner_q}/repos",
-            ]
-        elif login:
+        if is_organization_account:
             endpoints = [f"{_GITHUB_API}/orgs/{owner_q}/repos"]
         else:
-            endpoints = [
-                f"{_GITHUB_API}/user/repos",
-                f"{_GITHUB_API}/orgs/{owner_q}/repos",
-            ]
+            login: str | None = None
+            try:
+                user_response = _github_api_request("GET", f"{_GITHUB_API}/user", token=token)
+                if int(user_response.status_code) == 200:
+                    user_payload = user_response.json()
+                    if isinstance(user_payload, dict) and isinstance(user_payload.get("login"), str):
+                        login = user_payload["login"]
+            except GitRemoteError:
+                raise
+            except Exception:
+                login = None
+
+            if login and login.lower() == owner.lower():
+                endpoints = [
+                    f"{_GITHUB_API}/user/repos",
+                    f"{_GITHUB_API}/orgs/{owner_q}/repos",
+                ]
+            elif login:
+                endpoints = [f"{_GITHUB_API}/orgs/{owner_q}/repos"]
+            else:
+                endpoints = [
+                    f"{_GITHUB_API}/user/repos",
+                    f"{_GITHUB_API}/orgs/{owner_q}/repos",
+                ]
 
         payload = {"name": repo, "private": False, "auto_init": False}
         last_status: int | None = None
@@ -422,8 +441,14 @@ def ensure_github_repository(owner: str, repo: str, token: str) -> None:
             last_detail = _response_message(created)
             if create_status not in (403, 404):
                 break
+        hint = (
+            "; GitHub Apps cannot create repositories on personal accounts, "
+            "so install the App on an organization or create the repository manually"
+            if github_app
+            else ""
+        )
         raise GitRemoteError(
-            f"GitHub repository creation for {owner}/{repo} failed with HTTP {last_status}{last_detail}"
+            f"GitHub repository creation for {owner}/{repo} failed with HTTP {last_status}{last_detail}{hint}"
         )
     except GitRemoteError as exc:
         safe = _redact(str(exc), secrets)
@@ -750,6 +775,8 @@ def push_product_repo(
     token: str | None = None,
     auto_create: bool = True,
     fallback_repo_url: str | None = None,
+    account_type: str | None = None,
+    github_app: bool = False,
 ) -> str:
     """Push ``HEAD`` to ``refs/heads/main`` on the resolved remote.
 
@@ -785,7 +812,16 @@ def push_product_repo(
             and resolved.owner
             and resolved.repo
         ):
-            ensure_github_repository(resolved.owner, resolved.repo, token_text)
+            if github_app or account_type:
+                ensure_github_repository(
+                    resolved.owner,
+                    resolved.repo,
+                    token_text,
+                    account_type=account_type,
+                    github_app=github_app,
+                )
+            else:
+                ensure_github_repository(resolved.owner, resolved.repo, token_text)
 
         push_target = resolved.push_target
         if token_text:
