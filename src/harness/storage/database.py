@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS issues (
     title TEXT,
     body TEXT,
     status TEXT NOT NULL DEFAULT 'open',
+    url TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -242,6 +243,10 @@ _MODEL_CALL_MIGRATIONS = (
     ("request_id", "TEXT"),
     ("provider", "TEXT"),
     ("pricing_status", "TEXT"),
+)
+
+_ISSUE_MIGRATIONS = (
+    ("url", "TEXT"),
 )
 
 
@@ -384,19 +389,30 @@ class Database:
         finally:
             await cursor.close()
         columns = {str(row["name"]) for row in rows}
-        if not columns:
-            return
-        for name, column_type in _MODEL_CALL_MIGRATIONS:
-            if name not in columns:
-                await self.conn.execute(
-                    f"ALTER TABLE model_calls ADD COLUMN {name} {column_type}"
-                )
+        if columns:
+            for name, column_type in _MODEL_CALL_MIGRATIONS:
+                if name not in columns:
+                    await self.conn.execute(
+                        f"ALTER TABLE model_calls ADD COLUMN {name} {column_type}"
+                    )
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_model_calls_run ON model_calls(run_id)"
         )
         await self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_model_calls_request ON model_calls(request_id)"
         )
+        cursor = await self.conn.execute("PRAGMA table_info(issues)")
+        try:
+            issue_rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        issue_columns = {str(row["name"]) for row in issue_rows}
+        if issue_columns:
+            for name, column_type in _ISSUE_MIGRATIONS:
+                if name not in issue_columns:
+                    await self.conn.execute(
+                        f"ALTER TABLE issues ADD COLUMN {name} {column_type}"
+                    )
 
     async def close(self) -> None:
         if self._conn is not None:

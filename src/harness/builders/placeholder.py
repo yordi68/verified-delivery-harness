@@ -71,18 +71,43 @@ class PlaceholderBuilder:
         existing = await self.db.get_candidate_release_for_order(order["order_id"])
         if existing is not None:
             metadata = await self._load_metadata(existing["product_id"], existing["version"])
-            if metadata:
-                return self._merge_metadata(existing, metadata)
             issue = await self._find_issue(order["product_id"], self._order_marker(order["order_id"]))
+            if metadata:
+                merged = dict(metadata)
+                if issue is None:
+                    issue_ref = str(merged.get("issue_ref") or "").strip()
+                    if issue_ref:
+                        issue = await self._find_issue(
+                            order["product_id"], None, issue_ref=issue_ref
+                        )
+                changed = False
+                if "issue_url" not in merged:
+                    merged["issue_url"] = ""
+                    changed = True
+                if issue is not None:
+                    issue_fields = self._issue_metadata_fields(issue)
+                    for key in ("issue_ref", "issue_number", "issue_url", "issue_file", "issue_title"):
+                        value = issue_fields.get(key)
+                        current = merged.get(key)
+                        if key == "issue_url":
+                            if value and current != value:
+                                merged[key] = value
+                                changed = True
+                        elif not current and value not in (None, ""):
+                            merged[key] = value
+                            changed = True
+                if changed:
+                    sidecar_payload = {
+                        key: value
+                        for key, value in merged.items()
+                        if key != "build_metadata_path"
+                    }
+                    await self._save_metadata(
+                        existing["product_id"], existing["version"], sidecar_payload
+                    )
+                return self._merge_metadata(existing, merged)
             if issue is not None:
-                return self._merge_metadata(
-                    existing,
-                    {
-                        "issue_ref": issue.get("ref"),
-                        "issue_number": issue.get("number"),
-                        "issue_file": f"issues/issue-{issue.get('number')}.md",
-                    },
-                )
+                return self._merge_metadata(existing, self._issue_metadata_fields(issue))
             return existing
 
         product_id = order["product_id"]
@@ -276,29 +301,62 @@ class PlaceholderBuilder:
             merged[key] = value
         return merged
 
-    async def _find_issue(self, product_id: str, marker: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _issue_metadata_fields(issue: dict[str, Any]) -> dict[str, Any]:
+        number = issue.get("number")
+        return {
+            "issue_ref": issue.get("ref"),
+            "issue_number": number,
+            "issue_url": issue.get("url") or "",
+            "issue_file": f"issues/issue-{number}.md" if number is not None else None,
+            "issue_title": issue.get("title") or "",
+        }
+
+    @staticmethod
+    def _issue_from_row(row: Any) -> dict[str, Any] | None:
+        ref = str(row["issue_ref"] or "").strip()
+        match = re.fullmatch(r"#(\d+)", ref)
+        if match is None:
+            return None
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        return {
+            "row_id": int(row["id"]),
+            "number": int(match.group(1)),
+            "ref": ref,
+            "title": str(row["title"] or ""),
+            "body": str(row["body"] or ""),
+            "url": str(row["url"] or "") if "url" in keys else "",
+        }
+
+    async def _find_issue(
+        self,
+        product_id: str,
+        marker: str | None = None,
+        issue_ref: str | None = None,
+    ) -> dict[str, Any] | None:
         try:
             rows = await self.db._fetchall(
                 "SELECT * FROM issues WHERE product_id = ? ORDER BY id ASC", (product_id,)
             )
         except Exception:
             return None
-        for row in rows:
-            body = str(row["body"] or "")
-            if marker not in body:
-                continue
-            ref = str(row["issue_ref"] or "").strip()
-            match = re.fullmatch(r"#(\d+)", ref)
-            if match is None:
-                continue
-            number = int(match.group(1))
-            return {
-                "number": number,
-                "ref": ref,
-                "title": str(row["title"] or ""),
-                "body": body,
-                "url": "",
-            }
+        marker_text = str(marker or "")
+        normalized_ref = str(issue_ref or "").strip()
+        if marker_text:
+            for row in rows:
+                body = str(row["body"] or "")
+                if marker_text not in body:
+                    continue
+                issue = self._issue_from_row(row)
+                if issue is not None:
+                    return issue
+        if normalized_ref:
+            for row in rows:
+                if str(row["issue_ref"] or "").strip() != normalized_ref:
+                    continue
+                issue = self._issue_from_row(row)
+                if issue is not None:
+                    return issue
         return None
 
     async def _persist_issue(
@@ -308,12 +366,27 @@ class PlaceholderBuilder:
         issue_ref: str | None,
         title: str,
         body: str,
+        url: str = "",
         status: str = "open",
     ) -> int:
         return await self.db._write(
-            "INSERT INTO issues (product_id, issue_ref, title, body, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (product_id, issue_ref, title, body, status, utcnow()),
+            "INSERT INTO issues (product_id, issue_ref, title, body, status, url, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (product_id, issue_ref, title, body, status, url or "", utcnow()),
+        )
+
+    async def _update_issue(
+        self,
+        row_id: int,
+        *,
+        issue_ref: str | None,
+        title: str,
+        body: str,
+        url: str = "",
+    ) -> None:
+        await self.db._write(
+            "UPDATE issues SET issue_ref = ?, title = ?, body = ?, url = ? WHERE id = ?",
+            (issue_ref, title, body, url or "", row_id),
         )
 
     async def _ensure_issue(
@@ -331,7 +404,7 @@ class PlaceholderBuilder:
             else None
         )
         token_text = token.strip() if isinstance(token, str) and token.strip() else None
-        if existing is not None:
+        if existing is not None and str(existing.get("url") or "").strip():
             return existing, False
         subject = f"{product_id}: {order.get('kind') or 'order'} {order_id}"
         request_text = redact_text(str(order.get("request_text") or ""))[:4000]
@@ -382,19 +455,37 @@ class PlaceholderBuilder:
         if github_info is not None:
             ref = str(github_info["ref"])
             number = int(github_info["number"])
-            await self._persist_issue(
-                product_id=product_id,
-                issue_ref=ref,
-                title=subject,
-                body=body,
-            )
+            url = str(github_info.get("url") or "")
+            target_row_id = existing.get("row_id") if existing is not None else None
+            if target_row_id is None:
+                by_ref = await self._find_issue(product_id, None, issue_ref=ref)
+                if by_ref is not None:
+                    target_row_id = by_ref.get("row_id")
+            if target_row_id is not None:
+                await self._update_issue(
+                    int(target_row_id),
+                    issue_ref=ref,
+                    title=subject,
+                    body=body,
+                    url=url,
+                )
+            else:
+                await self._persist_issue(
+                    product_id=product_id,
+                    issue_ref=ref,
+                    title=subject,
+                    body=body,
+                    url=url,
+                )
             return {
                 "number": number,
                 "ref": ref,
                 "title": subject,
                 "body": body,
-                "url": str(github_info.get("url") or ""),
+                "url": url,
             }, repo_ensured
+        if existing is not None:
+            return existing, False
         max_number = 0
         try:
             rows = await self.db._fetchall(
@@ -413,6 +504,7 @@ class PlaceholderBuilder:
             issue_ref=ref,
             title=subject,
             body=body,
+            url="",
         )
         return {
             "number": number,
