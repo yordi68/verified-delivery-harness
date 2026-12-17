@@ -903,3 +903,52 @@ async def test_export_discloses_behavioral_coverage_and_deterministic_scope(tmp_
     claims_md = (out_dir / "CLAIMS.md").read_text(encoding="utf-8")
     assert "Deterministic checks cover 2 rule id(s) with behavioral probes and disclose 2 uncovered rule id(s)" in claims_md
     assert "do not prove live-world outcome equivalence" in claims_md
+
+
+def test_live_accounting_includes_readiness_probe_cost():
+    deliveries = [
+        {
+            "request_id": "req-1",
+            "run_id": "run-1",
+            "product_id": "p",
+            "status": "handled",
+            "duration_ms": 10,
+        }
+    ]
+    calls = [
+        {
+            "run_id": "run-1",
+            "product_id": "p",
+            "stage": "deliver",
+            "request_id": "req-1",
+            "cost_usd": 0.01,
+            "pricing_status": "explicit",
+            "latency_ms": 5,
+        },
+        {
+            "run_id": "run-1",
+            "product_id": "p",
+            "stage": "readiness",
+            "request_id": "readiness-probe",
+            "cost_usd": 0.005,
+            "pricing_status": "explicit",
+            "latency_ms": 2,
+        },
+    ]
+    live = _live_accounting(deliveries, calls)
+    assert live["totals"]["live_known_cost_usd"] == "0.015000"
+    assert live["totals"]["live_model_calls"] == 2
+
+
+async def test_export_redacts_secrets_from_raw_jsonl_copies(tmp_path):
+    workdir = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    raw_dir = workdir / "ledger" / "run-1"
+    raw_dir.mkdir(parents=True)
+    (raw_dir / "stages.jsonl").write_text(
+        json.dumps({"stage": "build", "api_key": "sk-raw-secret-value-12345"}) + "\n",
+        encoding="utf-8",
+    )
+    await export_artifacts(workdir, out_dir)
+    raw_text = (out_dir / "ledger" / "raw" / "run-1" / "stages.jsonl").read_text(encoding="utf-8")
+    assert "sk-raw-secret-value-12345" not in raw_text
