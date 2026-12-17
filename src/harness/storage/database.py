@@ -9,8 +9,13 @@ lets an external process inspect the database safely.
 from __future__ import annotations
 
 import asyncio
+import argparse
 import json
+import math
+import os
 import re
+import sqlite3
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -195,13 +200,30 @@ CREATE TABLE IF NOT EXISTS model_calls (
     product_id TEXT,
     order_id TEXT,
     stage TEXT,
+    request_id TEXT,
     model TEXT,
+    provider TEXT,
     input_tokens INTEGER,
     output_tokens INTEGER,
     cost_usd REAL,
+    pricing_status TEXT,
     latency_ms INTEGER,
     outcome TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_budget_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    run_id TEXT,
+    product_id TEXT,
+    order_id TEXT,
+    stage TEXT,
+    request_id TEXT,
+    reserved_usd REAL NOT NULL,
+    actual_usd REAL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS webhook_replays (
@@ -213,7 +235,69 @@ CREATE INDEX IF NOT EXISTS idx_orders_state ON orders(state);
 CREATE INDEX IF NOT EXISTS idx_releases_product_status ON releases(product_id, status);
 CREATE INDEX IF NOT EXISTS idx_stage_runs_run ON stage_runs(run_id);
 CREATE INDEX IF NOT EXISTS idx_deliveries_product ON deliveries(product_id);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_run ON model_budget_reservations(run_id, status);
 """
+
+_MODEL_CALL_MIGRATIONS = (
+    ("request_id", "TEXT"),
+    ("provider", "TEXT"),
+    ("pricing_status", "TEXT"),
+)
+
+
+def _valid_budget(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return max(0.0, parsed)
+
+
+def resolve_order_budget(
+    model_gateway: dict[str, Any] | None,
+    environ: dict[str, str] | None = None,
+) -> float | None:
+    env = os.environ if environ is None else environ
+    if isinstance(model_gateway, dict):
+        candidates = [model_gateway.get("budget_usd")]
+        for key in ("openai", "anthropic", "provider"):
+            nested = model_gateway.get(key)
+            if isinstance(nested, dict):
+                candidates.append(nested.get("budget_usd"))
+        for candidate in candidates:
+            parsed = _valid_budget(candidate)
+            if parsed is not None:
+                return parsed
+    return _valid_budget(env.get("SIMHOURS_BUDGET_USD"))
+
+
+def stop_run_sync(db_path: str | Path, run_id: str, *, status: str = "stopped") -> bool:
+    path = Path(db_path).expanduser()
+    if not path.is_file():
+        return False
+    conn = sqlite3.connect(path, timeout=5.0)
+    try:
+        now = utcnow()
+        conn.execute(
+            "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+            "VALUES (?, ?, NULL, ?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+            (run_id, status, now, now),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return False
+    finally:
+        conn.close()
 
 
 def utcnow() -> str:
@@ -290,7 +374,29 @@ class Database:
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.execute("PRAGMA busy_timeout=5000")
         await self._conn.executescript(SCHEMA)
+        await self._migrate()
         await self._conn.commit()
+
+    async def _migrate(self) -> None:
+        cursor = await self.conn.execute("PRAGMA table_info(model_calls)")
+        try:
+            rows = await cursor.fetchall()
+        finally:
+            await cursor.close()
+        columns = {str(row["name"]) for row in rows}
+        if not columns:
+            return
+        for name, column_type in _MODEL_CALL_MIGRATIONS:
+            if name not in columns:
+                await self.conn.execute(
+                    f"ALTER TABLE model_calls ADD COLUMN {name} {column_type}"
+                )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_model_calls_run ON model_calls(run_id)"
+        )
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_model_calls_request ON model_calls(request_id)"
+        )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -325,11 +431,45 @@ class Database:
 
     async def ensure_run(self, run_id: str, budget_usd: float | None = None) -> None:
         now = utcnow()
+        budget = _valid_budget(budget_usd)
         await self._write(
             "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
-            "VALUES (?, 'open', ?, ?, ?) ON CONFLICT(run_id) DO NOTHING",
-            (run_id, budget_usd, now, now),
+            "VALUES (?, 'open', ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+            "budget_usd = COALESCE(runs.budget_usd, excluded.budget_usd), updated_at = excluded.updated_at",
+            (run_id, budget, now, now),
         )
+
+    async def set_run_budget(self, run_id: str, budget_usd: float | None) -> None:
+        now = utcnow()
+        budget = _valid_budget(budget_usd)
+        await self._write(
+            "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+            "VALUES (?, 'open', ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+            "budget_usd = excluded.budget_usd, updated_at = excluded.updated_at",
+            (run_id, budget, now, now),
+        )
+
+    async def get_run(self, run_id: str) -> dict[str, Any] | None:
+        row = await self._fetchone("SELECT * FROM runs WHERE run_id = ?", (run_id,))
+        return dict(row) if row is not None else None
+
+    async def stop_run(self, run_id: str, *, status: str = "stopped") -> None:
+        now = utcnow()
+        await self._write(
+            "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+            "VALUES (?, ?, NULL, ?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+            (run_id, status, now, now),
+        )
+
+    async def list_model_calls(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        if run_id:
+            rows = await self._fetchall(
+                "SELECT * FROM model_calls WHERE run_id = ? ORDER BY id", (run_id,)
+            )
+        else:
+            rows = await self._fetchall("SELECT * FROM model_calls ORDER BY id")
+        return [dict(row) for row in rows]
 
     # ---------------------------------------------------------------- orders
 
@@ -385,10 +525,12 @@ class Database:
                             candidate = f"{base}-{suffix}"
                     product_id = candidate
 
+                run_budget = resolve_order_budget(model_gateway)
                 await conn.execute(
-                    "INSERT INTO runs (run_id, status, created_at, updated_at) "
-                    "VALUES (?, 'open', ?, ?) ON CONFLICT(run_id) DO NOTHING",
-                    (run_id, now, now),
+                    "INSERT INTO runs (run_id, status, budget_usd, created_at, updated_at) "
+                    "VALUES (?, 'open', ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET "
+                    "budget_usd = COALESCE(runs.budget_usd, excluded.budget_usd)",
+                    (run_id, run_budget, now, now),
                 )
                 if kind != "change":
                     await conn.execute(
@@ -772,3 +914,32 @@ class Database:
         else:
             rows = await self._fetchall("SELECT * FROM deliveries ORDER BY received_at")
         return [_delivery_row(row) or {} for row in rows]
+
+
+def stop_run(db_path: str | Path, run_id: str, *, status: str = "stopped") -> bool:
+    return stop_run_sync(db_path, run_id, status=status)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m harness.storage.database")
+    default_db = os.environ.get("HARNESS_DB_PATH", "var/harness.db")
+    parser.add_argument("--db-path", default=default_db)
+    sub = parser.add_subparsers(dest="command", required=True)
+    stop_parser = sub.add_parser("stop-run")
+    stop_parser.add_argument("--db-path", default=argparse.SUPPRESS)
+    stop_parser.add_argument("--run-id", required=True)
+    stop_parser.add_argument("--status", default="stopped")
+    resume_parser = sub.add_parser("resume-run")
+    resume_parser.add_argument("--db-path", default=argparse.SUPPRESS)
+    resume_parser.add_argument("--run-id", required=True)
+    args = parser.parse_args(argv)
+    status = "stopped" if args.command == "stop-run" else "open"
+    if args.command == "stop-run":
+        status = args.status
+    db_path = getattr(args, "db_path", default_db)
+    ok = stop_run_sync(db_path, args.run_id, status=status)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

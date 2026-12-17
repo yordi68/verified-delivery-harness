@@ -397,6 +397,11 @@ def test_env_model_gateway_selected_in_product_and_main_runtime(tmp_path, monkey
         generic_runtime=generic,
         db_path=db_path,
         product_id="prod-1",
+        readiness_probe=lambda state, product_id, context, environ, **kwargs: {
+            "ready": True,
+            "code": "ready",
+            "reason": "test probe ready",
+        },
     )
     assert selected is generic
 

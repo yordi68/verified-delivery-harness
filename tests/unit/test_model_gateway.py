@@ -79,7 +79,8 @@ def test_openai_request_and_response_shape() -> None:
     assert result.provider == "openai"
     assert result.input_tokens == 11
     assert result.output_tokens == 7
-    assert result.cost_usd == 0.0
+    assert result.cost_usd is None
+    assert result.pricing_status == "unknown"
     assert result.raw is not None
 
 
@@ -375,7 +376,10 @@ def test_budget_tracking_and_exhaustion() -> None:
         }
 
     gateway = ModelGateway(
-        {"openai_base_url": "https://oa.test"},
+        {
+            "openai_base_url": "https://oa.test",
+            "output_usd_per_mtok": 500.0,
+        },
         environ={"SIMHOURS_BUDGET_USD": "10.0"},
         budget_usd=1.0,
         transport=transport,
@@ -387,16 +391,13 @@ def test_budget_tracking_and_exhaustion() -> None:
     assert first.cost_usd == 0.4
     assert gateway.spent_usd == pytest.approx(0.4)
     assert gateway.remaining_usd == pytest.approx(0.6)
-    second = gateway.complete([{"role": "user", "content": "x"}])
-    assert second.cost_usd == 0.7
-    assert gateway.spent_usd == pytest.approx(1.1)
-    assert gateway.remaining_usd == 0.0
     with pytest.raises(GatewayError) as excinfo:
         gateway.complete([{"role": "user", "content": "x"}])
     assert excinfo.value.code == "budget_exhausted"
     assert excinfo.value.transient is False
     assert str(excinfo.value) == "model budget exhausted"
-    assert len(calls) == 2
+    assert gateway.spent_usd == pytest.approx(0.4)
+    assert len(calls) == 1
 
 
 def test_budget_resolution_and_remaining_none() -> None:
@@ -716,15 +717,16 @@ def test_initial_spent_usd_resumes_cumulative_budget() -> None:
         {"openai_base_url": "https://oa.test"},
         environ={},
         budget_usd=1.0,
-        initial_spent_usd=0.8,
+        initial_spent_usd=0.7,
+        max_call_cost_usd=0.25,
         transport=transport,
     )
-    assert gateway.spent_usd == pytest.approx(0.8)
-    assert gateway.remaining_usd == pytest.approx(0.2)
+    assert gateway.spent_usd == pytest.approx(0.7)
+    assert gateway.remaining_usd == pytest.approx(0.3)
     result = gateway.complete([{"role": "user", "content": "x"}])
     assert result.cost_usd == 0.25
-    assert gateway.spent_usd == pytest.approx(1.05)
-    assert gateway.remaining_usd == 0.0
+    assert gateway.spent_usd == pytest.approx(0.95)
+    assert gateway.remaining_usd == pytest.approx(0.05)
     with pytest.raises(GatewayError) as excinfo:
         gateway.complete([{"role": "user", "content": "x"}])
     assert excinfo.value.code == "budget_exhausted"
@@ -765,7 +767,8 @@ def test_invalid_or_negative_cost_does_not_reduce_spent(cost: Any) -> None:
         transport=transport,
     )
     result = gateway.complete([{"role": "user", "content": "x"}])
-    assert result.cost_usd == 0.0
+    assert result.cost_usd is None
+    assert result.pricing_status == "unknown"
     assert gateway.spent_usd == pytest.approx(0.5)
 
 
@@ -787,7 +790,8 @@ def test_invalid_estimated_cost_defaults_to_zero() -> None:
             transport=transport,
         )
         result = gateway.complete([{"role": "user", "content": "x"}])
-        assert result.cost_usd == 0.0
+        assert result.cost_usd is None
+        assert result.pricing_status == "unknown"
         assert gateway.spent_usd == pytest.approx(0.25)
 
 

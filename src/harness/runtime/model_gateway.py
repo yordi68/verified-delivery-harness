@@ -1,15 +1,31 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import httpx
 
+from harness.runtime.app_state import AppState, resolve_db_path
 from harness.redaction import register_secret
+
+DEFAULT_MODEL_CALL_MAX_USD = 0.05
+READINESS_MARKER = "FORGE_READY"
+_READINESS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_READINESS_LOCK = threading.Lock()
+_READINESS_TTL_SECONDS = 60.0
+
+
+def clear_readiness_cache() -> None:
+    with _READINESS_LOCK:
+        _READINESS_CACHE.clear()
 
 
 _URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s?#@]+@")
@@ -34,8 +50,10 @@ class ModelResult:
     provider: str
     input_tokens: int = 0
     output_tokens: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float | None = 0.0
     raw: dict[str, Any] | None = None
+    pricing_status: str = "explicit"
+    latency_ms: int = 0
 
 
 def _http_transport(
@@ -364,8 +382,28 @@ class ModelGateway:
         budget_usd: float | None = None,
         initial_spent_usd: float = 0.0,
         transport: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
+        db_path: str | Path | None = None,
+        state: AppState | None = None,
+        run_id: str | None = None,
+        product_id: str | None = None,
+        order_id: str | None = None,
+        stage: str | None = None,
+        request_id: str | None = None,
+        max_call_cost_usd: float | None = None,
+        run_context: dict[str, Any] | None = None,
     ) -> None:
         env = environ if environ is not None else os.environ
+        if isinstance(run_context, dict):
+            db_path = db_path if db_path is not None else run_context.get("db_path")
+            if state is None and isinstance(run_context.get("state"), AppState):
+                state = run_context["state"]
+            run_id = run_id if run_id is not None else run_context.get("run_id")
+            product_id = product_id if product_id is not None else run_context.get("product_id")
+            order_id = order_id if order_id is not None else run_context.get("order_id")
+            stage = stage if stage is not None else run_context.get("stage")
+            request_id = request_id if request_id is not None else run_context.get("request_id")
+            if max_call_cost_usd is None:
+                max_call_cost_usd = run_context.get("max_call_cost_usd")
         cfg = order_model_gateway if isinstance(order_model_gateway, dict) else {}
         openai_cfg = cfg.get("openai") if isinstance(cfg.get("openai"), dict) else {}
         anthropic_cfg = cfg.get("anthropic") if isinstance(cfg.get("anthropic"), dict) else {}
@@ -482,6 +520,7 @@ class ModelGateway:
             input_order_rate = _finite_nonnegative(
                 _env_value(env, "SIMHOURS_MODEL_INPUT_USD_PER_MTOK")
             )
+        self._input_rate_configured = input_order_rate is not None
         self._input_rate = input_order_rate if input_order_rate is not None else 0.0
 
         output_order_rate = _finite_nonnegative(
@@ -497,7 +536,42 @@ class ModelGateway:
             output_order_rate = _finite_nonnegative(
                 _env_value(env, "SIMHOURS_MODEL_OUTPUT_USD_PER_MTOK")
             )
+        self._output_rate_configured = output_order_rate is not None
         self._output_rate = output_order_rate if output_order_rate is not None else 0.0
+
+        call_cap_candidates = (
+            max_call_cost_usd,
+            cfg.get("max_call_cost_usd"),
+            cfg.get("call_max_usd"),
+            selected_cfg.get("max_call_cost_usd"),
+            provider_cfg.get("max_call_cost_usd"),
+            _env_value(env, "SIMHOURS_MODEL_CALL_MAX_USD"),
+        )
+        self._max_call_cost_usd: float | None = None
+        for candidate in call_cap_candidates:
+            parsed_cap = _finite_nonnegative(candidate)
+            if parsed_cap is not None:
+                self._max_call_cost_usd = parsed_cap
+                break
+
+        self._lock = threading.Lock()
+        self._reserved_usd = 0.0
+        self._unknown_spend_usd = 0.0
+        self._state = state
+        if self._state is None and db_path is not None:
+            resolved = resolve_db_path(db_path)
+            self._state = AppState(resolved) if resolved else None
+        self._run_id = run_id
+        self._product_id = product_id
+        self._order_id = order_id
+        self._stage = stage
+        self._request_id = request_id
+        if (
+            self._state is not None
+            and self._state.available
+            and self._run_id
+        ):
+            self._state.ensure_run(self._run_id, self._budget)
 
         order_model = _first_str(
             cfg.get("model"),
@@ -519,6 +593,24 @@ class ModelGateway:
         self.model = _first_str(model, order_model, order_models, env_model) or default_model
 
     @property
+    def records_model_calls(self) -> bool:
+        return bool(
+            self._state is not None
+            and self._state.available
+            and self._run_id
+        )
+
+    @staticmethod
+    def _context_fingerprint(
+        provider: str,
+        model: str,
+        url: str | None,
+        api_key: str | None,
+    ) -> str:
+        raw = f"{provider}|{model}|{url or ''}|{api_key or ''}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @property
     def configured(self) -> bool:
         return bool(self._url)
 
@@ -531,10 +623,57 @@ class ModelGateway:
         return self._spent
 
     @property
+    def pricing_configured(self) -> bool:
+        return self._input_rate_configured or self._output_rate_configured
+
+    @property
     def remaining_usd(self) -> float | None:
         if self._budget is None:
             return None
-        return max(0.0, self._budget - self._spent)
+        with self._lock:
+            committed = self._spent + self._reserved_usd + self._unknown_spend_usd
+        return max(0.0, self._budget - committed)
+
+    def _estimate_from_rates(
+        self, input_tokens: int, output_tokens: int
+    ) -> tuple[float | None, str]:
+        input_known = self._input_rate_configured or input_tokens == 0
+        output_known = self._output_rate_configured or output_tokens == 0
+        if not (input_known and output_known):
+            return None, "unknown"
+        if not (self._input_rate_configured or self._output_rate_configured):
+            return None, "unknown"
+        cost = (
+            (max(0, input_tokens) / 1_000_000.0) * self._input_rate
+            + (max(0, output_tokens) / 1_000_000.0) * self._output_rate
+        )
+        return cost, "estimated"
+
+    def call_cost_bound(
+        self,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+    ) -> float:
+        if self._max_call_cost_usd is not None:
+            return self._max_call_cost_usd
+        if self.pricing_configured:
+            try:
+                encoded = json.dumps(messages, ensure_ascii=False, default=str).encode("utf-8")
+                input_bound = len(encoded) + 16
+            except Exception:
+                input_bound = 65536
+            output_bound = max(0, int(max_tokens or 0))
+            return (
+                (input_bound / 1_000_000.0) * self._input_rate
+                + (output_bound / 1_000_000.0) * self._output_rate
+            )
+        env = os.environ
+        configured = _finite_nonnegative(
+            _env_value(env, "SIMHOURS_MODEL_CALL_MAX_USD")
+        )
+        if configured is not None:
+            return configured
+        return DEFAULT_MODEL_CALL_MAX_USD
 
     def __repr__(self) -> str:
         url = self._redact(self._url or "")
@@ -731,14 +870,12 @@ class ModelGateway:
         input_tokens = _pick_int(usage, "input_tokens", "prompt_tokens")
         output_tokens = _pick_int(usage, "output_tokens", "completion_tokens")
         cost = _explicit_cost(data, usage)
+        pricing_status = "explicit"
         if cost is None:
-            cost = (
-                (input_tokens / 1_000_000.0) * self._input_rate
-                + (output_tokens / 1_000_000.0) * self._output_rate
-            )
-        safe_cost = _finite_nonnegative(cost)
+            cost, pricing_status = self._estimate_from_rates(input_tokens, output_tokens)
+        safe_cost = _finite_nonnegative(cost) if cost is not None else None
         if safe_cost is None:
-            safe_cost = 0.0
+            pricing_status = "unknown"
         return ModelResult(
             text=text,
             model=model,
@@ -747,7 +884,115 @@ class ModelGateway:
             output_tokens=output_tokens,
             cost_usd=safe_cost,
             raw=data,
+            pricing_status=pricing_status,
         )
+
+    def probe_readiness(self, *, timeout_seconds: float = 2.0) -> dict[str, Any]:
+        if not self.configured or self._url is None:
+            return {
+                "ready": False,
+                "code": "not_configured",
+                "reason": "model gateway URL is not configured",
+            }
+        if self._state is not None and self._run_id and self._state.is_run_stopped(self._run_id):
+            return {
+                "ready": False,
+                "code": "run_stopped",
+                "reason": "run is stopped; no new model spending is allowed",
+            }
+        cache_key = self._context_fingerprint(
+            self.provider, self.model, self._url, self._api_key
+        )
+        now = time.monotonic()
+        with _READINESS_LOCK:
+            cached = _READINESS_CACHE.get(cache_key)
+            if cached is not None:
+                expires_at, payload = cached
+                if expires_at > now:
+                    return dict(payload)
+                _READINESS_CACHE.pop(cache_key, None)
+        started = time.monotonic()
+        try:
+            result = self.complete(
+                [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"FORGE readiness probe: reply with {READINESS_MARKER}."
+                        ),
+                    }
+                ],
+                max_tokens=8,
+                temperature=0.0,
+                timeout_seconds=timeout_seconds,
+                request_id="readiness-probe",
+                stage="readiness",
+            )
+        except GatewayError as exc:
+            return {
+                "ready": False,
+                "code": str(exc.code or "error"),
+                "reason": self._redact(str(exc))[:300],
+                "latency_ms": max(0, int(round((time.monotonic() - started) * 1000.0))),
+            }
+        except Exception as exc:
+            return {
+                "ready": False,
+                "code": "error",
+                "reason": self._redact(str(exc))[:300] or type(exc).__name__,
+                "latency_ms": max(0, int(round((time.monotonic() - started) * 1000.0))),
+            }
+        text = str(getattr(result, "text", "") or "").strip()
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
+        if not text:
+            return {
+                "ready": False,
+                "code": "empty_response",
+                "reason": "model gateway returned an empty response",
+                "latency_ms": latency_ms,
+            }
+        payload = {
+            "ready": True,
+            "code": "ready",
+            "reason": "model gateway returned a live response",
+            "marker": READINESS_MARKER in text.upper(),
+            "model": getattr(result, "model", self.model),
+            "provider": self.provider,
+            "latency_ms": latency_ms,
+            "cost_usd": getattr(result, "cost_usd", None),
+            "pricing_status": getattr(result, "pricing_status", None),
+        }
+        with _READINESS_LOCK:
+            _READINESS_CACHE[cache_key] = (
+                time.monotonic() + _READINESS_TTL_SECONDS,
+                dict(payload),
+            )
+        return payload
+
+    def _reserve_in_memory(self, bound: float) -> None:
+        with self._lock:
+            if self._budget is not None:
+                committed = self._spent + self._reserved_usd + self._unknown_spend_usd
+                available = self._budget - committed
+                if available <= 0.0 or bound > available + 1e-9:
+                    raise GatewayError(
+                        "model budget exhausted",
+                        code="budget_exhausted",
+                        transient=False,
+                    )
+            self._reserved_usd += bound
+
+    def _release_in_memory(self, bound: float) -> None:
+        with self._lock:
+            self._reserved_usd = max(0.0, self._reserved_usd - bound)
+
+    def _finish_in_memory(self, bound: float, cost: float | None) -> None:
+        with self._lock:
+            self._reserved_usd = max(0.0, self._reserved_usd - bound)
+            if cost is None:
+                self._unknown_spend_usd += bound
+            else:
+                self._spent += cost
 
     def complete(
         self,
@@ -757,6 +1002,8 @@ class ModelGateway:
         max_tokens: int = 1400,
         temperature: float = 0.0,
         timeout_seconds: float | None = None,
+        request_id: str | None = None,
+        stage: str | None = None,
     ) -> ModelResult:
         if not self.configured or self._url is None:
             raise GatewayError(
@@ -764,13 +1011,48 @@ class ModelGateway:
                 code="not_configured",
                 transient=False,
             )
-        if self._budget is not None and self._spent >= self._budget:
+        call_stage = stage or self._stage or "model"
+        call_request_id = request_id or self._request_id
+        if self._state is not None and self._run_id and self._state.is_run_stopped(self._run_id):
             raise GatewayError(
-                "model budget exhausted",
-                code="budget_exhausted",
+                "run is stopped; no new model spending is allowed",
+                code="run_stopped",
                 transient=False,
             )
         chosen_model = _first_str(model) or self.model
+        bound = self.call_cost_bound(messages, max_tokens)
+        self._reserve_in_memory(bound)
+        reservation_id: str | None = None
+        if self.records_model_calls:
+            reserved = self._state.reserve_model_budget(
+                run_id=self._run_id,
+                amount_usd=bound,
+                product_id=self._product_id,
+                order_id=self._order_id,
+                stage=call_stage,
+                request_id=call_request_id,
+            )
+            if not reserved.get("ok"):
+                self._release_in_memory(bound)
+                reason = str(reserved.get("reason") or "budget_exhausted")
+                if reason == "run_stopped":
+                    raise GatewayError(
+                        "run is stopped; no new model spending is allowed",
+                        code="run_stopped",
+                        transient=False,
+                    )
+                if reason == "invalid_amount":
+                    raise GatewayError(
+                        "model call cost bound is invalid",
+                        code="invalid_amount",
+                        transient=False,
+                    )
+                raise GatewayError(
+                    "model budget exhausted",
+                    code="budget_exhausted",
+                    transient=False,
+                )
+            reservation_id = reserved.get("reservation_id")
         headers, payload = self._build_request(chosen_model, messages, max_tokens, temperature)
         base_timeout = _positive_timeout(self.timeout_seconds)
         if base_timeout is None:
@@ -780,11 +1062,29 @@ class ModelGateway:
             effective_timeout = min(base_timeout, requested_timeout)
         else:
             effective_timeout = base_timeout
+        started = time.monotonic()
         try:
             response = self._transport(self._url, headers, payload, effective_timeout)
-        except GatewayError:
+        except GatewayError as exc:
+            self._finish_in_memory(bound, 0.0)
+            self._record_call(
+                reservation_id=reservation_id,
+                run_id=self._run_id,
+                product_id=self._product_id,
+                order_id=self._order_id,
+                stage=call_stage,
+                request_id=call_request_id,
+                model=chosen_model,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                pricing_status="not_billed",
+                latency_ms=max(0, int(round((time.monotonic() - started) * 1000.0))),
+                outcome="failed",
+            )
             raise
         except Exception as exc:
+            self._finish_in_memory(bound, 0.0)
             timed_out = _is_timeout_exception(exc)
             transient = _is_transient_exception(exc)
             if timed_out:
@@ -794,15 +1094,102 @@ class ModelGateway:
             else:
                 code = "error"
             detail = self._redact(str(exc)) or type(exc).__name__
+            self._record_call(
+                reservation_id=reservation_id,
+                run_id=self._run_id,
+                product_id=self._product_id,
+                order_id=self._order_id,
+                stage=call_stage,
+                request_id=call_request_id,
+                model=chosen_model,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                pricing_status="not_billed",
+                latency_ms=max(0, int(round((time.monotonic() - started) * 1000.0))),
+                outcome="failed",
+            )
             raise GatewayError(
                 f"model gateway transport failed: {detail}",
                 code=code,
                 transient=transient,
             ) from None
-        data = self._decode_response(response)
-        result = self._build_result(data, chosen_model)
-        self._spent += result.cost_usd
+        try:
+            data = self._decode_response(response)
+            result = self._build_result(data, chosen_model)
+        except GatewayError:
+            self._finish_in_memory(bound, 0.0)
+            self._record_call(
+                reservation_id=reservation_id,
+                run_id=self._run_id,
+                product_id=self._product_id,
+                order_id=self._order_id,
+                stage=call_stage,
+                request_id=call_request_id,
+                model=chosen_model,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                pricing_status="not_billed",
+                latency_ms=max(0, int(round((time.monotonic() - started) * 1000.0))),
+                outcome="failed",
+            )
+            raise
+        latency_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
+        result.latency_ms = latency_ms
+        self._finish_in_memory(bound, result.cost_usd)
+        self._record_call(
+            reservation_id=reservation_id,
+            run_id=self._run_id,
+            product_id=self._product_id,
+            order_id=self._order_id,
+            stage=call_stage,
+            request_id=call_request_id,
+            model=result.model,
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            cost_usd=result.cost_usd,
+            pricing_status=result.pricing_status,
+            latency_ms=latency_ms,
+            outcome="succeeded",
+        )
         return result
+
+    def _record_call(
+        self,
+        *,
+        reservation_id: str | None,
+        run_id: str | None,
+        product_id: str | None,
+        order_id: str | None,
+        stage: str,
+        request_id: str | None,
+        model: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float | None,
+        pricing_status: str,
+        latency_ms: int,
+        outcome: str,
+    ) -> None:
+        if self._state is None or not self._state.available or not run_id:
+            return
+        self._state.record_model_call(
+            run_id=run_id,
+            product_id=product_id,
+            order_id=order_id,
+            stage=stage,
+            request_id=request_id,
+            model=model,
+            provider=self.provider,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            pricing_status=pricing_status,
+            latency_ms=latency_ms,
+            outcome=outcome,
+            reservation_id=reservation_id,
+        )
 
 
 def gateway_from_order(
