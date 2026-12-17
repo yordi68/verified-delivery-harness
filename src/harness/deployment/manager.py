@@ -8,18 +8,24 @@ can resolve the live version without a restart.
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from harness.builders.git_remote import verify_remote_commit_exists
 from harness.config import Settings
 from harness.storage.database import Database
 
@@ -29,6 +35,45 @@ _HTTPS_URL_RE = re.compile(r"^https://[^\s]{1,492}$")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _RELEASE_NOTES_MAX_CHARS = 1800
+_PRODUCT_SCHEMA = "forge-product-v1"
+
+
+def _world_webhook_url(product_id: str, world: Any) -> str:
+    if not isinstance(world, dict):
+        return ""
+    raw_candidates: list[str] = []
+    for key in (
+        "inbound_url",
+        "inboundUrl",
+        "callback_url",
+        "callbackUrl",
+        "public_url",
+        "publicUrl",
+        "public_base_url",
+        "harness_public_url",
+        "webhook_base_url",
+    ):
+        value = world.get(key)
+        if isinstance(value, str) and value.strip():
+            raw_candidates.append(value.strip())
+    callback = world.get("callback")
+    if isinstance(callback, dict):
+        for key in ("url", "base_url", "public_url"):
+            value = callback.get(key)
+            if isinstance(value, str) and value.strip():
+                raw_candidates.append(value.strip())
+    for raw in raw_candidates:
+        candidate = raw.replace("{product_id}", product_id).rstrip("/")
+        suffix = f"/hooks/{product_id}"
+        if candidate.endswith(suffix):
+            webhook = candidate
+        elif candidate.endswith("/hooks"):
+            webhook = f"{candidate}/{product_id}"
+        else:
+            webhook = f"{candidate}{suffix}"
+        if _HTTPS_URL_RE.fullmatch(webhook):
+            return webhook
+    return ""
 
 
 class DeploymentError(RuntimeError):
@@ -40,6 +85,7 @@ class DeploymentManager:
         self.settings = settings
         self.db = db
         self._procs: dict[int, subprocess.Popen[Any]] = {}
+        self._checkouts: dict[int, Path] = {}
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------- helpers
@@ -71,9 +117,123 @@ class DeploymentManager:
             if response.status_code != 200:
                 return False
             data = response.json()
-            return bool(data.get("ok")) and data.get("version") == release.get("version")
+            if not bool(data.get("ok")) or data.get("version") != release.get("version"):
+                return False
+            reported_product = data.get("product_id")
+            if reported_product is not None and release.get("product_id") is not None:
+                if str(reported_product) != str(release.get("product_id")):
+                    return False
+            return True
         except (httpx.HTTPError, ValueError):
             return False
+
+    def _product_repo(self, product_id: str) -> Path:
+        return self.settings.products_dir / str(product_id)
+
+    def _manifest_at_commit(self, repo_path: Path, commit_sha: str) -> dict[str, Any] | None:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_path), "show", f"{commit_sha}:product.json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return None
+        try:
+            payload = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("schema") != _PRODUCT_SCHEMA:
+            return None
+        return payload
+
+    def _release_checkout_dir(self, release: dict[str, Any]) -> Path:
+        product_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(release["product_id"])) or "product"
+        version = re.sub(r"[^A-Za-z0-9._+-]+", "_", str(release["version"])) or "0.0.0"
+        commit_sha = str(release.get("commit_sha") or "").strip().lower()
+        return self.settings.data_dir / "releases" / product_id / f"v{version}-{commit_sha}"
+
+    def _materialize_release(self, release: dict[str, Any]) -> Path | None:
+        product_id = str(release.get("product_id") or "")
+        version = str(release.get("version") or "")
+        commit_sha = str(release.get("commit_sha") or "").strip().lower()
+        if not product_id or not version or not _COMMIT_SHA_RE.fullmatch(commit_sha):
+            return None
+        repo_path = self._product_repo(product_id)
+        if not repo_path.is_dir():
+            return None
+        manifest = self._manifest_at_commit(repo_path, commit_sha)
+        if manifest is None:
+            return None
+        if manifest.get("schema") != _PRODUCT_SCHEMA:
+            return None
+        if str(manifest.get("product_id") or "") != product_id or str(manifest.get("version") or "") != version:
+            raise DeploymentError(
+                f"product manifest for {product_id} v{version} does not match release {commit_sha}"
+            )
+        mold_ref = str(manifest.get("mold") or f"mold/v{version}.json")
+        checkout = self._release_checkout_dir(release)
+        if (
+            checkout.is_dir()
+            and (checkout / "product.json").is_file()
+            and (checkout / "app" / "server.py").is_file()
+            and (checkout / "app" / "decision.py").is_file()
+            and (checkout / mold_ref).is_file()
+        ):
+            try:
+                existing_manifest = json.loads((checkout / "product.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing_manifest = None
+            if existing_manifest == manifest:
+                return checkout
+        try:
+            archive = subprocess.run(
+                ["git", "-C", str(repo_path), "archive", "--format=tar", commit_sha],
+                capture_output=True,
+                check=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DeploymentError(
+                f"cannot export release {product_id} v{version} commit {commit_sha}: {str(exc)[:300]}"
+            ) from None
+        checkout.parent.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix=".checkout-", dir=str(checkout.parent)))
+        try:
+            with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+                members = []
+                for member in tf.getmembers():
+                    target = (temp_dir / member.name).resolve()
+                    if not str(target).startswith(str(temp_dir.resolve()) + os.sep) and target != temp_dir.resolve():
+                        raise DeploymentError(f"unsafe path in release archive: {member.name}")
+                    members.append(member)
+                tf.extractall(temp_dir, members=members, filter="data")
+            required = [
+                temp_dir / "product.json",
+                temp_dir / "app" / "server.py",
+                temp_dir / "app" / "decision.py",
+                temp_dir / mold_ref,
+            ]
+            missing = [str(path.relative_to(temp_dir)) for path in required if not path.is_file()]
+            if missing:
+                raise DeploymentError(
+                    f"release checkout for {product_id} v{version} is missing: {', '.join(missing)}"
+                )
+            if checkout.exists():
+                shutil.rmtree(checkout)
+            temp_dir.rename(checkout)
+        except Exception:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+        return checkout
 
     def _spawn(self, release: dict[str, Any], port: int) -> subprocess.Popen[Any]:
         product_id = release["product_id"]
@@ -94,11 +254,31 @@ class DeploymentManager:
                 "HARNESS_WORKDIR": str(self.settings.data_dir),
             }
         )
+        checkout = self._materialize_release(release)
+        command: list[str]
+        cwd: str | None = None
+        if checkout is not None:
+            harness_src = str(Path(__file__).resolve().parents[2])
+            env.update(
+                {
+                    "HARNESS_RELEASE_CHECKOUT": str(checkout),
+                    "HARNESS_RELEASE_COMMIT": str(release.get("commit_sha") or "").strip().lower(),
+                    "HARNESS_DECISION_MODULE": "app.decision",
+                    "PYTHONPATH": f"{checkout}{os.pathsep}{harness_src}",
+                }
+            )
+            command = [sys.executable, "-m", "app.server"]
+            cwd = str(checkout)
+            self._checkouts[int(release["id"])] = checkout
+        else:
+            command = [sys.executable, "-m", "harness.placeholder_app"]
+            self._checkouts.pop(int(release["id"]), None)
         log_file = log_path.open("a", encoding="utf-8")
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-m", "harness.placeholder_app"],
+                command,
                 env=env,
+                cwd=cwd,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -107,6 +287,33 @@ class DeploymentManager:
             log_file.close()
         self._procs[int(release["id"])] = proc
         return proc
+
+    async def verify_remote_commit(self, release: dict[str, Any]) -> bool | None:
+        remote = self.settings.git_remote
+        if not isinstance(remote, str) or not remote.strip():
+            return None
+        commit_sha = release.get("commit_sha")
+        if not isinstance(commit_sha, str) or not _COMMIT_SHA_RE.fullmatch(commit_sha.strip().lower()):
+            return False
+        product_id = str(release.get("product_id") or "")
+        token = (
+            self.settings.git_token.get_secret_value()
+            if self.settings.git_token is not None
+            else None
+        )
+        repo_path = self._product_repo(product_id)
+
+        def _check() -> bool:
+            return verify_remote_commit_exists(
+                repo_path,
+                product_id,
+                commit_sha,
+                remote,
+                token=token,
+                fallback_repo_url=self.settings.repo_url,
+            )
+
+        return await asyncio.to_thread(_check)
 
     async def _wait_for_process_exit(
         self, proc: subprocess.Popen[Any], timeout: float
@@ -136,6 +343,11 @@ class DeploymentManager:
         async with self._lock:
             release_id = int(release["id"])
             if release.get("port") and await self.check_health(release):
+                checkout = self._checkouts.get(release_id)
+                if checkout is not None:
+                    refreshed = dict(release)
+                    refreshed["release_checkout"] = str(checkout)
+                    return refreshed
                 return release
 
             started = time.monotonic()
@@ -174,6 +386,10 @@ class DeploymentManager:
                             "candidate_healthy",
                             extra={"product_id": refreshed["product_id"], "version": refreshed["version"], "port": port},
                         )
+                        checkout = self._checkouts.get(release_id)
+                        if checkout is not None:
+                            refreshed = dict(refreshed)
+                            refreshed["release_checkout"] = str(checkout)
                         return refreshed
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -255,7 +471,11 @@ class DeploymentManager:
         return self._base_url(int(release["port"]))
 
     def release_to_public_dict(
-        self, release: dict[str, Any] | None = None, *, public_url: str | None = None
+        self,
+        release: dict[str, Any] | None = None,
+        *,
+        public_url: str | None = None,
+        world: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Return the contract-valid release dict sent to the world.
 
@@ -287,14 +507,17 @@ class DeploymentManager:
             candidate = image_digest.strip()
             if _IMAGE_DIGEST_RE.fullmatch(candidate):
                 public["image_digest"] = candidate
-        if public_url is None:
-            base = settings.public_url if settings is not None else "https://forge.yautomations.com"
-        else:
-            base = public_url
         webhook_url = ""
-        base_text = str(base or "").strip().rstrip("/")
-        if _HTTPS_URL_RE.fullmatch(base_text):
-            webhook_url = f"{base_text}/hooks/{product_id}"
+        if public_url is None and world is not None:
+            webhook_url = _world_webhook_url(product_id, world)
+        if not webhook_url:
+            if public_url is None:
+                base = settings.public_url if settings is not None else "https://forge.yautomations.com"
+            else:
+                base = public_url
+            base_text = str(base or "").strip().rstrip("/")
+            if _HTTPS_URL_RE.fullmatch(base_text):
+                webhook_url = f"{base_text}/hooks/{product_id}"
         if webhook_url and _HTTPS_URL_RE.fullmatch(webhook_url):
             public["webhook_url"] = webhook_url
         notes = release.get("notes")

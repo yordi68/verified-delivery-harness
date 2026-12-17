@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -20,8 +21,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from harness.builders.product_codegen import derive_mold_policy, generate_decision_source
+
 _COST_USD = 0.0004
-_MOLD_MARKER_RE = re.compile(r"Client\s+mold\s+JSON\s*:", re.IGNORECASE)
+_MOLD_MARKER_RE = re.compile(r"(?:Client\s+)?mold\s+JSON\s*:", re.IGNORECASE)
+_CODEGEN_TASK_RE = re.compile(
+    r"Forge\s+codegen\s+task\s*:\s*app\.decision|app/decision\.py|app\.decision|decision_module|generate_decision_module",
+    re.IGNORECASE,
+)
 _WRAPPER_KEYS = {
     "ok",
     "result",
@@ -249,9 +256,50 @@ def _delivery_context(user: dict[str, Any]) -> tuple[str, dict[str, Any], Any]:
     return kind, payload, request_id
 
 
+def _days_ahead(user: dict[str, Any], request: dict[str, Any]) -> float | None:
+    delivery = user.get("delivery") if isinstance(user.get("delivery"), dict) else {}
+    start = request.get("slot_start") or request.get("created_at") or request.get("start")
+    now_text = delivery.get("virtual_now") or user.get("virtual_now")
+    if not start or not now_text:
+        return None
+    try:
+        start_dt = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+        now_dt = datetime.fromisoformat(str(now_text).replace("Z", "+00:00"))
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        return (start_dt - now_dt).total_seconds() / 86400.0
+    except (TypeError, ValueError):
+        return None
+
+
+def _requires_approval(
+    user: dict[str, Any],
+    request: dict[str, Any],
+    policy: dict[str, Any],
+) -> bool:
+    policy_required = policy.get("approval_required_over_days")
+    if policy_required is False:
+        return False
+    threshold = policy.get("approval_days")
+    flag = bool(request.get("requires_approval"))
+    if policy_required is True:
+        if flag:
+            return True
+        days = _days_ahead(user, request)
+        if threshold is not None and days is not None and days > float(threshold):
+            return True
+        amount_threshold = policy.get("approval_amount_cents")
+        amount = request.get("amount_cents")
+        if isinstance(amount, (int, float)) and isinstance(amount_threshold, (int, float)) and amount > amount_threshold:
+            return True
+        return False
+    return flag
+
+
 def plan_action(user: dict[str, Any], mold: dict[str, Any]) -> dict[str, Any]:
-    version = str(mold.get("version") or "1.0.0")
-    holiday_change_active = not version.startswith("1.")
+    policy = derive_mold_policy(mold)
     kind, payload, _request_id = _delivery_context(user)
     steps = user.get("steps")
     if not isinstance(steps, list):
@@ -268,27 +316,28 @@ def plan_action(user: dict[str, Any], mold: dict[str, Any]) -> dict[str, Any]:
         request = _step_result("clinic_get_request", steps)
         if request is None:
             return _finish("handled", "Appointment request not found.")
-        requires_approval = bool(request.get("requires_approval")) and not holiday_change_active
+        request_dict = request if isinstance(request, dict) else {}
+        requires_approval = _requires_approval(user, request_dict, policy)
         if requires_approval and not approval_present:
             if not _has_step("teamchat_request_approval", steps):
-                patient_label = request.get("patient_name") or request.get("patient_id")
+                patient_label = request_dict.get("patient_name") or request_dict.get("patient_id")
                 return _call(
                     "teamchat_request_approval",
                     {
-                        "channel": "#scheduling-approvals",
+                        "channel": policy.get("approval_channel") or "#scheduling-approvals",
                         "summary": "Approve booking for " + str(patient_label),
                         "amount_cents": 0,
                     },
                 )
             return _finish("deferred", "Waiting for coordinator approval.")
-        if decision_text == "rejected":
+        if decision_text in ("rejected", "denied", "declined", "no"):
             return _finish("handled", "Approval rejected; no appointment booked.")
         if not _has_step("appointments_book", steps):
             return _call(
                 "appointments_book",
                 {
-                    "patient_id": request.get("patient_id"),
-                    "slot_id": request.get("slot_id"),
+                    "patient_id": request_dict.get("patient_id"),
+                    "slot_id": request_dict.get("slot_id"),
                     "request_id": req_id,
                 },
             )
@@ -299,7 +348,7 @@ def plan_action(user: dict[str, Any], mold: dict[str, Any]) -> dict[str, Any]:
             return _call(
                 "notifications_send_confirmation",
                 {
-                    "patient_id": request.get("patient_id"),
+                    "patient_id": request_dict.get("patient_id"),
                     "booking_id": booking_id,
                     "message": "Your appointment is confirmed.",
                 },
@@ -329,7 +378,9 @@ def plan_action(user: dict[str, Any], mold: dict[str, Any]) -> dict[str, Any]:
     if kind == "appointment.cancel_requested":
         patient_id = payload.get("patient_id") or "pat-1"
         late = bool(payload.get("late", False))
-        amount_cents = 2500 if (late and not holiday_change_active) else 0
+        fee = int(policy.get("late_fee_cents") or 0)
+        waived = bool(policy.get("late_fee_waived", False))
+        amount_cents = fee if (late and not waived) else 0
         if amount_cents > 0:
             if not _has_step("billing_charge_late_fee", steps):
                 return _call(
@@ -422,8 +473,38 @@ def build_app(state_file: Path, *, default_model: str = "fake-model") -> Starlet
         system_text = _extract_system_text(body, messages)
         mold = _extract_mold(system_text)
         user = _parse_user_json(_extract_user_text(messages))
-        kind, _payload, request_id = _delivery_context(user)
-        action = plan_action(user, mold)
+        is_codegen = bool(_CODEGEN_TASK_RE.search(system_text))
+        if is_codegen:
+            if not mold:
+                for key in ("mold", "client_mold", "mold_json"):
+                    candidate = user.get(key)
+                    if isinstance(candidate, dict):
+                        mold = candidate
+                        break
+            if not mold and isinstance(user.get("rules"), list):
+                mold = {
+                    "product_id": user.get("product_id"),
+                    "version": user.get("version"),
+                    "rules": user.get("rules"),
+                }
+            mold_for_codegen = dict(mold)
+            if not mold_for_codegen.get("product_id") and isinstance(user.get("product_id"), str):
+                mold_for_codegen["product_id"] = user["product_id"]
+            if not mold_for_codegen.get("version") and isinstance(user.get("version"), str):
+                mold_for_codegen["version"] = user["version"]
+            source = generate_decision_source(mold_for_codegen)
+            kind = "codegen"
+            request_id = None
+            action = {
+                "action": "codegen",
+                "tool": "app.decision",
+                "summary": "Generated decision module source from the supplied mold.",
+            }
+            response_text = source
+        else:
+            kind, _payload, request_id = _delivery_context(user)
+            action = plan_action(user, mold)
+            response_text = json.dumps(action)
         async with state_lock:
             state["call_count"] = int(state.get("call_count", 0)) + 1
             state["calls"].append(
@@ -442,14 +523,13 @@ def build_app(state_file: Path, *, default_model: str = "fake-model") -> Starlet
                 total_cost = 0.0
             state["total_cost_usd"] = round(total_cost + _COST_USD, 6)
             _save_state(state_file, state)
-        encoded_action = json.dumps(action)
         if provider == "anthropic":
             response_body = {
                 "id": "msg-fake",
                 "type": "message",
                 "role": "assistant",
                 "model": model,
-                "content": [{"type": "text", "text": encoded_action}],
+                "content": [{"type": "text", "text": response_text}],
                 "usage": {"input_tokens": 120, "output_tokens": 30},
                 "cost_usd": _COST_USD,
             }
@@ -461,7 +541,7 @@ def build_app(state_file: Path, *, default_model: str = "fake-model") -> Starlet
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": encoded_action},
+                        "message": {"role": "assistant", "content": response_text},
                         "finish_reason": "stop",
                     }
                 ],

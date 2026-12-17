@@ -178,6 +178,24 @@ def _inspect_remote(bare_repo: Path, release_v1_sha: str, release_v2_sha: str) -
     v2_v1_mold = _git(
         ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v2_sha}:mold/v1.0.0.json"]
     )
+    v1_manifest = _git(
+        ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v1_sha}:product.json"]
+    )
+    v1_decision = _git(
+        ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v1_sha}:app/decision.py"]
+    )
+    v1_issue = _git(
+        ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v1_sha}:issues/issue-1.md"]
+    )
+    v2_manifest = _git(
+        ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v2_sha}:product.json"]
+    )
+    v2_decision = _git(
+        ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v2_sha}:app/decision.py"]
+    )
+    v2_issue = _git(
+        ["--git-dir", str(bare_repo), "cat-file", "-e", f"{release_v2_sha}:issues/issue-2.md"]
+    )
     return {
         "path": str(bare_repo),
         "is_bare": bare.returncode == 0 and bare.stdout.strip().lower() == "true",
@@ -187,6 +205,12 @@ def _inspect_remote(bare_repo: Path, release_v1_sha: str, release_v2_sha: str) -
         "v1_has_mold_v1": v1_mold.returncode == 0,
         "v2_has_mold_v2": v2_mold.returncode == 0,
         "v2_has_mold_v1": v2_v1_mold.returncode == 0,
+        "v1_has_manifest": v1_manifest.returncode == 0,
+        "v1_has_decision": v1_decision.returncode == 0,
+        "v1_has_issue": v1_issue.returncode == 0,
+        "v2_has_manifest": v2_manifest.returncode == 0,
+        "v2_has_decision": v2_decision.returncode == 0,
+        "v2_has_issue": v2_issue.returncode == 0,
     }
 
 
@@ -244,6 +268,7 @@ def _workdir_structure(workdir: Path, product_id: str) -> dict[str, Any]:
     directories = ("ledger", "conversations", "deliveries", "reports", "logs", "products", "remotes")
     dirs = {name: (workdir / name).is_dir() for name in directories}
     product_repo = workdir / "products" / product_id
+    releases_dir = workdir / "releases" / product_id
     return {
         "path": str(workdir),
         "entries": entries,
@@ -254,6 +279,15 @@ def _workdir_structure(workdir: Path, product_id: str) -> dict[str, Any]:
         "product_repo_exists": product_repo.is_dir(),
         "product_mold_v1_exists": (product_repo / "mold" / "v1.0.0.json").is_file(),
         "product_mold_v2_exists": (product_repo / "mold" / "v2.0.0.json").is_file(),
+        "product_manifest_exists": (product_repo / "product.json").is_file(),
+        "product_decision_exists": (product_repo / "app" / "decision.py").is_file(),
+        "product_server_exists": (product_repo / "app" / "server.py").is_file(),
+        "product_issue_1_exists": (product_repo / "issues" / "issue-1.md").is_file(),
+        "product_issue_2_exists": (product_repo / "issues" / "issue-2.md").is_file(),
+        "releases_dir_exists": releases_dir.is_dir(),
+        "release_checkouts": sorted(item.name for item in releases_dir.iterdir())
+        if releases_dir.is_dir()
+        else [],
         "conversation_entries": (
             sorted(item.name for item in (workdir / "conversations").iterdir())
             if (workdir / "conversations").is_dir()
@@ -689,6 +723,20 @@ async def run_rehearsal(
                 and structure["product_mold_v2_exists"],
                 structure,
             )
+            add_check(
+                "workdir_product_forge_layout",
+                structure["product_manifest_exists"]
+                and structure["product_decision_exists"]
+                and structure["product_server_exists"]
+                and structure["product_issue_1_exists"]
+                and structure["product_issue_2_exists"],
+                structure,
+            )
+            add_check(
+                "workdir_release_checkouts",
+                structure["releases_dir_exists"] and len(structure["release_checkouts"]) >= 2,
+                structure["release_checkouts"],
+            )
 
             remote = _inspect_remote(
                 workdir / "remotes" / f"{product_id}.git", v1_commit, v2_commit
@@ -706,6 +754,16 @@ async def run_rehearsal(
                 remote["v1_has_mold_v1"]
                 and remote["v2_has_mold_v2"]
                 and remote["v2_has_mold_v1"],
+                remote,
+            )
+            add_check(
+                "remote_product_artifacts_in_commits",
+                remote["v1_has_manifest"]
+                and remote["v1_has_decision"]
+                and remote["v1_has_issue"]
+                and remote["v2_has_manifest"]
+                and remote["v2_has_decision"]
+                and remote["v2_has_issue"],
                 remote,
             )
 

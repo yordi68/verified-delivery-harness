@@ -136,6 +136,11 @@ class Orchestrator:
                 active = await self.db.get_active_release(order["product_id"])
                 release = await self.builder.build(order, active)
                 duration_ms = int((time.perf_counter() - stage_started) * 1000)
+                codegen = release.get("codegen") if isinstance(release.get("codegen"), dict) else {}
+                issue_ref = release.get("issue_ref")
+                model_name = codegen.get("model") if codegen else None
+                if release.get("placeholder"):
+                    model_name = model_name or None
                 await self.evidence.record_stage(
                     run_id=order["run_id"],
                     product_id=order["product_id"],
@@ -143,8 +148,36 @@ class Orchestrator:
                     stage="build",
                     outcome="succeeded",
                     duration_ms=duration_ms,
+                    model=model_name,
+                    issue_id=issue_ref,
+                    input_tokens=codegen.get("input_tokens"),
+                    output_tokens=codegen.get("output_tokens"),
+                    cost_usd=codegen.get("cost_usd"),
                     commit_sha=release.get("commit_sha"),
-                    details={"version": release["version"], "repo_url": release.get("repo_url")},
+                    details={
+                        "version": release["version"],
+                        "repo_url": release.get("repo_url"),
+                        "issue_id": issue_ref,
+                        "issue_file": release.get("issue_file"),
+                        "issue_url": release.get("issue_url"),
+                        "placeholder": bool(release.get("placeholder")),
+                        "codegen": codegen,
+                        "codegen_source": codegen.get("source"),
+                        "model": codegen.get("model"),
+                        "input_tokens": codegen.get("input_tokens"),
+                        "output_tokens": codegen.get("output_tokens"),
+                        "cost_usd": codegen.get("cost_usd"),
+                        "manifest": release.get("manifest"),
+                        "entrypoint": release.get("entrypoint"),
+                        "decision_module": release.get("decision_module"),
+                        "decision_hash": release.get("decision_sha256"),
+                        "decision_sha256": release.get("decision_sha256"),
+                        "manifest_sha256": release.get("manifest_sha256"),
+                        "remote_verified": release.get("remote_verified"),
+                        "generated_files": release.get("generated_files"),
+                        "commit_sha": release.get("commit_sha"),
+                        "build_metadata_path": release.get("build_metadata_path"),
+                    },
                 )
                 await self._transition(
                     order,
@@ -161,6 +194,14 @@ class Orchestrator:
                     raise RuntimeError(f"no candidate release found for order {order_id}")
                 candidate = await self.manager.start_candidate(candidate)
                 healthy = await self.manager.check_health(candidate)
+                remote_verified = None
+                verify_remote = getattr(self.manager, "verify_remote_commit", None)
+                if callable(verify_remote):
+                    remote_verified = await verify_remote(candidate)
+                    if remote_verified is False and self.settings.git_remote:
+                        raise RuntimeError(
+                            f"candidate commit {candidate.get('commit_sha')} is not present on the configured remote"
+                        )
                 gate_result = await evaluate_candidate(
                     self.settings,
                     self.db,
@@ -187,6 +228,8 @@ class Orchestrator:
                         "checks": gate_result["checks"],
                         "check_outcomes": check_outcomes,
                         "health": healthy,
+                        "remote_verified": remote_verified,
+                        "release_checkout": candidate.get("release_checkout"),
                     },
                 )
                 await self._transition(
@@ -204,7 +247,12 @@ class Orchestrator:
                     raise RuntimeError(f"no candidate release found for order {order_id}")
                 previous = await self.db.get_active_release(order["product_id"])
                 activated = await self.manager.activate(candidate)
-                public_release = self.manager.release_to_public_dict(activated)
+                try:
+                    public_release = self.manager.release_to_public_dict(
+                        activated, world=order.get("world")
+                    )
+                except TypeError:
+                    public_release = self.manager.release_to_public_dict(activated)
                 action = await self._notify_world(order, activated, public_release)
                 duration_ms = int((time.perf_counter() - stage_started) * 1000)
                 await self.evidence.record_stage(

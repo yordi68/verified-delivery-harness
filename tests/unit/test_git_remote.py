@@ -11,9 +11,12 @@ from harness.builders.git_remote import (
     DEFAULT_PUBLIC_REPO_URL,
     GitRemoteError,
     default_public_repo_url,
+    find_or_create_github_issue,
     normalize_public_repo_url,
     push_product_repo,
     resolve_remote_target,
+    verify_remote_commit_exists,
+    verify_remote_head,
 )
 from harness.redaction import clear_secrets, redact_text
 
@@ -479,3 +482,124 @@ def test_push_failure_redacts_embedded_credentials(tmp_path, monkeypatch):
     assert "supersecret" not in message
     assert "deploy:supersecret" not in message
     assert "***" in message
+
+
+def test_find_or_create_github_issue_reuses_marker_and_redacts_token(monkeypatch):
+    token = "ghp_issue_secret_123"
+    calls: list[tuple[str, str, dict | None]] = []
+    created_bodies: list[dict] = []
+
+    def fake_api(method, url, *, token, json_body=None, timeout=15.0):
+        calls.append((method, url, json_body))
+        if method == "GET" and "/issues?" in url:
+            return _FakeResponse(200, [])
+        if method == "POST" and url.endswith("/issues"):
+            created_bodies.append(json_body)
+            return _FakeResponse(
+                201,
+                {"number": 12, "html_url": "https://github.com/yordi68/refund-desk/issues/12"},
+            )
+        raise AssertionError(f"unexpected GitHub API call: {method} {url}")
+
+    monkeypatch.setattr(git_remote, "_github_api_request", fake_api)
+    marker = "<!-- forge-issue order_id=order-1 -->"
+    created = find_or_create_github_issue(
+        "yordi68",
+        "refund-desk",
+        token,
+        title="refund-desk: new_product order-1",
+        body=f"# title\n\n{marker}\n",
+        marker=marker,
+    )
+    assert created["created"] is True
+    assert created["ref"] == "#12"
+    assert created["number"] == 12
+    assert created_bodies[0]["body"].find(marker) >= 0
+
+    def fake_existing(method, url, *, token, json_body=None, timeout=15.0):
+        calls.append((method, url, json_body))
+        assert method == "GET"
+        return _FakeResponse(
+            200,
+            [
+                {
+                    "number": 12,
+                    "body": f"already there\n{marker}\n",
+                    "html_url": "https://github.com/yordi68/refund-desk/issues/12",
+                }
+            ],
+        )
+
+    monkeypatch.setattr(git_remote, "_github_api_request", fake_existing)
+    found = find_or_create_github_issue(
+        "yordi68",
+        "refund-desk",
+        token,
+        title="title",
+        body=f"body {marker}",
+        marker=marker,
+    )
+    assert found["created"] is False
+    assert found["ref"] == "#12"
+
+    def failing_api(method, url, *, token, json_body=None, timeout=15.0):
+        if method == "GET":
+            return _FakeResponse(403, {"message": f"forbidden for {token}"})
+        raise AssertionError("must not create after failed lookup")
+
+    monkeypatch.setattr(git_remote, "_github_api_request", failing_api)
+    with pytest.raises(GitRemoteError) as excinfo:
+        find_or_create_github_issue(
+            "yordi68",
+            "refund-desk",
+            token,
+            title="title",
+            body="body",
+            marker=marker,
+        )
+    assert token not in str(excinfo.value)
+    assert "403" in str(excinfo.value)
+    assert "***" in str(excinfo.value) or "[REDACTED]" in str(excinfo.value)
+
+
+def test_verify_remote_head_and_commit_exists_for_local_bare(tmp_path):
+    repo, sha = _make_repo(tmp_path)
+    remote_root = tmp_path / "remotes"
+    public = push_product_repo(
+        repo,
+        "refund-desk",
+        str(remote_root),
+        fallback_repo_url="https://github.com/example/fallback.git",
+    )
+    assert public == "https://github.com/example/fallback"
+    bare = remote_root / "refund-desk.git"
+    assert verify_remote_head(repo, str(bare), sha) == sha
+    assert verify_remote_commit_exists(repo, "refund-desk", sha, str(remote_root))
+    with pytest.raises(GitRemoteError) as excinfo:
+        verify_remote_head(repo, str(bare), "b" * 40)
+    assert "expected" in str(excinfo.value)
+    assert verify_remote_commit_exists(repo, "refund-desk", "c" * 40, str(remote_root)) is False
+
+
+def test_push_product_repo_verifies_remote_sha_after_push(tmp_path, monkeypatch):
+    repo, sha = _make_repo(tmp_path)
+    remote_root = tmp_path / "remotes"
+
+    def fake_verify(repo_path, push_target, expected_sha, *, secrets=(), display="remote"):
+        raise GitRemoteError("remote verification failed: simulated mismatch")
+
+    real_push_git = git_remote._push_git
+
+    def wrapped_push(repo_path, push_target, display, *, secrets):
+        real_push_git(repo_path, push_target, display, secrets=secrets)
+
+    monkeypatch.setattr(git_remote, "verify_remote_head", fake_verify)
+    with pytest.raises(GitRemoteError) as excinfo:
+        push_product_repo(
+            repo,
+            "refund-desk",
+            str(remote_root),
+            fallback_repo_url="https://github.com/example/fallback.git",
+        )
+    assert "remote verification failed" in str(excinfo.value)
+    assert _git(remote_root / "refund-desk.git", "rev-parse", "refs/heads/main").strip() == sha
