@@ -1,0 +1,211 @@
+{
+  "all_caught": true,
+  "caught": 8,
+  "generated_at": "2026-12-17T05:19:06.801+00:00",
+  "missed": 0,
+  "mutations": [
+    {
+      "caught": true,
+      "description": "Remove rule G1 from saved and committed molds",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1 is missing from saved mold",
+        "rule G1 is missing from committed mold"
+      ],
+      "id": "drop_rule",
+      "missing_rules": [
+        "G1"
+      ],
+      "name": "drop_rule",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Change a money/approval threshold on rule G6",
+      "detected_by": [
+        "G6"
+      ],
+      "expected_detection": [
+        "G6"
+      ],
+      "failed_checks": [
+        "examiner_rule_G6_financial_rules"
+      ],
+      "failed_rules": [
+        "G6"
+      ],
+      "failure_messages": [
+        "rule G6: structured_facts.amounts_cents [10277] does not match statement amounts [2500]"
+      ],
+      "id": "change_threshold",
+      "missing_rules": [],
+      "name": "change_money_or_approval_threshold",
+      "rule_id": "G6"
+    },
+    {
+      "caught": true,
+      "description": "Change category of rule G6 to a different valid category",
+      "detected_by": [
+        "G6"
+      ],
+      "expected_detection": [
+        "G6"
+      ],
+      "failed_checks": [
+        "examiner_rule_G6_financial_rules"
+      ],
+      "failed_rules": [
+        "G6"
+      ],
+      "failure_messages": [
+        "rule G6 category 'inputs' does not match examiner spec 'financial_rules'"
+      ],
+      "id": "change_category",
+      "missing_rules": [],
+      "name": "change_rule_category",
+      "rule_id": "G6"
+    },
+    {
+      "caught": true,
+      "description": "Remove source/conversation grounding from rule G1",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1: rule missing source object",
+        "rule G1: modified rule source missing change provenance"
+      ],
+      "id": "remove_source",
+      "missing_rules": [],
+      "name": "remove_rule_source",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Rewrite statement and category of rule G1 only in the committed mold",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1 category differs between saved and committed mold",
+        "rule G1 statement differs between saved and committed mold"
+      ],
+      "id": "tamper_committed",
+      "missing_rules": [],
+      "name": "tamper_committed_mold",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Duplicate rule id G1",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "duplicate rule id G1 in saved mold",
+        "duplicate rule id G1 in committed mold"
+      ],
+      "id": "duplicate_rule_id",
+      "missing_rules": [],
+      "name": "duplicate_rule_id",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Tamper default flag/provenance on rule G1",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1 is_default True does not match examiner spec False",
+        "rule G1: default rule missing rationale",
+        "rule G1: default rule missing risk"
+      ],
+      "id": "default_provenance",
+      "missing_rules": [],
+      "name": "remove_default_flag_or_provenance",
+      "rule_id": "G1"
+    },
+    {
+      "caught": true,
+      "description": "Flip a structured_facts value on rule G1 while leaving its statement unchanged",
+      "detected_by": [
+        "G1"
+      ],
+      "expected_detection": [
+        "G1"
+      ],
+      "failed_checks": [
+        "examiner_rule_G1_eligibility"
+      ],
+      "failed_rules": [
+        "G1"
+      ],
+      "failure_messages": [
+        "rule G1: structured_facts.days [151] does not match statement days [14]"
+      ],
+      "id": "flip_structured_fact",
+      "missing_rules": [],
+      "name": "flip_structured_fact_value",
+      "rule_id": "G1"
+    }
+  ],
+  "product_id": "harbor-clinic",
+  "rule_count": 11,
+  "spec_count": 11,
+  "specification": {
+    "product_id": "harbor-clinic",
+    "rule_count": 11,
+    "spec_count": 11,
+    "version": "2.0.0"
+  },
+  "total": 8,
+  "version": "2.0.0"
+}

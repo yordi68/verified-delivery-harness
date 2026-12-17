@@ -23,6 +23,7 @@ from harness.mcp.authentication import StandardWebhooksAuthMiddleware, parse_web
 from harness.mcp.tools import build_mcp_server
 from harness.orchestration.orchestrator import Orchestrator
 from harness.redaction import register_secret
+from harness.runtime.dispatch import select_webhook_handler
 from harness.runtime.traffic import TrafficRouter
 from harness.service import HarnessService
 from harness.storage.database import Database
@@ -47,6 +48,8 @@ class HarnessRuntime:
         register_secret(registration_secret)
         if settings.model_api_key is not None:
             register_secret(settings.model_api_key.get_secret_value())
+        if settings.git_token is not None:
+            register_secret(settings.git_token.get_secret_value())
         configure_logging(settings.logs_dir, settings.log_level)
 
         self.db = Database(settings.db_path)
@@ -134,15 +137,30 @@ def create_app(settings: Settings | None = None) -> Starlette:
         raw_body = await request.body()
         headers = dict(request.headers)
         try:
-            from harness.runtime.delivery_handler import handle_inbound_webhook
-
-            result = await run_in_threadpool(
-                handle_inbound_webhook,
-                product_id,
-                raw_body,
-                headers,
+            handler_kind = select_webhook_handler(
                 db_path=str(settings.db_path),
+                product_id=product_id,
             )
+            if handler_kind == "generic":
+                from harness.runtime.generic_handler import handle_inbound_webhook_generic
+
+                result = await run_in_threadpool(
+                    handle_inbound_webhook_generic,
+                    product_id,
+                    raw_body,
+                    headers,
+                    db_path=str(settings.db_path),
+                )
+            else:
+                from harness.runtime.delivery_handler import handle_inbound_webhook
+
+                result = await run_in_threadpool(
+                    handle_inbound_webhook,
+                    product_id,
+                    raw_body,
+                    headers,
+                    db_path=str(settings.db_path),
+                )
             if inspect.isawaitable(result):
                 result = await result
             status_code, payload = result

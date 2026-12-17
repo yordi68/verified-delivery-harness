@@ -1309,3 +1309,80 @@ async def test_discovery_uses_dynamic_stakeholder_ids_from_brief(
     assert asked_person_ids
     for rule in mold["rules"]:
         assert rule["source"]["conversation_id"] in details["conversation_ids"]
+
+
+async def test_focused_generic_harbor_discovery_stays_compact(
+    settings: Settings, db: Database, evidence: EvidenceLedger
+):
+    people = [
+        {
+            "person_id": "maya",
+            "name": "Maya Patel",
+            "role": "clinic operations lead",
+            "ask_about": "booking policy, approvals, success measures",
+        },
+        {
+            "person_id": "devon",
+            "name": "Devon Brooks",
+            "role": "front desk lead",
+            "ask_about": "booking flow, confirmations, waitlist",
+        },
+        {
+            "person_id": "nina",
+            "name": "Nina Alvarez",
+            "role": "billing lead",
+            "ask_about": "late cancellation fees, duplicate charges, money calls",
+        },
+        {
+            "person_id": "omar",
+            "name": "Omar Haddad",
+            "role": "IT",
+            "ask_about": "systems, retries, duplicate events, services",
+        },
+    ]
+    answers = {
+        "maya": (
+            "Routine appointments within the next 14 days can be booked directly (G1). "
+            "Appointments more than 14 days ahead need coordinator approval in "
+            "scheduling-approvals (G2). We aim for 90% of routine requests handled "
+            "without a person and zero double bookings."
+        ),
+        "devon": (
+            "Every request needs a request_id before acting (G3). Every booked "
+            "appointment gets a confirmation notification (G4). Tour requests go on the "
+            "waitlist when no slot is available (G5)."
+        ),
+        "nina": (
+            "A cancellation less than 24 hours before the slot start is charged a $25 "
+            "late fee to the original payment method (G6). Put an idempotency_key on "
+            "every booking, charge and notification call."
+        ),
+        "omar": (
+            "The clinic service sometimes returns 503, so retry. Approval decisions "
+            "arrive as approval.decided events and can arrive twice. Duplicate events "
+            "must not double-book or double-charge."
+        ),
+    }
+    fake = FakeWorld(people=people, answers=answers)
+    engine = _engine(settings, db, evidence, client=fake)
+
+    details = await engine.discover(_order(order_id="order-focused-harbor"))
+
+    assert details["mode"] == "discovery"
+    assert details["warnings"] == []
+    assert details["questions_asked"] == len(fake.calls)
+    assert 0 < details["questions_asked"] <= 28
+    assert details["questions_asked"] < 34
+    records = _conversation_records(settings, "run-1", "order-focused-harbor")
+    ask_records = [record for record in records if record["event"] == "world_ask"]
+    assert len(ask_records) == details["questions_asked"]
+    assert all(record["data"]["plan"] == "generic" for record in ask_records)
+    stage_counts: dict[str, int] = {}
+    for record in ask_records:
+        stage = record["data"]["stage"]
+        stage_counts[stage] = stage_counts.get(stage, 0) + 1
+    assert stage_counts["role_specific"] <= STAGE_ALLOCATIONS["role_specific"]
+    assert stage_counts.get("general", 0) <= STAGE_ALLOCATIONS["general"]
+    assert stage_counts.get("contradictions_followups", 0) <= 6
+    row = await db.get_mold("scheduling-desk", "1.0.0")
+    assert row is not None and validate_mold_traceability(row["content"]) == []

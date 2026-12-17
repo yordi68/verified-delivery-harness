@@ -32,6 +32,11 @@ from typing import Any
 from harness.config import Settings
 from harness.discovery.mold import validate_mold_traceability
 from harness.storage.database import Database
+from harness.verification.examiner import (
+    evaluate_checks,
+    generate_checks,
+    write_check_specs,
+)
 
 logger = logging.getLogger("harness.verification")
 
@@ -285,6 +290,114 @@ async def _mold_artifact_check(
         }
     check = _check("mold_artifact", "failed" if errors else "passed", details)
     return check, saved_content, committed_mold, legacy_placeholder
+
+
+async def _known_conversation_ids(db: Database) -> set[int] | None:
+    try:
+        rows = await db.list_conversations()
+    except Exception as exc:
+        logger.warning("release_gate_conversations_lookup_failed", extra={"error": str(exc)})
+        rows = []
+    ids: set[int] = set()
+    for row in rows:
+        try:
+            ids.add(int(row["id"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return ids if ids else None
+
+
+async def _examiner_checks(
+    settings: Settings,
+    db: Database,
+    order: dict[str, Any],
+    candidate: dict[str, Any],
+    saved_content: Any,
+    committed_mold: Any,
+    legacy_placeholder: bool,
+    artifact_ok: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    product_id = str(order.get("product_id") or candidate.get("product_id") or "")
+    version = candidate.get("version")
+    version_text = version if isinstance(version, str) else ""
+    if not artifact_ok and not isinstance(saved_content, dict):
+        return (
+            _check("examiner_checks", "skipped", {"reason": "skipped_mold_artifact_unverified"}),
+            [],
+        )
+    if legacy_placeholder:
+        saved_mold = (
+            saved_content
+            if isinstance(saved_content, dict)
+            else committed_mold
+            if isinstance(committed_mold, dict)
+            else {}
+        )
+        committed_for_eval = committed_mold if isinstance(committed_mold, dict) else None
+    else:
+        if isinstance(saved_content, dict) and not _is_placeholder_mold(saved_content):
+            saved_mold = saved_content
+        elif isinstance(committed_mold, dict):
+            saved_mold = committed_mold
+        else:
+            saved_mold = {}
+        committed_for_eval = committed_mold if isinstance(committed_mold, dict) else None
+    try:
+        specs = generate_checks(saved_mold, product_id=product_id, version=version_text)
+    except (TypeError, ValueError) as exc:
+        return (
+            _check(
+                "examiner_checks",
+                "failed",
+                {"errors": [f"examiner spec generation failed: {exc}"], "stage": "generate_checks"},
+            ),
+            [],
+        )
+    try:
+        spec_path = write_check_specs(settings, product_id, version_text, specs)
+    except (OSError, ValueError) as exc:
+        return (
+            _check(
+                "examiner_checks",
+                "failed",
+                {"errors": [f"failed to write examiner check specs: {exc}"], "stage": "write_specs"},
+            ),
+            [],
+        )
+    known_ids = await _known_conversation_ids(db)
+    summary = evaluate_checks(
+        specs,
+        saved_mold=saved_mold,
+        committed_mold=committed_for_eval,
+        known_conversation_ids=known_ids,
+    )
+    rule_checks = list(summary.get("checks") or [])
+    details = dict(summary)
+    details["spec_path"] = str(spec_path)
+    if summary.get("skipped") and legacy_placeholder:
+        details["skipped_legacy_placeholder"] = True
+        if not details.get("reason"):
+            details["reason"] = "no_rules_legacy_placeholder"
+    outcome = "passed" if summary.get("passed") else "failed"
+    if outcome == "failed":
+        errors: list[str] = []
+        for check in rule_checks:
+            if check.get("outcome") != "failed":
+                continue
+            for failure in (check.get("details") or {}).get("failures") or []:
+                errors.append(f"{check.get('rule_id')}: {failure}")
+        if summary.get("missing_rules"):
+            errors.append(
+                "missing rules: " + ", ".join(str(item) for item in summary["missing_rules"])
+            )
+        if summary.get("uncovered_rules"):
+            errors.append(
+                "uncovered rules: " + ", ".join(str(item) for item in summary["uncovered_rules"])
+            )
+        if not errors:
+            errors.append("examiner checks failed")
+        details["errors"] = errors[:50]
+    return _check("examiner_checks", outcome, details), rule_checks
 
 
 def _has_trailer(body: str, key: str, value: str) -> bool:
@@ -638,6 +751,17 @@ async def evaluate_candidate(
             artifact_check["outcome"] != "failed",
         )
     )
+    examiner_check, examiner_rule_checks = await _examiner_checks(
+        settings,
+        db,
+        order,
+        candidate,
+        saved_content,
+        committed_mold,
+        legacy_placeholder,
+        artifact_check["outcome"] != "failed",
+    )
+    checks.append(examiner_check)
 
     checks.append(await _version_semantics_check(db, order, candidate))
     checks.append(_health_check(candidate, health_ok))
@@ -662,6 +786,22 @@ async def evaluate_candidate(
             check_name=check["name"],
             outcome=check["outcome"],
             details=check.get("details") or {},
+        )
+    for rule_check in examiner_rule_checks:
+        await db.insert_check(
+            product_id=product_id,
+            version=candidate.get("version"),
+            run_id=order.get("run_id"),
+            order_id=order.get("order_id"),
+            rule_id=rule_check.get("rule_id"),
+            check_name=rule_check.get("check_name"),
+            outcome=rule_check.get("outcome"),
+            details={
+                "category": rule_check.get("category"),
+                "repeat_runs": rule_check.get("repeat_runs"),
+                "runs": rule_check.get("runs"),
+                "details": rule_check.get("details"),
+            },
         )
 
     if failed:

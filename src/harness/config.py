@@ -77,6 +77,12 @@ class Settings(BaseSettings):
     product_port_max: int = Field(default=9800, validation_alias="PRODUCT_PORT_MAX")
 
     # Model gateway (reserved for later sprints; read now so sandbox env is understood)
+    model_openai_base_url: str | None = Field(
+        default=None, validation_alias="SIMHOURS_MODEL_OPENAI_BASE_URL"
+    )
+    model_anthropic_base_url: str | None = Field(
+        default=None, validation_alias="SIMHOURS_MODEL_ANTHROPIC_BASE_URL"
+    )
     model_api_key: SecretStr | None = Field(default=None, validation_alias="SIMHOURS_MODEL_API_KEY")
     model_budget_usd: float | None = Field(default=None, validation_alias="SIMHOURS_BUDGET_USD")
     git_remote: str | None = Field(default=None, validation_alias="SIMHOURS_GIT_REMOTE")
@@ -144,6 +150,10 @@ class Settings(BaseSettings):
     def products_dir(self) -> Path:
         return self.data_dir / "products"
 
+    @property
+    def examiner_dir(self) -> Path:
+        return self.data_dir / "examiner"
+
     def ensure_dirs(self) -> None:
         for path in (
             self.data_dir,
@@ -153,5 +163,6 @@ class Settings(BaseSettings):
             self.reports_dir,
             self.logs_dir,
             self.products_dir,
+            self.examiner_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)

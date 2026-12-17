@@ -137,6 +137,24 @@ def _github_owner_repo(hostname: str, path: str) -> tuple[str | None, str | None
     return owner, repo
 
 
+def _is_existing_bare_repo(path: Path) -> bool:
+    try:
+        if not path.is_dir():
+            return False
+        proc = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--is-bare-repository"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+
 def resolve_remote_target(
     remote: str,
     product_id: str,
@@ -166,12 +184,16 @@ def resolve_remote_target(
             raise GitRemoteError("file:// git remote has no path")
         has_placeholder = "{product_id}" in raw_path
         expanded = raw_path.replace("{product_id}", product) if has_placeholder else raw_path
-        exact = has_placeholder or raw_path.rstrip("/\\").endswith(".git")
         path = Path(expanded).expanduser()
-        if not exact:
-            path = path / f"{product}.git"
         if not path.is_absolute():
             path = Path.cwd() / path
+        exact = (
+            has_placeholder
+            or raw_path.rstrip("/\\").endswith(".git")
+            or _is_existing_bare_repo(path)
+        )
+        if not exact:
+            path = path / f"{product}.git"
         return ResolvedRemote(
             kind="local",
             push_target=str(path),
@@ -218,12 +240,16 @@ def resolve_remote_target(
     # Local filesystem path.
     has_placeholder = "{product_id}" in raw
     expanded = raw.replace("{product_id}", product) if has_placeholder else raw
-    exact = has_placeholder or raw.rstrip("/\\").endswith(".git")
     path = Path(expanded).expanduser()
-    if not exact:
-        path = path / f"{product}.git"
     if not path.is_absolute():
         path = Path.cwd() / path
+    exact = (
+        has_placeholder
+        or raw.rstrip("/\\").endswith(".git")
+        or _is_existing_bare_repo(path)
+    )
+    if not exact:
+        path = path / f"{product}.git"
     return ResolvedRemote(
         kind="local",
         push_target=str(path),
@@ -411,7 +437,7 @@ def _github_push_url(target: str, token: str) -> str:
         parts = urlsplit(target)
     except ValueError:
         return target
-    if (parts.hostname or "").lower() != "github.com":
+    if parts.scheme.lower() != "https" or not parts.hostname:
         return target
     if parts.username is not None:
         return target
@@ -505,7 +531,7 @@ def push_product_repo(
             ensure_github_repository(resolved.owner, resolved.repo, token_text)
 
         push_target = resolved.push_target
-        if token_text and resolved.hostname == "github.com":
+        if token_text:
             push_target = _github_push_url(push_target, token_text)
         secrets.append(push_target)
         _push_git(

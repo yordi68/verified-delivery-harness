@@ -87,9 +87,23 @@ def _valid_mold(order: dict, version: str, conversation_id: int) -> dict:
                 "name": "Refund window",
                 "category": "inputs",
                 "statement": "Returns within 30 days are eligible for a refund.",
+                "structured_facts": {"days": 30},
                 "source": {"conversation_id": conversation_id, "event": "world_ask"},
                 "reason": "Stated in a recorded conversation",
-            }
+            },
+            {
+                "id": "R2",
+                "name": "Approval threshold",
+                "category": "approvals",
+                "statement": "Refunds above $250 require manager approval.",
+                "structured_facts": {
+                    "amounts_cents": [25000],
+                    "approval_limit_cents": 25000,
+                    "inclusive": False,
+                },
+                "source": {"conversation_id": conversation_id, "event": "world_ask"},
+                "reason": "Stated in a recorded conversation",
+            },
         ],
         objectives=[],
         delivery_types=[],
@@ -211,16 +225,88 @@ async def test_gate_passes_normal_discovery_build_and_persists_checks(db, settin
         "mold_artifact": "passed",
         "commit_trailers": "passed",
         "mold_traceability": "passed",
+        "examiner_checks": "passed",
         "version_semantics": "passed",
         "health": "passed",
     }
 
     rows = await _checks_rows(db, order["order_id"])
-    assert [row["check_name"] for row in rows] == [c["name"] for c in result["checks"]]
+    gate_rows = [row for row in rows if row["rule_id"] is None]
+    rule_rows = [row for row in rows if row["rule_id"] is not None]
+    assert [row["check_name"] for row in gate_rows] == [c["name"] for c in result["checks"]]
+    examiner = next(c for c in result["checks"] if c["name"] == "examiner_checks")
+    assert [row["check_name"] for row in rule_rows] == [
+        c["check_name"] for c in examiner["details"]["checks"]
+    ]
+    assert [row["rule_id"] for row in rule_rows] == ["R1", "R2"]
     assert all(row["outcome"] == "passed" for row in rows)
     assert all(row["product_id"] == order["product_id"] for row in rows)
     assert all(row["version"] == "1.0.0" for row in rows)
     assert all(row["run_id"] == order["run_id"] for row in rows)
+
+
+async def test_gate_writes_examiner_specs_outside_product_repo_and_records_money_runs(db, settings):
+    order = _order()
+    release = await _build_candidate(db, settings, order)
+
+    result = await evaluate_candidate(settings, db, order, release, health_ok=True)
+
+    examiner = next(c for c in result["checks"] if c["name"] == "examiner_checks")
+    details = examiner["details"]
+    assert details["passed"] is True
+    assert details["rule_count"] == 2
+    spec_path = Path(details["spec_path"])
+    assert spec_path == settings.examiner_dir / order["product_id"] / "v1.0.0.json"
+    assert spec_path.exists()
+    assert settings.products_dir not in spec_path.parents
+    repo = settings.products_dir / order["product_id"]
+    assert not any(path.name.startswith("examiner") for path in repo.rglob("*"))
+    spec_doc = json.loads(spec_path.read_text(encoding="utf-8"))
+    assert spec_doc["product_id"] == order["product_id"]
+    assert spec_doc["version"] == "1.0.0"
+    assert spec_doc["rule_count"] == 2
+    assert spec_doc["generated_at"]
+    assert spec_doc["coverage"]["rule_ids"] == ["R1", "R2"]
+    assert spec_doc["coverage"]["missing_rule_ids"] == []
+    checks = {check["rule_id"]: check for check in details["checks"]}
+    assert checks["R2"]["repeat_runs"] == 2
+    assert len(checks["R2"]["runs"]) == 2
+    assert all(run["outcome"] == "passed" for run in checks["R2"]["runs"])
+    assert checks["R1"]["repeat_runs"] == 1
+    rows = await _checks_rows(db, order["order_id"])
+    money_rows = [row for row in rows if row["rule_id"] == "R2"]
+    assert len(money_rows) == 1
+    money_details = json.loads(money_rows[0]["details_json"])
+    assert money_details["repeat_runs"] == 2
+    assert len(money_details["runs"]) == 2
+
+
+async def test_gate_fails_when_examiner_structured_facts_check_fails(db, settings):
+    order = _order()
+    release = await _build_candidate(db, settings, order)
+    saved = await db.get_mold(order["product_id"], "1.0.0")
+    assert saved is not None
+    mold = saved["content"]
+    r1 = next(rule for rule in mold["rules"] if rule["id"] == "R1")
+    r1["structured_facts"]["days"] = 60
+    candidate = await _write_and_commit_mold(db, settings, order, release, mold)
+
+    error = await _fail_gate(db, settings, order, candidate)
+    artifact = next(c for c in error.checks if c["name"] == "mold_artifact")
+    assert artifact["outcome"] == "passed"
+    trace = next(c for c in error.checks if c["name"] == "mold_traceability")
+    assert trace["outcome"] == "passed"
+    examiner = next(c for c in error.checks if c["name"] == "examiner_checks")
+    assert examiner["outcome"] == "failed"
+    assert examiner["details"]["failed_rules"] == ["R1"]
+    assert any("structured_facts.days" in message for message in examiner["details"]["errors"])
+    rows = await _checks_rows(db, order["order_id"])
+    failed_rule_rows = [
+        row for row in rows if row["rule_id"] == "R1" and row["outcome"] == "failed"
+    ]
+    assert len(failed_rule_rows) == 1
+    assert failed_rule_rows[0]["check_name"].startswith("examiner_rule_R1_")
+    assert any(row["check_name"] == "examiner_checks" and row["outcome"] == "failed" for row in rows)
 
 
 async def test_gate_passes_change_order_major_version_bump(db, settings):
@@ -301,6 +387,7 @@ async def test_gate_fails_tampered_or_missing_committed_mold(db, settings, tampe
     else:
         data = json.loads(mold_path.read_text(encoding="utf-8"))
         data["tampered"] = True
+        data["rules"][0]["statement"] = "Tampered committed statement."
         mold_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     candidate = await _rewrite_commit(
         db,
@@ -317,6 +404,10 @@ async def test_gate_fails_tampered_or_missing_committed_mold(db, settings, tampe
     assert any(expected in message for message in artifact["details"]["errors"])
     repo_check = next(c for c in error.checks if c["name"] == "repo_traceability")
     assert repo_check["outcome"] == "passed"
+    examiner = next(c for c in error.checks if c["name"] == "examiner_checks")
+    if tamper == "tampered":
+        assert examiner["outcome"] == "failed"
+        assert "R1" in examiner["details"]["failed_rules"]
 
 
 async def test_gate_fails_missing_mold_in_database(db, settings):
@@ -432,8 +523,13 @@ async def test_gate_skips_traceability_for_legacy_placeholder_fallback(db, setti
     outcomes = {check["name"]: check["outcome"] for check in result["checks"]}
     assert outcomes["mold_traceability"] == "skipped"
     assert outcomes["mold_artifact"] == "passed"
+    assert outcomes["examiner_checks"] == "passed"
     trace = next(c for c in result["checks"] if c["name"] == "mold_traceability")
     assert trace["details"]["reason"] == "skipped_legacy_placeholder"
+    examiner = next(c for c in result["checks"] if c["name"] == "examiner_checks")
+    assert examiner["details"]["skipped"] is True
+    assert examiner["details"]["skipped_legacy_placeholder"] is True
+    assert examiner["details"]["reason"] == "no_rules_legacy_placeholder"
 
     rows = await _checks_rows(db, order["order_id"])
     skipped = [row for row in rows if row["check_name"] == "mold_traceability"]
@@ -521,12 +617,14 @@ async def test_orchestrator_test_stage_records_gate_checks(db, settings):
     assert details["health"] is True
     assert details["check_outcomes"]["health"] == "passed"
     assert details["check_outcomes"]["mold_traceability"] == "passed"
+    assert details["check_outcomes"]["examiner_checks"] == "passed"
     assert {check["name"] for check in details["checks"]} >= {
         "release_shape",
         "repo_traceability",
         "mold_artifact",
         "commit_trailers",
         "mold_traceability",
+        "examiner_checks",
         "version_semantics",
         "health",
     }

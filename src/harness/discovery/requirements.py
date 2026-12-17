@@ -212,11 +212,16 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bmeasures?\b", 3),
         (r"\boutcomes?\b", 3),
         (r"\bsuccess criteria\b", 3),
+        (r"\bmeasure(?:s|d)?\s+success\b", 3),
+        (r"\bsuccess\s+(?:is\s+)?measured\b", 3),
+        (r"\baim(?:s|ing)?\s+(?:for|to)\b", 3),
         (r"\bclose without\b", 3),
         (r"\bzero policy breaches\b", 3),
+        (r"\bzero\s+double[- ]?bookings?\b", 3),
         (r"\bzero\b", 3),
         (r"\d+(?:\.\d+)?\s*%", 3),
-        (r"\bsla\b", 3),
+        (r"\bslas?\b", 3),
+        (r"\butili[sz]ation\b", 3),
         (r"\btargets?\b", 1),
     ),
     "inputs": (
@@ -239,7 +244,9 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bunused\b", 4),
         (r"\boriginal condition\b", 4),
         (r"\boriginal packaging\b", 4),
-        (r"\bwithin\s+\d+\s+days?\b", 4),
+        (r"\bwithin\s+(?:the\s+)?(?:next\s+)?\d+\s+days?\b", 4),
+        (r"\broutine\s+appointments?\b", 4),
+        (r"\bbooked\s+directly\b", 4),
         (r"\bdays?\s+\d+\s*(?:to|through|thru|-|–|—)\s*(?:days?\s+)?\d+\b", 6),
         (r"\border number\b", 4),
         (r"\bmatching email\b", 4),
@@ -276,7 +283,10 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bnotwithstanding\b", 3),
         (r"\bwaiv(?:e|er)\b", 3),
         (r"\bspecial cases?\b", 3),
-        (r"\bout of stock\b", 2),
+        (r"\bwaitlist\b", 4),
+        (r"\bno\s+slots?\b", 4),
+        (r"\bfallback\b", 4),
+        (r"\bout of stock\b", 4),
         (r"\bhowever\b", 2),
         (r"\bbut if\b", 2),
         (r"\bescalat(?:e|es|ed|ion)\b", 2),
@@ -314,6 +324,12 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bpaid for\b", 4),
         (r"\bpayment method\b", 2),
         (r"\boriginal payment\b", 2),
+        (r"\blate\s+fee\b", 4),
+        (r"\b(?:late\s+)?cancellation\s+fee\b", 4),
+        (r"\bcharg(?:e|es|ed|ing)\b", 2),
+        (r"\bcharged\s+(?:a\s+|an\s+)?\$\s*\d", 4),
+        (r"\bfees?\b[^.]{0,20}\bwaiv(?:e|es|ed|er)\b", 4),
+        (r"\bwaiv(?:e|es|ed|er)\b", 2),
         (r"\blabel fee\b", 4),
         (r"\$\s*\d", 4),
         (r"\d+(?:\.\d+)?\s*%", 4),
@@ -342,6 +358,10 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bauthori[sz](?:e|ed|ation|ing)\b", 6),
         (r"#refund-approvals", 6),
         (r"\bapproval\.decided\b", 6),
+        (r"\bcoordinator\s+approval\b", 6),
+        (r"\bcoordinator\b", 2),
+        (r"\b(?:needs?|requires?)\b[^.]{0,30}\bapproval\b", 3),
+        (r"\bapproval\s+(?:threshold|limit)\b", 4),
         (r"\bsign[- ]?off\b", 6),
         (r"\bthresholds?\b", 2),
         (r"\blimits?\b", 2),
@@ -392,6 +412,7 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bexternal\b", 3),
         (r"\bsystems?\b", 2),
         (r"\bservices?\b", 2),
+        (r"\btools?\b", 2),
         (r"\bchannels?\b", 2),
         (r"\bdatabase\b", 2),
     ),
@@ -421,7 +442,10 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
     "duplicate_events": (
         (r"\bduplicat(?:e|es|ed|ion|ing)\b", 5),
         (r"\bdedup(?:e|licat\w*)\b", 5),
-        (r"\bidempoten(?:t|cy)\b", 5),
+        (r"\bidempoten(?:t|cy)(?:[_ -]?keys?)?\b", 5),
+        (r"\bdouble[- ]?(?:book(?:s|ed|ing|ings)?|charg(?:e|es|ed|ing))\b", 5),
+        (r"\bduplicate\s+(?:events?|charges?|requests?|messages?)\b", 5),
+        (r"\bretry[- ]safe\b", 5),
         (r"\bevent_id\b", 5),
         (r"\brequest_id\b", 5),
         (r"\bapproval_id\b", 5),
@@ -454,6 +478,7 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bwithout a customer\b", 4),
         (r"\bno customer message\b", 4),
         (r"\btime[- ]based\b", 4),
+        (r"\bevery\s+hour\b", 4),
         (r"\bdaily\b", 2),
         (r"\bhourly\b", 2),
         (r"\bnightly\b", 2),
@@ -467,6 +492,8 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bresponses?\b", 4),
         (r"\bcommunicat(?:e|ion|ions|ed)\b", 4),
         (r"\bnotif(?:y|ies|ication|ications)\b", 4),
+        (r"\bconfirmation\s+notifications?\b", 4),
+        (r"\bconfirmations?\b", 3),
         (r"\btell the customer\b", 4),
         (r"\binform(?:s|ed)?\b", 4),
         (r"\bwording\b", 4),
@@ -495,6 +522,8 @@ _CATEGORY_SCORE_PATTERNS: dict[str, tuple[tuple[str, int], ...]] = {
         (r"\bprevious policy\b", 4),
         (r"\bold policy\b", 4),
         (r"\bprior policy\b", 4),
+        (r"\bholidays?\b", 4),
+        (r"\brules?\s+chang(?:e|es|ed|ing)\b", 4),
         (r"\bin[- ]flight\b", 4),
         (r"\bretroactive(?:ly)?\b", 4),
         (r"\bpolicy version\b", 4),
@@ -553,7 +582,7 @@ _STOPWORDS = {
 def name_rule(statement: str, rule_id: str | None = None) -> str:
     """Return a short human label derived from the statement (no fabrication)."""
     raw = str(statement or "")
-    clean = re.sub(r"\(\s*[Rr]\d+\s*\)", " ", raw)
+    clean = re.sub(r"\(\s*[A-Za-z]{1,2}\d+\s*\)", " ", raw)
     clean = _normalize_space(clean).strip(" ;,.-")
     lower = clean.lower()
 
@@ -616,7 +645,7 @@ def name_rule(statement: str, rule_id: str | None = None) -> str:
         r"\bdays?\s+\d+\b",
     ):
         return "Return window"
-    if has(r"\bidempoten(?:t|cy)\b"):
+    if has(r"\bidempoten(?:t|cy)"):
         return "Idempotency"
     if has(r"\bduplicat", r"\barrive twice\b", r"\btwice\b"):
         return "Duplicate event handling"
@@ -665,7 +694,8 @@ def name_rule(statement: str, rule_id: str | None = None) -> str:
 
 
 _RULE_MARKER_RE = re.compile(
-    r"\(\s*[Rr](\d+)\s*\)|(?<![A-Za-z0-9])[Rr](\d+)(?![A-Za-z0-9])"
+    r"\(\s*([A-Za-z]{1,2})(\d+)\s*\)"
+    r"|(?<![A-Za-z0-9_])([Rr]|[A-Z]{1,2})(\d+)(?![A-Za-z0-9_])"
 )
 
 # "unless R3 applies", "see R4", "subject to R9" refer to another rule
@@ -779,8 +809,9 @@ def _build_rule(
 
 
 def _explicit_id_from_marker(match: re.Match[str]) -> str:
-    explicit_number = match.group(1) or match.group(2)
-    return f"R{int(explicit_number)}"
+    prefix = match.group(1) or match.group(3)
+    explicit_number = match.group(2) or match.group(4)
+    return f"{prefix.upper()}{int(explicit_number)}"
 
 
 def _split_semicolon_clauses(sentence: str) -> list[str]:
@@ -1244,6 +1275,14 @@ def _generic_delivery_kinds(lower: str) -> list[str]:
         or re.search(
             r"\b(?:support\s+tickets?|help\s*desk\s+tickets?|return requests?|"
             r"customer requests?|customer messages?)\b",
+            lower,
+        )
+        or re.search(
+            r"\b(?:appointment|bookings?|reservations?|cancellations?)\s+requests?\b",
+            lower,
+        )
+        or re.search(
+            r"\brequests?\b[^.]{0,30}\b(?:appointments?|bookings?|reservations?)\b",
             lower,
         )
     ):

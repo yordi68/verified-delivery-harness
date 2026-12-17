@@ -1,0 +1,822 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping
+
+import httpx
+
+from harness.redaction import register_secret
+
+
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s?#@]+@")
+_URL_QUERY_RE = re.compile(
+    r"([?&][^=\s&#]*(?:key|token|secret|signature|password)[^=\s&#]*=)([^&#\s]*)",
+    re.IGNORECASE,
+)
+
+
+class GatewayError(RuntimeError):
+    def __init__(self, message: str, *, code: str = "error", transient: bool = False) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.transient = transient
+
+
+@dataclass
+class ModelResult:
+    text: str
+    model: str
+    provider: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    raw: dict[str, Any] | None = None
+
+
+def _http_transport(
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout: float,
+) -> Any:
+    return httpx.post(url, headers=headers, json=payload, timeout=timeout)
+
+
+def _clean_str(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            return text
+    return None
+
+
+def _first_str(*values: Any) -> str | None:
+    for value in values:
+        text = _clean_str(value)
+        if text is not None:
+            return text
+    return None
+
+
+def _env_value(environ: Mapping[str, str], key: str) -> str | None:
+    value = environ.get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _to_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _finite_nonnegative(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
+def _parse_budget(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    if parsed < 0.0:
+        return 0.0
+    return parsed
+
+
+def _positive_timeout(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _to_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _pick_int(mapping: dict[str, Any], *keys: str) -> int:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            parsed = _to_int(mapping[key])
+            if parsed is not None:
+                return parsed
+    return 0
+
+
+def _first_model_name(value: Any) -> str | None:
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return _first_model_name(parsed)
+        for part in raw.split(","):
+            item = part.strip()
+            if item:
+                return item
+        return None
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+            if isinstance(item, dict):
+                nested = _first_str(item.get("model"), item.get("id"), item.get("name"))
+                if nested is not None:
+                    return nested
+    return None
+
+
+def _normalise_url(url: str, provider: str) -> str:
+    base = url.strip().rstrip("/")
+    if base.endswith("/chat/completions") or base.endswith("/messages"):
+        return base
+    if provider == "anthropic":
+        suffix = "/messages"
+    else:
+        suffix = "/chat/completions"
+    if base.endswith("/v1"):
+        return base + suffix
+    return base + "/v1" + suffix
+
+
+def _content_to_text(content: Any) -> str | None:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                part_type = part.get("type")
+                if part_type in (None, "text", "output_text"):
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        parts.append(text)
+                    elif isinstance(text, dict):
+                        inner = text.get("value")
+                        if isinstance(inner, str):
+                            parts.append(inner)
+        return "".join(parts)
+    if isinstance(content, dict):
+        text = content.get("text")
+        if isinstance(text, str):
+            return text
+    return None
+
+
+def _openai_text(data: dict[str, Any]) -> str:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise GatewayError(
+            "invalid model gateway response: missing choices",
+            code="invalid_response",
+            transient=False,
+        )
+    first = choices[0]
+    if not isinstance(first, dict):
+        raise GatewayError(
+            "invalid model gateway response: malformed choice",
+            code="invalid_response",
+            transient=False,
+        )
+    message = first.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    text = _content_to_text(content)
+    if text is None:
+        legacy = first.get("text")
+        if isinstance(legacy, str):
+            text = legacy
+    if text is None:
+        raise GatewayError(
+            "invalid model gateway response: missing content",
+            code="invalid_response",
+            transient=False,
+        )
+    return text
+
+
+def _anthropic_text(data: dict[str, Any]) -> str:
+    content = data.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise GatewayError(
+            "invalid model gateway response: missing content",
+            code="invalid_response",
+            transient=False,
+        )
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
+def _explicit_cost(data: dict[str, Any], usage: dict[str, Any]) -> float | None:
+    candidates = (
+        data.get("cost_usd"),
+        data.get("cost"),
+        usage.get("cost_usd"),
+        usage.get("cost"),
+    )
+    for value in candidates:
+        parsed = _finite_nonnegative(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _exception_names(exc: BaseException) -> list[str]:
+    names: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for cls in type(current).__mro__:
+            names.append(cls.__name__.lower())
+        current = current.__cause__ or current.__context__
+    return names
+
+
+def _exception_text(exc: BaseException) -> str:
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        parts.append(str(current))
+        current = current.__cause__ or current.__context__
+    return " ".join(parts)
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    names = _exception_names(exc)
+    if any("timeout" in name for name in names):
+        return True
+    text = _exception_text(exc).lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _is_transient_exception(exc: BaseException) -> bool:
+    if _is_timeout_exception(exc):
+        return True
+    names = _exception_names(exc)
+    name_markers = (
+        "connect",
+        "network",
+        "transport",
+        "protocol",
+        "proxy",
+        "pool",
+        "socket",
+        "brokenpipe",
+        "remotedisconnected",
+        "connection",
+        "oserror",
+    )
+    for name in names:
+        if any(marker in name for marker in name_markers):
+            return True
+    text = _exception_text(exc).lower()
+    markers = (
+        "timeout",
+        "timed out",
+        "connection",
+        "connect",
+        "network",
+        "reset",
+        "refused",
+        "broken pipe",
+        "econn",
+        "socket",
+        "ssl",
+        "tls",
+        "temporarily",
+        "unavailable",
+        "overloaded",
+        "rate limit",
+        "too many requests",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "server error",
+        "internal error",
+        "dns",
+        "name resolution",
+        "getaddrinfo",
+        "remote end closed",
+        "disconnected",
+    )
+    return any(marker in text for marker in markers)
+
+
+class ModelGateway:
+    def __init__(
+        self,
+        order_model_gateway: dict[str, Any] | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+        model: str | None = None,
+        timeout_seconds: float = 30.0,
+        budget_usd: float | None = None,
+        initial_spent_usd: float = 0.0,
+        transport: Callable[[str, dict[str, str], dict[str, Any], float], Any] | None = None,
+    ) -> None:
+        env = environ if environ is not None else os.environ
+        cfg = order_model_gateway if isinstance(order_model_gateway, dict) else {}
+        openai_cfg = cfg.get("openai") if isinstance(cfg.get("openai"), dict) else {}
+        anthropic_cfg = cfg.get("anthropic") if isinstance(cfg.get("anthropic"), dict) else {}
+        provider_value = cfg.get("provider")
+        provider_name: str | None = None
+        provider_cfg: dict[str, Any] = {}
+        if isinstance(provider_value, str):
+            provider_name = provider_value.strip().lower() or None
+        elif isinstance(provider_value, dict):
+            provider_cfg = provider_value
+            provider_name = _first_str(
+                provider_cfg.get("name"),
+                provider_cfg.get("provider"),
+                provider_cfg.get("type"),
+            )
+            if provider_name is not None:
+                provider_name = provider_name.lower()
+
+        order_openai_url = _first_str(
+            cfg.get("openai_base_url"),
+            openai_cfg.get("base_url"),
+            openai_cfg.get("openai_base_url"),
+            openai_cfg.get("url"),
+        )
+        order_anthropic_url = _first_str(
+            cfg.get("anthropic_base_url"),
+            anthropic_cfg.get("base_url"),
+            anthropic_cfg.get("anthropic_base_url"),
+            anthropic_cfg.get("url"),
+        )
+        order_base_url = _first_str(
+            cfg.get("base_url"),
+            cfg.get("url"),
+            provider_cfg.get("base_url"),
+            provider_cfg.get("url"),
+        )
+        env_openai_url = _env_value(env, "SIMHOURS_MODEL_OPENAI_BASE_URL")
+        env_anthropic_url = _env_value(env, "SIMHOURS_MODEL_ANTHROPIC_BASE_URL")
+        env_base_url = _env_value(env, "SIMHOURS_MODEL_BASE_URL")
+
+        if order_openai_url is not None:
+            provider = "openai"
+            raw_url = order_openai_url
+        elif order_anthropic_url is not None:
+            provider = "anthropic"
+            raw_url = order_anthropic_url
+        elif order_base_url is not None:
+            provider = "anthropic" if provider_name == "anthropic" else "openai"
+            raw_url = order_base_url
+        elif env_openai_url is not None:
+            provider = "openai"
+            raw_url = env_openai_url
+        elif env_anthropic_url is not None:
+            provider = "anthropic"
+            raw_url = env_anthropic_url
+        elif env_base_url is not None:
+            provider = "anthropic" if provider_name == "anthropic" else "openai"
+            raw_url = env_base_url
+        else:
+            provider = "anthropic" if provider_name == "anthropic" else "openai"
+            raw_url = None
+
+        self.provider = provider
+        selected_cfg = anthropic_cfg if provider == "anthropic" else openai_cfg
+        other_cfg = openai_cfg if provider == "anthropic" else anthropic_cfg
+        self._url = _normalise_url(raw_url, provider) if raw_url is not None else None
+        self._api_key = _first_str(
+            cfg.get("api_key"),
+            cfg.get("key"),
+            cfg.get("token"),
+            selected_cfg.get("api_key"),
+            selected_cfg.get("key"),
+            selected_cfg.get("token"),
+            provider_cfg.get("api_key"),
+            provider_cfg.get("key"),
+            provider_cfg.get("token"),
+            other_cfg.get("api_key"),
+            other_cfg.get("key"),
+            other_cfg.get("token"),
+            _env_value(env, "SIMHOURS_MODEL_API_KEY"),
+        )
+        if self._api_key:
+            register_secret(self._api_key)
+        configured_timeout = _positive_timeout(timeout_seconds)
+        self.timeout_seconds = configured_timeout if configured_timeout is not None else 0.05
+        self._transport = transport if transport is not None else _http_transport
+        initial_spent = _finite_nonnegative(initial_spent_usd)
+        self._spent = initial_spent if initial_spent is not None else 0.0
+
+        budget_candidates = (
+            budget_usd,
+            cfg.get("budget_usd"),
+            selected_cfg.get("budget_usd"),
+            provider_cfg.get("budget_usd"),
+            _env_value(env, "SIMHOURS_BUDGET_USD"),
+        )
+        self._budget = None
+        for candidate in budget_candidates:
+            parsed_budget = _parse_budget(candidate)
+            if parsed_budget is not None:
+                self._budget = parsed_budget
+                break
+
+        input_order_rate = _finite_nonnegative(
+            cfg.get("input_usd_per_mtok")
+            if cfg.get("input_usd_per_mtok") is not None
+            else (
+                selected_cfg.get("input_usd_per_mtok")
+                if selected_cfg.get("input_usd_per_mtok") is not None
+                else provider_cfg.get("input_usd_per_mtok")
+            )
+        )
+        if input_order_rate is None:
+            input_order_rate = _finite_nonnegative(
+                _env_value(env, "SIMHOURS_MODEL_INPUT_USD_PER_MTOK")
+            )
+        self._input_rate = input_order_rate if input_order_rate is not None else 0.0
+
+        output_order_rate = _finite_nonnegative(
+            cfg.get("output_usd_per_mtok")
+            if cfg.get("output_usd_per_mtok") is not None
+            else (
+                selected_cfg.get("output_usd_per_mtok")
+                if selected_cfg.get("output_usd_per_mtok") is not None
+                else provider_cfg.get("output_usd_per_mtok")
+            )
+        )
+        if output_order_rate is None:
+            output_order_rate = _finite_nonnegative(
+                _env_value(env, "SIMHOURS_MODEL_OUTPUT_USD_PER_MTOK")
+            )
+        self._output_rate = output_order_rate if output_order_rate is not None else 0.0
+
+        order_model = _first_str(
+            cfg.get("model"),
+            selected_cfg.get("model"),
+            provider_cfg.get("model"),
+        )
+        order_models = _first_model_name(cfg.get("models"))
+        if order_models is None:
+            order_models = _first_model_name(selected_cfg.get("models"))
+        if order_models is None:
+            order_models = _first_model_name(provider_cfg.get("models"))
+        env_model = _first_str(
+            _env_value(env, "SIMHOURS_MODEL"),
+            _env_value(env, "SIMHOURS_MODEL_NAME"),
+        )
+        if env_model is None:
+            env_model = _first_model_name(_env_value(env, "HARNESS_MODELS"))
+        default_model = "claude-3-5-haiku-latest" if provider == "anthropic" else "gpt-4o-mini"
+        self.model = _first_str(model, order_model, order_models, env_model) or default_model
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._url)
+
+    @property
+    def budget_usd(self) -> float | None:
+        return self._budget
+
+    @property
+    def spent_usd(self) -> float:
+        return self._spent
+
+    @property
+    def remaining_usd(self) -> float | None:
+        if self._budget is None:
+            return None
+        return max(0.0, self._budget - self._spent)
+
+    def __repr__(self) -> str:
+        url = self._redact(self._url or "")
+        return (
+            f"ModelGateway(provider={self.provider!r}, url={url!r}, model={self.model!r}, "
+            f"configured={self.configured!r}, budget_usd={self._budget!r}, spent_usd={self._spent!r})"
+        )
+
+    def _redact(self, text: str) -> str:
+        value = str(text or "")
+        if self._api_key:
+            value = value.replace(self._api_key, "[redacted]")
+        value = _URL_USERINFO_RE.sub(r"\1***@", value)
+        value = _URL_QUERY_RE.sub(r"\1***", value)
+        return value
+
+    def _response_error_detail(self, response: Any) -> str:
+        detail = ""
+        json_attr = getattr(response, "json", None)
+        if json_attr is not None:
+            try:
+                data = json_attr() if callable(json_attr) else json_attr
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                err = data.get("error")
+                if isinstance(err, dict):
+                    detail = _first_str(
+                        err.get("message"),
+                        err.get("detail"),
+                        err.get("type"),
+                        err.get("code"),
+                    ) or ""
+                elif isinstance(err, str):
+                    detail = err
+                if not detail:
+                    detail = _first_str(
+                        data.get("message"),
+                        data.get("detail"),
+                        data.get("error_description"),
+                    ) or ""
+        if not detail:
+            text_attr = getattr(response, "text", None)
+            if isinstance(text_attr, str) and text_attr.strip():
+                raw = text_attr.strip()
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    err = parsed.get("error")
+                    if isinstance(err, dict):
+                        detail = _first_str(
+                            err.get("message"),
+                            err.get("detail"),
+                            err.get("type"),
+                        ) or ""
+                    elif isinstance(err, str):
+                        detail = err
+                    if not detail:
+                        detail = _first_str(parsed.get("message"), parsed.get("detail")) or ""
+                if not detail:
+                    detail = raw
+        detail = self._redact(detail).strip()
+        if len(detail) > 300:
+            detail = detail[:300]
+        return detail
+
+    def _decode_response(self, response: Any) -> dict[str, Any]:
+        if isinstance(response, dict):
+            return response
+        if isinstance(response, list):
+            raise GatewayError(
+                "invalid model gateway response shape",
+                code="invalid_response",
+                transient=False,
+            )
+        if not (
+            hasattr(response, "status_code")
+            or hasattr(response, "json")
+            or hasattr(response, "text")
+        ):
+            raise GatewayError(
+                "invalid model gateway response type",
+                code="invalid_response",
+                transient=False,
+            )
+        status_raw = getattr(response, "status_code", None)
+        if status_raw is not None:
+            status = _to_int(status_raw)
+            if status is not None and status >= 400:
+                detail = self._response_error_detail(response)
+                message = f"model gateway request failed with status {status}"
+                if detail:
+                    message = f"{message}: {detail}"
+                transient = status == 429 or status >= 500
+                raise GatewayError(
+                    self._redact(message),
+                    code=f"http_{status}",
+                    transient=transient,
+                )
+        data: Any = None
+        json_attr = getattr(response, "json", None)
+        if json_attr is not None:
+            try:
+                data = json_attr() if callable(json_attr) else json_attr
+            except Exception:
+                data = None
+        if data is None:
+            text_attr = getattr(response, "text", None)
+            if isinstance(text_attr, str) and text_attr.strip():
+                try:
+                    data = json.loads(text_attr)
+                except ValueError:
+                    raise GatewayError(
+                        "invalid JSON in model gateway response",
+                        code="invalid_json",
+                        transient=False,
+                    ) from None
+        if isinstance(data, (bytes, bytearray)):
+            try:
+                data = json.loads(data.decode("utf-8", errors="replace"))
+            except ValueError:
+                raise GatewayError(
+                    "invalid JSON in model gateway response",
+                    code="invalid_json",
+                    transient=False,
+                ) from None
+        if data is None:
+            raise GatewayError(
+                "empty model gateway response",
+                code="invalid_response",
+                transient=False,
+            )
+        if not isinstance(data, dict):
+            raise GatewayError(
+                "invalid model gateway response shape",
+                code="invalid_response",
+                transient=False,
+            )
+        return data
+
+    def _build_request(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        max_tokens: int,
+        temperature: float,
+    ) -> tuple[dict[str, str], dict[str, Any]]:
+        if self.provider == "anthropic":
+            system_parts: list[str] = []
+            chat_messages: list[Any] = []
+            for message in messages:
+                if isinstance(message, dict) and message.get("role") == "system":
+                    text = _content_to_text(message.get("content"))
+                    if text:
+                        system_parts.append(text)
+                else:
+                    chat_messages.append(message)
+            payload: dict[str, Any] = {
+                "model": model,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "messages": chat_messages,
+            }
+            if system_parts:
+                payload["system"] = "\n\n".join(system_parts)
+            headers = {
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            if self._api_key:
+                headers["x-api-key"] = self._api_key
+            return headers, payload
+        payload = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers, payload
+
+    def _build_result(self, data: dict[str, Any], model: str) -> ModelResult:
+        if self.provider == "anthropic":
+            text = _anthropic_text(data)
+        else:
+            text = _openai_text(data)
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        input_tokens = _pick_int(usage, "input_tokens", "prompt_tokens")
+        output_tokens = _pick_int(usage, "output_tokens", "completion_tokens")
+        cost = _explicit_cost(data, usage)
+        if cost is None:
+            cost = (
+                (input_tokens / 1_000_000.0) * self._input_rate
+                + (output_tokens / 1_000_000.0) * self._output_rate
+            )
+        safe_cost = _finite_nonnegative(cost)
+        if safe_cost is None:
+            safe_cost = 0.0
+        return ModelResult(
+            text=text,
+            model=model,
+            provider=self.provider,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=safe_cost,
+            raw=data,
+        )
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        max_tokens: int = 1400,
+        temperature: float = 0.0,
+        timeout_seconds: float | None = None,
+    ) -> ModelResult:
+        if not self.configured or self._url is None:
+            raise GatewayError(
+                "model gateway is not configured",
+                code="not_configured",
+                transient=False,
+            )
+        if self._budget is not None and self._spent >= self._budget:
+            raise GatewayError(
+                "model budget exhausted",
+                code="budget_exhausted",
+                transient=False,
+            )
+        chosen_model = _first_str(model) or self.model
+        headers, payload = self._build_request(chosen_model, messages, max_tokens, temperature)
+        base_timeout = _positive_timeout(self.timeout_seconds)
+        if base_timeout is None:
+            base_timeout = 0.05
+        requested_timeout = _positive_timeout(timeout_seconds)
+        if requested_timeout is not None:
+            effective_timeout = min(base_timeout, requested_timeout)
+        else:
+            effective_timeout = base_timeout
+        try:
+            response = self._transport(self._url, headers, payload, effective_timeout)
+        except GatewayError:
+            raise
+        except Exception as exc:
+            timed_out = _is_timeout_exception(exc)
+            transient = _is_transient_exception(exc)
+            if timed_out:
+                code = "timeout"
+            elif transient:
+                code = "transport"
+            else:
+                code = "error"
+            detail = self._redact(str(exc)) or type(exc).__name__
+            raise GatewayError(
+                f"model gateway transport failed: {detail}",
+                code=code,
+                transient=transient,
+            ) from None
+        data = self._decode_response(response)
+        result = self._build_result(data, chosen_model)
+        self._spent += result.cost_usd
+        return result
+
+
+def gateway_from_order(
+    order: dict[str, Any] | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    transport: Any | None = None,
+) -> ModelGateway | None:
+    gateway_config: dict[str, Any] | None = None
+    if isinstance(order, dict):
+        candidate = order.get("model_gateway")
+        if isinstance(candidate, dict):
+            gateway_config = candidate
+    gateway = ModelGateway(gateway_config, environ=environ, transport=transport)
+    if gateway.configured:
+        return gateway
+    return None

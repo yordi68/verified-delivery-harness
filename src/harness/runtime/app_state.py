@@ -9,6 +9,7 @@ around effects/approvals/events.  All writes are small and committed promptly.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import time
@@ -50,6 +51,7 @@ _EVENT_METADATA_KEYS = (
     "type",
     "webhook_id",
     "delivery_id",
+    "attempts",
 )
 
 
@@ -560,13 +562,23 @@ class AppState:
         try:
             conn.execute("BEGIN IMMEDIATE")
             now = _utcnow()
-            conn.execute(
+            cursor = conn.execute(
                 "INSERT INTO approvals (approval_id, product_id, order_id, delivery_id, run_id, "
                 "status, request_json, decided_at, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, ?) "
                 "ON CONFLICT(approval_id) DO NOTHING",
                 (approval_id, product_id, order_id, delivery_id, run_id, _dumps(request_data), now),
             )
             row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is not None and cursor.rowcount == 0:
+                existing_delivery = row["delivery_id"]
+                same_owner = (
+                    row["product_id"] == product_id
+                    and row["run_id"] == run_id
+                    and (existing_delivery == delivery_id or not existing_delivery)
+                )
+                if not same_owner:
+                    conn.execute("COMMIT")
+                    return None
             conn.execute("COMMIT")
             return self._approval_row(row)
         except Exception:
@@ -736,6 +748,44 @@ class AppState:
                 "UPDATE approvals SET status = ?, decided_at = COALESCE(decided_at, ?), "
                 "request_json = ? WHERE approval_id = ?",
                 (f"{decision}_pending", now, _dumps(req), approval_id),
+            )
+            new = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            conn.execute("COMMIT")
+            return self._approval_row(new)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def mark_approval_failed(
+        self,
+        approval_id: str,
+        decision: str,
+        error: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.available:
+            return None
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
+            if row is None:
+                conn.execute("COMMIT")
+                return None
+            req = _loads(row["request_json"], {}) or {}
+            if not isinstance(req, dict):
+                req = {}
+            req["last_error"] = error
+            now = _utcnow()
+            req["failed_at"] = now
+            conn.execute(
+                "UPDATE approvals SET status = ?, decided_at = COALESCE(decided_at, ?), "
+                "request_json = ? WHERE approval_id = ?",
+                (f"{decision}_failed", now, _dumps(req), approval_id),
             )
             new = conn.execute("SELECT * FROM approvals WHERE approval_id = ?", (approval_id,)).fetchone()
             conn.execute("COMMIT")
@@ -1032,3 +1082,203 @@ class AppState:
             return 0
         finally:
             conn.close()
+
+    def get_mold(self, product_id: str, version: str | None = None) -> dict[str, Any] | None:
+        if not self.available or not self.path:
+            return None
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            if version is not None:
+                row = conn.execute(
+                    "SELECT id, product_id, version, content_json, created_at FROM molds "
+                    "WHERE product_id = ? AND version = ?",
+                    (product_id, version),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT id, product_id, version, content_json, created_at FROM molds "
+                    "WHERE product_id = ? ORDER BY id DESC LIMIT 1",
+                    (product_id,),
+                ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": row["id"],
+                "product_id": row["product_id"],
+                "version": row["version"],
+                "content": _loads(row["content_json"], {}),
+                "created_at": row["created_at"],
+            }
+        except sqlite3.Error:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def get_model_gateway(self, product_id: str) -> dict[str, Any] | None:
+        if not self.available or not self.path:
+            return None
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT model_gateway_json FROM orders WHERE product_id = ? "
+                "AND model_gateway_json IS NOT NULL AND TRIM(model_gateway_json) != '' "
+                "ORDER BY rowid DESC",
+                (product_id,),
+            ).fetchall()
+            for row in rows:
+                gateway = _loads(row["model_gateway_json"], None)
+                if isinstance(gateway, dict) and gateway:
+                    return gateway
+            return None
+        except sqlite3.Error:
+            return None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def record_model_call(
+        self,
+        *,
+        run_id: str | None,
+        product_id: str | None,
+        order_id: str | None,
+        stage: str,
+        model: str | None,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: float,
+        latency_ms: int,
+        outcome: str,
+    ) -> None:
+        if not self.available or not self.path:
+            return
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            conn.execute(
+                "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, "
+                "input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run_id,
+                    product_id,
+                    order_id,
+                    stage,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    latency_ms,
+                    outcome,
+                    _utcnow(),
+                ),
+            )
+        except Exception:
+            return
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def get_model_spend(self, product_id: str) -> float:
+        if not self.available or not self.path:
+            return 0.0
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT cost_usd FROM model_calls WHERE product_id = ?",
+                (product_id,),
+            ).fetchall()
+            total = 0.0
+            for row in rows:
+                value = row["cost_usd"]
+                if value is None or isinstance(value, bool):
+                    continue
+                try:
+                    cost = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(cost) or cost < 0:
+                    continue
+                total += cost
+            return total
+        except sqlite3.Error:
+            return 0.0
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def list_reconcilable_effects(
+        self,
+        *,
+        operation: str,
+        product_id: str | None = None,
+        limit: int = 20,
+        stale_seconds: float = 45.0,
+        include_approval_pending: bool = True,
+    ) -> list[dict[str, Any]]:
+        if not self.available or not self.path:
+            return []
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = self._connect()
+            if include_approval_pending:
+                sql = (
+                    "SELECT * FROM effects WHERE operation = ? AND ("
+                    "status = 'retry' OR status = 'processing' "
+                    "OR (status = 'done' AND (response_json LIKE ? OR response_json LIKE ?))"
+                    ")"
+                )
+                params: list[Any] = [
+                    operation,
+                    '%"approval_pending"%',
+                    '%"awaiting_approval"%',
+                ]
+            else:
+                sql = (
+                    "SELECT * FROM effects WHERE operation = ? AND ("
+                    "status = 'retry' OR status = 'processing'"
+                    ")"
+                )
+                params = [operation]
+            if product_id:
+                sql += " AND product_id = ?"
+                params.append(product_id)
+            sql += " ORDER BY updated_at ASC"
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            out: list[dict[str, Any]] = []
+            max_items = max(1, int(limit))
+            for raw in rows:
+                row = self._effect_row(raw)
+                if row is None:
+                    continue
+                status = str(row.get("status") or "")
+                if status == "retry":
+                    out.append(row)
+                elif status == "processing":
+                    age = _age_seconds(row.get("updated_at"))
+                    if (age is not None and age >= stale_seconds) or _owner_pid_dead(
+                        row.get("request")
+                    ):
+                        out.append(row)
+                elif include_approval_pending and status == "done":
+                    response = row.get("response")
+                    if isinstance(response, dict) and response.get("state") in (
+                        "approval_pending",
+                        "awaiting_approval",
+                    ):
+                        out.append(row)
+                if len(out) >= max_items:
+                    break
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            if conn is not None:
+                conn.close()

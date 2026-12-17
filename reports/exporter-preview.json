@@ -1,0 +1,91 @@
+{
+  "claims_backing_files_checked": 10,
+  "counts": {
+    "checks": 38,
+    "conversation_files": 2,
+    "deliveries": 4,
+    "model_calls": 11,
+    "molds": 2,
+    "releases": 2,
+    "stage_runs": 8,
+    "total_cost_usd": 0.0044,
+    "total_stage_duration_ms": 7341
+  },
+  "files": [
+    {
+      "path": "CLAIMS.md",
+      "size_bytes": 3565
+    },
+    {
+      "path": "RELEASES.md",
+      "size_bytes": 1091
+    },
+    {
+      "path": "RESULTS.md",
+      "size_bytes": 3564
+    },
+    {
+      "path": "checks/checks.jsonl",
+      "size_bytes": 30173
+    },
+    {
+      "path": "conversations/run-harbor-08abbb9f/harbor-change-08abbb9f.jsonl",
+      "size_bytes": 1358
+    },
+    {
+      "path": "conversations/run-harbor-08abbb9f/harbor-new-08abbb9f.jsonl",
+      "size_bytes": 24593
+    },
+    {
+      "path": "deliveries/all_deliveries.jsonl",
+      "size_bytes": 2274
+    },
+    {
+      "path": "deliveries/raw/run-harbor-08abbb9f/deliveries.jsonl",
+      "size_bytes": 1867
+    },
+    {
+      "path": "deliveries/run-harbor-08abbb9f/deliveries.jsonl",
+      "size_bytes": 2274
+    },
+    {
+      "path": "ledger/model_calls.jsonl",
+      "size_bytes": 3335
+    },
+    {
+      "path": "ledger/raw/run-harbor-08abbb9f/stages.jsonl",
+      "size_bytes": 20917
+    },
+    {
+      "path": "ledger/run-harbor-08abbb9f/model_calls.jsonl",
+      "size_bytes": 3335
+    },
+    {
+      "path": "ledger/run-harbor-08abbb9f/stages.jsonl",
+      "size_bytes": 20917
+    },
+    {
+      "path": "ledger/stage_runs.jsonl",
+      "size_bytes": 20917
+    },
+    {
+      "path": "molds/molds.json",
+      "size_bytes": 162915
+    }
+  ],
+  "key_assertions": {
+    "claims_backed_files_exist": true,
+    "known_gaps_present": true,
+    "releases_present": true,
+    "results_totals_present": true
+  },
+  "known_gaps": [
+    "Release commit SHAs are recorded in RELEASES.md but were not verified against remote product repositories by this exporter.",
+    "No planted-bug report matching reports/planted-bugs*.json was found.",
+    "No passing front-door contract check report (reports/contract-check-vps-*.json) was found.",
+    "No routing_changes.json file was found; no routing changes are recorded."
+  ],
+  "output_dir": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-export-preview",
+  "source_workdir": "/private/var/folders/dr/pm04lkn90qn2309vmyvnv_q00000gn/T/sandbox-rehearsal-tiiapr84",
+  "timestamp": "2026-12-17T05:19:57.778857+00:00"
+}

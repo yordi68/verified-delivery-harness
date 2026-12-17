@@ -5,6 +5,9 @@ import json
 import pytest
 
 from harness.discovery.coverage import (
+    _extract_topics,
+    _topic_category,
+    _topic_question,
     CATEGORIES,
     CATEGORY_KEYWORDS,
     CATEGORY_LABELS,
@@ -2249,3 +2252,309 @@ def test_extract_rule_candidates_under_rule_label_is_preserved():
         question="How do late returns work?",
     )
     assert [rule["id"] for rule in headed] == ["R2"]
+
+
+def _harbor_stakeholders() -> list[Stakeholder]:
+    return stakeholders_from_brief(
+        {
+            "people": [
+                {
+                    "person_id": "maya",
+                    "name": "Maya Patel",
+                    "role": "clinic operations lead",
+                    "ask_about": "booking policy, approvals, success measures",
+                },
+                {
+                    "person_id": "devon",
+                    "name": "Devon Brooks",
+                    "role": "front desk lead",
+                    "ask_about": "booking flow, confirmations, waitlist",
+                },
+                {
+                    "person_id": "nina",
+                    "name": "Nina Alvarez",
+                    "role": "billing lead",
+                    "ask_about": "late cancellation fees, duplicate charges, money calls",
+                },
+                {
+                    "person_id": "omar",
+                    "name": "Omar Haddad",
+                    "role": "IT",
+                    "ask_about": "systems, retries, duplicate events, services",
+                },
+            ]
+        }
+    )
+
+
+def test_topic_extraction_filters_placeholders_and_splits_delimiters():
+    assert _extract_topics(
+        "booking policy, approvals; success measures / waitlist and retries"
+    ) == ["booking policy", "approvals", "success measures", "waitlist", "retries"]
+    assert _extract_topics("billing and payments") == ["billing", "payments"]
+    assert _extract_topics("success and success measures") == [
+        "success",
+        "success measures",
+    ]
+    for placeholder in (
+        "",
+        "general",
+        "general topics",
+        "topics",
+        "misc",
+        "various",
+        "general questions",
+        "General Topics",
+        "general, misc; various / topics",
+    ):
+        assert _extract_topics(placeholder) == []
+
+
+def test_topic_category_mappings_cover_business_and_financial_roles():
+    expected = {
+        "success measures": "business_objectives",
+        "success": "business_objectives",
+        "booking policy": "eligibility",
+        "cancellation policy": "eligibility",
+        "booking flow": "inputs",
+        "appointments": "inputs",
+        "confirmations": "communications",
+        "confirmation notification": "communications",
+        "waitlist": "exceptions",
+        "out of stock": "exceptions",
+        "late cancellation fees": "financial_rules",
+        "fees": "financial_rules",
+        "approvals": "approvals",
+        "sign-off": "approvals",
+        "systems": "integrations",
+        "services": "integrations",
+        "retries": "failures",
+        "503": "failures",
+        "duplicate charges": "duplicate_events",
+        "duplicate events": "duplicate_events",
+        "money calls": "duplicate_events",
+        "idempotency": "duplicate_events",
+        "threshold": "boundaries",
+        "in-flight": "changes",
+        "policy version": "changes",
+        "holiday": "changes",
+        "reminders": "scheduled_work",
+        "time-based": "scheduled_work",
+        "escalation": "escalation",
+        "handoff": "escalation",
+        "unknown widget discipline": None,
+    }
+    for topic, expected_category in expected.items():
+        category = _topic_category(topic)
+        assert category == expected_category, (topic, category, expected_category)
+        assert category is None or category in CATEGORIES
+
+
+def test_topic_question_is_focused_includes_phrase_and_stays_bounded():
+    approvals = _topic_question("approvals", "approvals")
+    assert approvals.startswith("Regarding approvals:")
+    assert "approve" in approvals.lower()
+    for category in CATEGORIES:
+        question = _topic_question("booking policy", category)
+        assert len(question) <= 500
+        assert "booking policy" in question
+    assert (
+        _topic_question("widgets", None)
+        == "What are the exact rules, limits, and exceptions for widgets?"
+    )
+    assert len(_topic_question("x" * 600, "approvals")) <= 500
+
+
+def test_route_category_harbor_synonyms_route_to_owners():
+    people = _harbor_stakeholders()
+    assert route_category("business_objectives", people).person_id == "maya"
+    assert route_category("approvals", people).person_id == "maya"
+    assert route_category("eligibility", people).person_id == "maya"
+    assert route_category("inputs", people).person_id == "devon"
+    assert route_category("communications", people).person_id == "devon"
+    assert route_category("exceptions", people).person_id == "devon"
+    assert route_category("financial_rules", people).person_id == "nina"
+    assert route_category("integrations", people).person_id == "omar"
+    assert route_category("failures", people).person_id == "omar"
+    assert route_category("duplicate_events", people).person_id == "omar"
+    assert route_category("scheduled_work", people).person_id == "omar"
+    assert route_category("escalation", people).person_id == "maya"
+    assert route_category("changes", people).person_id == "maya"
+
+
+def test_harbor_like_focused_plan_routes_topics_and_stays_compact():
+    people = _harbor_stakeholders()
+    budget = QuestionBudget()
+    planned = plan_initial_questions(people, budget)
+    assert budget.used == 0
+    assert planned
+    assert len(planned) <= 28
+    assert len(planned) < 34
+    assert len({(q.person_id, q.question) for q in planned}) == len(planned)
+    normalized = [
+        (q.person_id, " ".join(q.question.lower().split())) for q in planned
+    ]
+    assert len(normalized) == len(set(normalized))
+    assert all(len(q.question) <= 500 for q in planned)
+    assert all(q.stage in STAGE_ALLOCATIONS for q in planned)
+    assert sum(1 for q in planned if q.stage == "role_specific") <= 24
+    assert sum(1 for q in planned if q.stage == "general") <= 8
+
+    expected_topics = {
+        "maya": (
+            ("booking policy", "eligibility"),
+            ("approvals", "approvals"),
+            ("success measures", "business_objectives"),
+        ),
+        "devon": (
+            ("booking flow", "inputs"),
+            ("confirmations", "communications"),
+            ("waitlist", "exceptions"),
+        ),
+        "nina": (
+            ("late cancellation fees", "financial_rules"),
+            ("duplicate charges", "duplicate_events"),
+            ("money calls", "duplicate_events"),
+        ),
+        "omar": (
+            ("systems", "integrations"),
+            ("retries", "failures"),
+            ("duplicate events", "duplicate_events"),
+            ("services", "integrations"),
+        ),
+    }
+    for person_id, pairs in expected_topics.items():
+        person_questions = [
+            q
+            for q in planned
+            if q.person_id == person_id and q.stage == "role_specific"
+        ]
+        for phrase, category in pairs:
+            assert any(
+                phrase in q.question and q.category == category
+                for q in person_questions
+            ), (person_id, phrase, category)
+        assert any(
+            "as " in q.question.lower() and "regarding" in q.question.lower()
+            for q in person_questions
+        )
+        assert any(
+            q.topic and q.topic.startswith("topic_") for q in person_questions
+        )
+
+    general = [q for q in planned if q.stage == "general"]
+    assert {q.category for q in general} == {"escalation", "changes"}
+    assert not any(q.category == "approvals" for q in general)
+    assert not any(
+        q.category in {"integrations", "failures", "duplicate_events"}
+        for q in planned
+        if q.stage == "integrations_failures"
+    )
+    assert sum(1 for q in planned if q.stage == "exceptions_boundaries") == 1
+    assert sum(1 for q in planned if q.stage == "integrations_failures") == 1
+    assert plan_initial_questions(people, QuestionBudget()) == planned
+
+
+def test_focused_plan_sparse_brief_keeps_general_stage_and_respects_budgets():
+    people = [Stakeholder("sparse", "Sam", "associate", "approvals")]
+    planned = plan_initial_questions(people, QuestionBudget())
+    stages = {q.stage for q in planned}
+    assert "general" in stages
+    assert "role_specific" in stages
+    assert any(q.category == "approvals" for q in planned)
+    assert any("as associate" in q.question.lower() for q in planned)
+    assert all(len(q.question) <= 500 for q in planned)
+
+    tight = QuestionBudget(
+        allocations={
+            "general": 2,
+            "role_specific": 2,
+            "exceptions_boundaries": 1,
+            "integrations_failures": 1,
+            "contradictions_followups": 0,
+            "reserve": 0,
+        },
+        max_total=6,
+    )
+    limited = plan_initial_questions(_harbor_stakeholders(), tight)
+    assert tight.used == 0
+    assert len(limited) <= 6
+    counts = {stage: 0 for stage in tight.allocations}
+    for q in limited:
+        counts[q.stage] = counts.get(q.stage, 0) + 1
+    for stage, count in counts.items():
+        assert count <= tight.allocations.get(stage, 0)
+
+
+def test_classify_answer_harbor_examples_and_domain_neutral_cues():
+    maya_answer = (
+        "Routine appointments within the next 14 days can be booked directly (G1). "
+        "Appointments more than 14 days ahead need coordinator approval in "
+        "scheduling-approvals (G2). We aim for 90% of routine requests handled without "
+        "a person and zero double bookings."
+    )
+    devon_answer = (
+        "Every request needs a request_id before acting (G3). Every booked appointment "
+        "gets a confirmation notification (G4). Tour requests go on the waitlist when no "
+        "slot is available (G5)."
+    )
+    nina_answer = (
+        "A cancellation less than 24 hours before the slot start is charged a $25 late fee "
+        "to the original payment method (G6). Put an idempotency_key on every booking, "
+        "charge and notification call."
+    )
+    omar_answer = (
+        "The clinic service sometimes returns 503, so retry. Approval decisions arrive as "
+        "approval.decided events and can arrive twice. Duplicate events must not "
+        "double-book or double-charge."
+    )
+    assert classify_answer("business_objectives", maya_answer) == "covered"
+    assert classify_answer("approvals", maya_answer) == "covered"
+    assert classify_answer("communications", devon_answer) == "covered"
+    assert classify_answer("exceptions", devon_answer) == "covered"
+    assert classify_answer("financial_rules", nina_answer) == "covered"
+    assert classify_answer("duplicate_events", nina_answer) == "covered"
+    assert classify_answer("failures", omar_answer) == "covered"
+    assert classify_answer("duplicate_events", omar_answer) == "covered"
+    assert classify_answer("integrations", omar_answer) == "covered"
+
+    assert classify_answer(
+        "business_objectives",
+        "We aim for 90% utilization and zero missed appointments.",
+    ) == "covered"
+    assert classify_answer(
+        "approvals",
+        "Cancellations need approval from the coordinator.",
+    ) == "covered"
+    assert classify_answer(
+        "financial_rules",
+        "Late cancellations are charged a $25 late fee.",
+    ) == "covered"
+    assert classify_answer(
+        "duplicate_events",
+        "Put an idempotency_key on every money call.",
+    ) == "covered"
+    assert classify_answer(
+        "failures",
+        "The service returns 503, so retry with backoff.",
+    ) == "covered"
+    assert classify_answer(
+        "boundaries",
+        "Cancellations within 24 hours of the slot are late.",
+    ) == "covered"
+    assert classify_answer(
+        "changes",
+        "Existing cases keep the old policy version after a holiday rule change.",
+    ) == "covered"
+
+    assert classify_answer(
+        "scheduled_work",
+        "Unused items in original condition within 30 days get a full refund.",
+    ) == "unanswered"
+    assert classify_answer(
+        "communications",
+        "Unused items within 30 days get a full refund.",
+    ) == "unanswered"
+    assert classify_answer("changes", "Refunds go to the original payment method.") == "unanswered"
+    assert classify_answer("approvals", "Approvals maybe.") == "partial"
+    assert classify_answer("approvals", "Approval.") == "partial"

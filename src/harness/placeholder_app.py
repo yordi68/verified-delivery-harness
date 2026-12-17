@@ -24,6 +24,8 @@ from typing import Any
 
 from harness.runtime.app_state import resolve_db_path
 from harness.runtime.delivery_handler import HaldenRuntime
+from harness.runtime.dispatch import select_product_runtime
+from harness.runtime.generic_handler import GenericRuntime
 
 
 class PlaceholderHandler(BaseHTTPRequestHandler):
@@ -95,7 +97,7 @@ class PlaceholderHandler(BaseHTTPRequestHandler):
                 return
             if not isinstance(request, dict):
                 request = {}
-            runtime = getattr(self.server, "runtime", None)
+            runtime = _select_runtime(self.server, request)
             if runtime is None:
                 response = self._fallback_response(request)
             else:
@@ -124,6 +126,26 @@ class PlaceholderServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     runtime: HaldenRuntime | None = None
+    halden_runtime: HaldenRuntime | None = None
+    generic_runtime: GenericRuntime | None = None
+    db_path: str | None = None
+
+
+def _select_runtime(server: Any, request: dict[str, Any]) -> Any | None:
+    legacy_runtime = getattr(server, "runtime", None)
+    if not (hasattr(server, "halden_runtime") or hasattr(server, "generic_runtime")):
+        return legacy_runtime
+    runtime = select_product_runtime(
+        halden_runtime=getattr(server, "halden_runtime", None),
+        generic_runtime=getattr(server, "generic_runtime", None),
+        db_path=getattr(server, "db_path", None),
+        product_id=str(request.get("product_id") or getattr(server, "product_id", "")),
+        order_id=str(request.get("order_id") or ""),
+        run_id=str(request.get("run_id") or ""),
+    )
+    if runtime is None:
+        return legacy_runtime
+    return runtime
 
 
 def main() -> None:
@@ -135,9 +157,9 @@ def main() -> None:
     order_id = os.environ.get("HARNESS_ORDER_ID", "")
 
     db_path = resolve_db_path()
-    runtime: HaldenRuntime | None = None
+    halden_runtime: HaldenRuntime | None = None
     try:
-        runtime = HaldenRuntime(
+        halden_runtime = HaldenRuntime(
             product_id=product_id,
             version=version,
             run_id=run_id,
@@ -145,14 +167,30 @@ def main() -> None:
             db_path=db_path,
             enable_background_retry=True,
         )
-        runtime.start_background_reconciler()
+        halden_runtime.start_background_reconciler()
     except Exception:
-        runtime = None
+        halden_runtime = None
+    generic_runtime: GenericRuntime | None = None
+    try:
+        generic_runtime = GenericRuntime(
+            product_id=product_id,
+            version=version,
+            run_id=run_id,
+            order_id=order_id,
+            db_path=db_path,
+            enable_background_retry=True,
+        )
+        generic_runtime.start_background_reconciler()
+    except Exception:
+        generic_runtime = None
 
     server = PlaceholderServer((host, port), PlaceholderHandler)
     server.product_id = product_id  # type: ignore[attr-defined]
     server.version = version  # type: ignore[attr-defined]
-    server.runtime = runtime
+    server.runtime = None
+    server.halden_runtime = halden_runtime
+    server.generic_runtime = generic_runtime
+    server.db_path = db_path
 
     def _shutdown(*_args: Any) -> None:
         raise SystemExit(0)
@@ -170,9 +208,14 @@ def main() -> None:
             server.server_close()
         except Exception:
             pass
-        if runtime is not None:
+        if halden_runtime is not None:
             try:
-                runtime.stop_background_reconciler()
+                halden_runtime.stop_background_reconciler()
+            except Exception:
+                pass
+        if generic_runtime is not None:
+            try:
+                generic_runtime.stop_background_reconciler()
             except Exception:
                 pass
         sys.exit(0)

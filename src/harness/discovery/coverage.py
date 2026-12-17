@@ -65,7 +65,10 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "goal", "goals", "outcome", "outcomes", "kpi", "kpis", "metric",
         "metrics", "measure", "measured", "success metric", "success metrics",
         "zero policy", "policy breach", "policy breaches", "close without",
-        "closed without", "sla",
+        "closed without", "sla", "aim", "aims", "target", "targets",
+        "at least", "zero", "percentage", "utilization", "turnaround",
+        "resolution rate", "resolution rates", "closure rate",
+        "closure rates", "benchmark",
     ),
     "inputs": (
         "input", "inputs", "request", "requests", "ticket", "tickets",
@@ -75,7 +78,10 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "booking", "bookings", "complaint", "complaints", "event", "events",
         "ticket.created", "approval.decided", "scheduled event",
         "schedule event", "order request", "customer request",
-        "customer message",
+        "customer message", "appointment", "appointments",
+        "appointment request", "appointment requests", "booking request",
+        "booking requests", "fields", "identifiers", "patient", "patients",
+        "reservations",
     ),
     "eligibility": (
         "eligible", "eligibility", "qualify", "qualifies", "qualified",
@@ -88,7 +94,10 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "receipt", "only if", "must be", "must have", "gift recipient",
         "gift recipients", "gift", "gifts", "final-sale", "final sale",
         "restriction", "restricted", "covered for", "replacement",
-        "defect", "defects", "defective",
+        "defect", "defects", "defective", "policy", "policies",
+        "booking policy", "cancellation policy", "only allowed",
+        "not allowed", "requires a", "requires an", "needs a", "needs an",
+        "must provide",
     ),
     "exceptions": (
         "exception", "exceptions", "unless", "except", "override",
@@ -96,7 +105,7 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "defects", "defective", "final-sale", "final sale", "out of stock",
         "safety", "injury", "injured", "legal threat", "even if",
         "regardless", "special case", "notwithstanding", "waive", "waiver",
-        "edge case", "edge cases",
+        "edge case", "edge cases", "waitlist", "no slot", "fallback",
     ),
     "boundaries": (
         "boundary", "boundaries", "threshold", "thresholds", "exactly",
@@ -106,7 +115,8 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "greater than", "equal", "equals", "on or before", "on or after",
         "up to and including", "midnight", "23:59", "00:00", ">=", "<=",
         "day 0", "day 30", "day 31", "day 60", "day 61", "$250", "$150",
-        "1 year", "one year", "inclusive of", "strictly",
+        "1 year", "one year", "inclusive of", "strictly", "within",
+        "24 hours", "14 days", "hours", "days",
     ),
     "financial_rules": (
         "fee", "fees", "cap", "caps", "capped", "deduct", "deducted",
@@ -118,7 +128,10 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "does not exceed", "original payment", "payment method", "payout",
         "monetary", "label fee", "$8", "$250", "$150", "$", "%",
         "shipping", "label", "price", "prices", "pricing", "cost", "costs",
-        "arithmetic", "half-up", "tax rate", "fee amount",
+        "arithmetic", "half-up", "tax rate", "fee amount", "charge",
+        "charges", "charged", "waive", "waived", "waiver", "billing",
+        "billed", "late fee", "late fees", "calculate", "calculation",
+        "calculations", "money",
     ),
     "approvals": (
         "approval", "approvals", "approve", "approved", "approves", "approver",
@@ -128,7 +141,8 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "approval threshold", "approval.decided", "#refund-approvals", "limit",
         "threshold", "thresholds", "limits", "needs approval",
         "requires approval", "require approval", "pending approval",
-        "second pair of eyes",
+        "second pair of eyes", "coordinator", "coordinator approval",
+        "approval limit",
     ),
     "escalation": (
         "escalate", "escalates", "escalated", "escalation", "escalations",
@@ -140,7 +154,8 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "payment dispute", "dispute", "disputes", "repeated returns",
         "frequent returns", "repeated requests", "more than 3 returns",
         "supervisor", "urgent", "priority", "pass to a person",
-        "passes to a person",
+        "passes to a person", "handed to a person", "open dispute",
+        "complaint", "complaints",
     ),
     "integrations": (
         "integration", "integrations", "integrate", "integrated",
@@ -153,6 +168,8 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "downstream", "which system", "systems", "service contract",
         "contracts", "connects to", "talks to", "calls the", "call the",
         "calls", "payment service", "label service", "integrated service",
+        "system", "service", "services", "tool", "tools", "database",
+        "databases", "record of",
     ),
     "failures": (
         "failure", "failures", "fail", "fails", "failed", "failing", "outage",
@@ -162,7 +179,9 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "crashed", "fallback", "degrade", "degraded", "degradation",
         "unreachable", "error", "errors", "exception", "exceptions",
         "circuit breaker", "dead letter", "recover", "recovery",
-        "temporary failure", "transient",
+        "temporary failure", "transient", "503", "502", "504", "retry",
+        "retries", "retrying", "timeout", "timed out", "unavailable",
+        "outage",
     ),
     "duplicate_events": (
         "duplicate", "duplicates", "duplicated", "duplicating", "dedupe",
@@ -175,7 +194,10 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "replayed", "replay", "exactly once", "at-least-once",
         "at most once", "unique constraint", "uniqueness", "duplicate event",
         "duplicate delivery", "duplicate approval", "deduplicating",
-        "approval.decided",
+        "approval.decided", "duplicate", "duplicates", "deduplicate",
+        "idempotency", "idempotency key", "idempotency_key", "idempotent",
+        "double-book", "double-booking", "double-charge", "double booking",
+        "double charge", "twice", "safe to retry", "retry-safe", "replay",
     ),
     "scheduled_work": (
         "scheduled", "schedule", "schedules", "scheduler", "scheduling",
@@ -186,7 +208,9 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "time-based", "time based", "nightly", "hourly", "weekly", "daily",
         "every day", "every hour", "every week", "every month",
         "regular interval", "tick", "background job", "scheduled_event",
-        "scheduled event",
+        "scheduled event", "reminder", "reminders", "scheduled", "schedule",
+        "cron", "daily", "weekly", "hourly", "without a customer",
+        "no customer message", "calendar", "calendars",
     ),
     "communications": (
         "communication", "communications", "communicate", "reply", "replies",
@@ -199,6 +223,9 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "message to the customer", "what customers are told",
         "explain the decision", "explain", "status update", "confirmation",
         "rejection message", "rejection communication", "reply style",
+        "confirmations", "confirm", "confirmation notification",
+        "notification", "notifications", "notify", "reminder", "reminders",
+        "message", "messages", "plain", "short", "sign",
     ),
     "changes": (
         "change", "changes", "changed", "changing", "change order",
@@ -212,7 +239,9 @@ _CATEGORY_STRONG: dict[str, tuple[str, ...]] = {
         "migrate", "deployment", "deploy", "release", "releases", "supersede",
         "supersedes", "take effect", "takes effect", "opened before",
         "created before", "legacy", "pending approval", "pending approvals",
-        "pending work",
+        "pending work", "change", "changes", "policy version", "in-flight",
+        "existing cases", "pending cases", "new policy", "effective",
+        "holiday", "grandfathered",
     ),
 }
 
@@ -220,7 +249,7 @@ _CATEGORY_WEAK: dict[str, tuple[str, ...]] = {
     "business_objectives": (
         "target", "targets", "reduce", "reduction", "improve", "improvement",
         "aim", "we want", "mission", "benchmark", "compliant", "compliance",
-        "business", "criteria",
+        "business", "criteria", "rate", "rates",
     ),
     "inputs": (
         "email", "emails", "channel", "channels", "source", "sources",
@@ -299,6 +328,27 @@ CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 _SYMBOL_KEYWORDS = {"$", "%", ">=", "<=", ">", "<"}
+
+_STRONG_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "business_objectives": (
+        re.compile(r"\b\d+\s*%"),
+    ),
+    "approvals": (
+        re.compile(r"\b(?:needs?|requires?)\s+approval\b"),
+    ),
+    "boundaries": (
+        re.compile(
+            r"\b(?:within|more than|less than|before|after)\s+\d+\s*"
+            r"(?:hours?|days?|weeks?|months?)\b"
+        ),
+    ),
+    "financial_rules": (
+        re.compile(r"[$€£]\s?\d"),
+    ),
+    "duplicate_events": (
+        re.compile(r"\bidempoten\w*"),
+    ),
+}
 
 # Redirects and non-answers from simulated personas.  These are only treated
 # as refusals when every sentence of the answer is a redirect/refusal, so a
@@ -463,8 +513,12 @@ def classify_answer(category: str, answer: str | None) -> str:
         keywords = _derive_keywords(category)
         strong = set(keywords)
 
+    pattern_strong = any(
+        pattern.search(text)
+        for pattern in _STRONG_PATTERNS.get(category, ())
+    )
     matched = [kw for kw in keywords if _keyword_matches(text, kw)]
-    if not matched:
+    if not matched and not pattern_strong:
         return "unanswered"
 
     strong_matched = [kw for kw in matched if kw in strong]
@@ -475,7 +529,7 @@ def classify_answer(category: str, answer: str | None) -> str:
 
     if vague:
         return "partial"
-    if strong_matched and substantial:
+    if (strong_matched or pattern_strong) and substantial:
         return "covered"
     if len(set(matched)) >= 2 and substantial:
         return "covered"
@@ -586,7 +640,8 @@ _ROUTING_CONCEPTS: dict[str, tuple[str, ...]] = {
     "inputs": (
         "input*", "intake", "request*", "ticket*", "message*", "email*",
         "support", "customer*", "event*", "submission*", "channel*", "inbox",
-        "incoming", "booking*", "complaint*",
+        "incoming", "booking*", "complaint*", "appointment*", "patient*",
+        "reservation*", "booking flow", "intake*", "enquir*", "inquir*",
     ),
     "eligibility": (
         "eligib*", "qualif*", "criteria", "condition*", "policy", "policies",
@@ -598,23 +653,25 @@ _ROUTING_CONCEPTS: dict[str, tuple[str, ...]] = {
         "exception*", "override*", "precedence", "defect*", "final-sale",
         "final sale", "edge case*", "policy", "policies", "return*", "rules",
         "escalat*", "safety", "complaint*", "dispute*", "special case*",
-        "support",
+        "support", "waitlist", "unavailable", "no slot", "missing",
     ),
     "boundaries": (
         "boundar*", "threshold*", "limit*", "exactly", "window*", "date*",
         "cutoff", "cut-off", "timing", "deadline*", "policy", "policies",
         "return*", "rules", "finance", "financial", "pricing", "fee*", "cap*",
-        "approval*",
+        "approval*", "within", "24 hour*", "14 day*", "date*", "window*",
     ),
     "financial_rules": (
         "finance", "financial", "fee*", "cap*", "pricing", "price*", "cost*",
         "payment*", "refund*", "credit*", "billing", "accounting", "budget*",
         "threshold*", "money", "tax*", "revenue", "payout*", "invoic*",
+        "billing", "charge*", "billed", "invoice*", "money",
     ),
     "approvals": (
         "approv*", "authori*", "sign-off", "signoff", "threshold*", "limit*",
         "finance", "financial", "manager*", "review", "complian*",
-        "governance", "sign off",
+        "governance", "sign off", "coordinator", "approver*", "authorize*",
+        "sign-off",
     ),
     "escalation": (
         "escalat*", "hand-to-person", "hand to person", "handoff", "safety",
@@ -625,32 +682,46 @@ _ROUTING_CONCEPTS: dict[str, tuple[str, ...]] = {
         "integrat*", "system*", "api*", "service*", "webhook*", "event*",
         "interface*", "platform*", "it", "engineering", "tech*", "data",
         "database*", "architecture", "tooling", "infrastructure",
+        "software", "tool*", "clinic", "appointment system",
     ),
     "failures": (
         "failure*", "fail*", "outage*", "retr*", "reliability", "resilien*",
         "error*", "system*", "incident*", "availab*", "downtime", "it",
-        "engineering", "operations", "support", "exception*",
+        "engineering", "operations", "support", "exception*", "503",
+        "timeout*", "error*", "retry*", "outage*",
     ),
     "duplicate_events": (
         "duplicate*", "dedup*", "idempoten*", "event*", "retr*", "deliver*",
-        "system*", "data", "engineering", "it", "approv*",
+        "system*", "data", "engineering", "it", "approv*", "money call*",
+        "double-book*", "double-charge*", "at most once", "exactly once",
+        "replay*", "repeated*",
     ),
     "scheduled_work": (
         "schedul*", "reminder*", "cron", "job*", "batch*", "periodic*",
         "time*", "event*", "system*", "operations", "automat*", "it",
-        "calendar*", "trigger*",
+        "calendar*", "trigger*", "reminder*", "appointment reminder*", "cron",
+        "periodic*", "batch*",
     ),
     "communications": (
         "communicat*", "customer*", "reply", "replies", "messag*", "support",
         "tone", "wording", "content", "marketing", "cx", "experience",
-        "notification*", "email*", "brand*", "template*",
+        "notification*", "email*", "brand*", "template*", "confirm*",
+        "notify*", "reminder*", "template*", "email*",
     ),
     "changes": (
         "change*", "change order*", "policy", "policies", "version*",
         "release*", "deploy*", "rollout", "operations", "transformation",
         "migration*", "governance", "owner", "product", "program*",
-        "transition*",
+        "transition*", "holiday", "in-flight", "policy version*",
+        "change order*",
     ),
+}
+
+_ROUTING_TERM_WEIGHTS: dict[tuple[str, str], int] = {
+    ("exceptions", "waitlist"): 4,
+    ("exceptions", "unavailable"): 4,
+    ("exceptions", "no slot"): 4,
+    ("exceptions", "missing"): 4,
 }
 
 
@@ -667,8 +738,9 @@ def _route_score(category: str, stakeholder: Stakeholder) -> int:
     score = 0
     for term in dict.fromkeys(concepts):
         t = term.lower()
+        weight = _ROUTING_TERM_WEIGHTS.get((category, t), 3)
         if ask and _keyword_matches(ask, t):
-            score += 3
+            score += weight
         if role and _keyword_matches(role, t):
             score += 2
         if name and _keyword_matches(name, t):
@@ -1142,6 +1214,293 @@ _FOLLOWUP_QUESTIONS: dict[str, str] = {
     ),
 }
 
+_TOPIC_CATEGORY_KEYWORDS: dict[str, dict[str, int]] = {
+    "business_objectives": {
+        "success": 4,
+        "success criteria": 4,
+        "success measure*": 3,
+        "success metric*": 3,
+        "measure*": 2,
+        "metric*": 3,
+        "target*": 2,
+        "goal*": 2,
+        "outcome*": 2,
+        "kpi*": 3,
+        "performance": 2,
+        "objective*": 3,
+        "aim*": 2,
+        "benchmark*": 2,
+    },
+    "inputs": {
+        "request*": 2,
+        "intake*": 3,
+        "booking flow*": 5,
+        "booking*": 2,
+        "appointment*": 2,
+        "channel*": 2,
+        "message*": 2,
+        "ticket*": 2,
+        "field*": 2,
+        "identifier*": 2,
+        "event*": 1,
+        "submission*": 1,
+    },
+    "eligibility": {
+        "booking policy": 5,
+        "cancellation policy": 5,
+        "policy": 2,
+        "rule*": 2,
+        "eligib*": 4,
+        "qualif*": 3,
+        "condition*": 3,
+        "criteria": 3,
+        "criterion": 3,
+        "only allowed": 3,
+        "allowed": 2,
+    },
+    "exceptions": {
+        "exception*": 4,
+        "override*": 4,
+        "waitlist": 5,
+        "unavailable": 2,
+        "out of stock": 5,
+        "edge case*": 4,
+        "precedence": 4,
+        "fallback": 2,
+    },
+    "boundaries": {
+        "threshold*": 4,
+        "limit*": 4,
+        "boundar*": 4,
+        "cutoff": 4,
+        "cut-off": 4,
+        "cut off": 4,
+        "deadline*": 4,
+        "window*": 3,
+        "date*": 3,
+        "timing": 3,
+        "time": 2,
+        "within": 2,
+        "before": 2,
+        "after": 2,
+        "hour*": 1,
+        "day*": 1,
+    },
+    "financial_rules": {
+        "fee*": 4,
+        "late fee*": 4,
+        "charge*": 2,
+        "billing": 4,
+        "payment*": 3,
+        "money": 2,
+        "refund*": 3,
+        "credit*": 2,
+        "price*": 3,
+        "cost*": 3,
+        "cap*": 3,
+        "rounding": 3,
+        "round": 2,
+        "tax*": 3,
+        "monetary": 3,
+        "dollar*": 2,
+        "discount*": 2,
+        "payout*": 2,
+        "invoice*": 3,
+        "accounting": 3,
+        "amount*": 1,
+    },
+    "approvals": {
+        "approv*": 5,
+        "authoriz*": 4,
+        "authoris*": 4,
+        "sign-off": 4,
+        "signoff": 4,
+        "sign off": 4,
+        "coordinator*": 2,
+    },
+    "escalation": {
+        "escalat*": 4,
+        "handoff": 4,
+        "hand-off": 4,
+        "hand off": 4,
+        "hand to a person": 4,
+        "hand to person": 4,
+        "safety": 3,
+        "legal": 3,
+        "dispute*": 3,
+        "complaint*": 3,
+        "urgent": 3,
+        "human": 3,
+        "supervisor*": 3,
+        "incident*": 2,
+    },
+    "integrations": {
+        "integrat*": 4,
+        "system*": 4,
+        "service*": 4,
+        "api": 4,
+        "apis": 4,
+        "tool*": 2,
+        "platform*": 3,
+        "database*": 4,
+        "authoritative": 3,
+        "software": 2,
+        "webhook*": 3,
+        "interface*": 2,
+    },
+    "failures": {
+        "failure*": 4,
+        "fail*": 3,
+        "retry*": 4,
+        "retries": 4,
+        "retried": 4,
+        "error*": 4,
+        "outage*": 4,
+        "timeout*": 4,
+        "timed out": 4,
+        "unavailable": 3,
+        "503": 4,
+        "crash*": 2,
+        "downtime": 3,
+    },
+    "duplicate_events": {
+        "duplicat*": 5,
+        "dedup*": 5,
+        "de-dup*": 5,
+        "idempoten*": 5,
+        "events arriving twice": 5,
+        "arrive twice": 4,
+        "arrives twice": 4,
+        "money call*": 6,
+        "duplicate charge*": 5,
+        "duplicate event*": 4,
+        "double book*": 4,
+        "double-book*": 4,
+        "double charge*": 4,
+        "double-charge*": 4,
+        "at most once": 4,
+        "exactly once": 4,
+        "replay*": 4,
+        "same event*": 3,
+        "repeat*": 2,
+    },
+    "scheduled_work": {
+        "schedule*": 4,
+        "cron": 4,
+        "job*": 3,
+        "periodic*": 4,
+        "batch*": 4,
+        "reminder*": 4,
+        "time-based": 5,
+        "time based": 5,
+        "recurring": 3,
+        "timer*": 3,
+        "nightly": 3,
+        "hourly": 3,
+        "daily": 3,
+        "weekly": 3,
+        "polling": 3,
+    },
+    "communications": {
+        "confirm*": 4,
+        "notif*": 4,
+        "reply": 4,
+        "replies": 4,
+        "replied": 4,
+        "tone": 3,
+        "wording": 4,
+        "template*": 4,
+        "email*": 3,
+        "communication*": 4,
+        "customer communication*": 4,
+        "message*": 1,
+        "respond*": 2,
+        "response*": 2,
+    },
+    "changes": {
+        "change*": 4,
+        "policy version*": 5,
+        "policy change*": 5,
+        "in-flight": 4,
+        "in flight": 4,
+        "existing case*": 4,
+        "pending case*": 3,
+        "rollout": 4,
+        "roll-out": 4,
+        "version*": 2,
+        "holiday": 3,
+        "effective date*": 3,
+        "retroactive*": 3,
+        "grandfather*": 3,
+        "cutover": 3,
+        "cut-over": 3,
+        "migration": 3,
+        "migrate": 3,
+        "new policy": 4,
+        "old policy": 4,
+        "previous policy": 4,
+        "prior policy": 4,
+        "change order*": 4,
+    },
+}
+
+_FOCUSED_TOPIC_QUESTIONS: dict[str, str] = {
+    "approvals": (
+        "Which actions need approval, who approves them, what is the exact threshold or boundary, and what happens if a request is rejected?"
+    ),
+    "financial_rules": (
+        "What fees, caps, calculations, or rounding rules apply, and when are they charged or waived?"
+    ),
+    "duplicate_events": (
+        "How are duplicate requests, charges, or events detected and prevented, and what should happen when one arrives twice?"
+    ),
+    "failures": (
+        "What errors, retries, timeouts, or unavailable services should the software expect and how should it handle them?"
+    ),
+    "integrations": (
+        "Which systems are authoritative for each fact and action, and how should the software call them?"
+    ),
+    "communications": (
+        "What should customers be told and how should confirmations, replies, or messages be worded?"
+    ),
+    "inputs": (
+        "What kinds of requests or events arrive, which fields or identifiers do they carry, and how should each be handled?"
+    ),
+    "eligibility": (
+        "What are the exact eligibility conditions, rules, thresholds, and date boundaries for {topic}?"
+    ),
+    "boundaries": (
+        "What are the exact thresholds and date boundaries, and which edges are inclusive?"
+    ),
+    "exceptions": (
+        "Which cases are exceptions to the normal rules, and what should happen to them?"
+    ),
+    "escalation": (
+        "Which cases must always go to a person, who receives them, and what should the software do first?"
+    ),
+    "scheduled_work": (
+        "What work happens on a schedule or without a customer message, and how should missed or duplicate runs be handled?"
+    ),
+    "business_objectives": (
+        "How do you measure success, and what outcomes, targets, or metrics matter most?"
+    ),
+    "changes": (
+        "When rules change, which existing or in-flight cases use the old policy versus the new policy?"
+    ),
+}
+
+_PLACEHOLDER_TOPICS: frozenset[str] = frozenset(
+    {
+        "",
+        "general",
+        "general topics",
+        "topics",
+        "misc",
+        "various",
+        "general questions",
+    }
+)
+
 
 # Targeted role-bank questions.  Each entry is ``(topic, question)`` and the
 # wording is deliberately single-topic so a persona answers one rule/fact per
@@ -1371,6 +1730,71 @@ def _suggested_question_topic(question: str, index: int = 0) -> str:
     return f"suggested_{index + 1}"
 
 
+def _is_placeholder_topic(topic: str) -> bool:
+    normalized = " ".join(_normalize_text(str(topic or "")).strip(" .,;:/").split())
+    return not normalized or normalized in _PLACEHOLDER_TOPICS
+
+
+def _extract_topics(ask_about: str) -> list[str]:
+    if not isinstance(ask_about, str):
+        return []
+    topics: list[str] = []
+    seen: set[str] = set()
+    for raw in re.split(r"[,;/]+", ask_about):
+        chunk = raw.strip()
+        if not chunk:
+            continue
+        parts = [part.strip() for part in re.split(r"\s+and\s+", chunk, flags=re.IGNORECASE)]
+        if len(parts) >= 2 and all(_is_placeholder_topic(part) for part in parts):
+            continue
+        if len(parts) >= 2 and all(not _is_placeholder_topic(part) for part in parts):
+            candidates = parts
+        else:
+            candidates = [chunk]
+        for candidate in candidates:
+            topic = " ".join(candidate.strip().split())
+            if not topic or _is_placeholder_topic(topic):
+                continue
+            normalized = _normalize_question(topic)
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            topics.append(topic)
+    return topics
+
+
+def _topic_category(topic: str) -> str | None:
+    text = _normalize_text(str(topic or "")).strip()
+    if not text or _is_placeholder_topic(text):
+        return None
+    scores: dict[str, int] = {}
+    for category in CATEGORIES:
+        weights = _TOPIC_CATEGORY_KEYWORDS.get(category)
+        if not weights:
+            continue
+        score = 0
+        for keyword, weight in weights.items():
+            if _keyword_matches(text, keyword):
+                score += weight
+        if score:
+            scores[category] = score
+    if not scores:
+        return None
+    return max(scores, key=lambda cat: (scores[cat], -CATEGORIES.index(cat)))
+
+
+def _topic_question(topic: str, category: str | None) -> str:
+    clean_topic = " ".join(str(topic or "").split())
+    if category is None or category not in _FOCUSED_TOPIC_QUESTIONS:
+        question = f"What are the exact rules, limits, and exceptions for {clean_topic}?"
+        return question[:500]
+    canonical = _FOCUSED_TOPIC_QUESTIONS[category]
+    if "{topic}" in canonical:
+        canonical = canonical.format(topic=clean_topic)
+    question = f"Regarding {clean_topic}: {canonical}"
+    return question[:500]
+
+
 def uses_targeted_plan(
     stakeholders: list[Stakeholder], *, context_text: str | None = None
 ) -> bool:
@@ -1485,6 +1909,102 @@ def plan_initial_questions(
                 continue
             for topic, question in _ROLE_QUESTION_BANK.get(group, ()):
                 add(None, "role_specific", stakeholder, question, topic)
+        return generated
+
+    topics_by_person: dict[str, list[str]] = {
+        stakeholder.person_id: _extract_topics(stakeholder.ask_about)
+        for stakeholder in stakeholders
+    }
+    focused_generic = any(topics_by_person.values()) or any(
+        _suggested_questions(stakeholder) for stakeholder in stakeholders
+    )
+    if focused_generic:
+        for stakeholder in stakeholders:
+            for index, suggested in enumerate(_suggested_questions(stakeholder)):
+                add(
+                    None,
+                    "role_specific",
+                    stakeholder,
+                    suggested,
+                    _suggested_question_topic(suggested, index),
+                    dedupe_topic=False,
+                )
+        for stakeholder in stakeholders:
+            for index, topic in enumerate(topics_by_person.get(stakeholder.person_id, [])):
+                category = _topic_category(topic)
+                slug = re.sub(
+                    r"[^a-z0-9]+", "_", _normalize_text(topic)
+                ).strip("_")
+                topic_slug = f"topic_{slug or index + 1}"
+                add(
+                    category,
+                    "role_specific",
+                    stakeholder,
+                    _topic_question(topic, category),
+                    topic_slug,
+                )
+        for stakeholder in stakeholders:
+            role = stakeholder.role.strip() or "a stakeholder"
+            about = stakeholder.ask_about.strip() or "your area of responsibility"
+            question = (
+                f"As {role}, what rules and details should the software get right regarding {about}?"
+            )
+            add(
+                None,
+                "role_specific",
+                stakeholder,
+                question,
+                "role_specific",
+                dedupe_topic=False,
+            )
+        for category in _GENERAL_CATEGORY_ORDER:
+            stakeholder = route_category(category, stakeholders)
+            if stakeholder is None:
+                continue
+            if any(
+                planned.category == category
+                and planned.person_id == stakeholder.person_id
+                for planned in generated
+            ):
+                continue
+            add(
+                category,
+                "general",
+                stakeholder,
+                _GENERAL_QUESTIONS[category],
+                category,
+                dedupe_topic=False,
+            )
+        for category in ("exceptions", "boundaries"):
+            if any(planned.category == category for planned in generated):
+                continue
+            stakeholder = route_category(category, stakeholders)
+            if stakeholder is None:
+                continue
+            question = _STAGE_QUESTIONS["exceptions_boundaries"][category][0]
+            add(
+                category,
+                "exceptions_boundaries",
+                stakeholder,
+                question,
+                category,
+                dedupe_topic=False,
+            )
+        for category in ("integrations", "failures", "duplicate_events", "scheduled_work"):
+            if any(planned.category == category for planned in generated):
+                continue
+            stakeholder = route_category(category, stakeholders)
+            if stakeholder is None:
+                continue
+            question = _STAGE_QUESTIONS["integrations_failures"][category][0]
+            add(
+                category,
+                "integrations_failures",
+                stakeholder,
+                question,
+                category,
+                dedupe_topic=False,
+            )
         return generated
 
     # Legacy generic plan (unmatched roles / generic scenario fixtures).
