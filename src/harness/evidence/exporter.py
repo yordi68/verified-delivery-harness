@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from harness.redaction import redact_obj
+
 TABLES = [
     "runs",
     "products",
@@ -329,6 +331,28 @@ def _copy_file(src: Path, target: Path, preserve_existing: bool) -> bool:
     target.parent.mkdir(parents=True, exist_ok=True)
     if preserve_existing and target.exists():
         return False
+    if src.suffix.lower() == ".jsonl":
+        try:
+            original_text = src.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        sanitized_lines: list[str] = []
+        for line in original_text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                sanitized_lines.append(redact_obj(line) if isinstance(redact_obj(line), str) else str(redact_obj(line)))
+                continue
+            redacted = redact_obj(parsed)
+            if redacted == parsed:
+                sanitized_lines.append(line)
+            else:
+                sanitized_lines.append(json.dumps(redacted, ensure_ascii=False, default=str))
+        text = ("\n".join(sanitized_lines) + "\n") if sanitized_lines else ""
+        _write_text(target, text)
+        return True
     shutil.copyfile(src, target)
     return True
 
@@ -730,7 +754,7 @@ def _outcome_text(counter: Counter[str]) -> str:
     return "; ".join(f"{key}={counter[key]}" for key in sorted(counter))
 
 
-LIVE_MODEL_STAGES = {"deliver", "delivery", "live", "serve", "serving"}
+LIVE_MODEL_STAGES = {"deliver", "delivery", "live", "serve", "serving", "readiness"}
 SERVED_DELIVERY_STATUSES = {"handled", "deferred", "rejected"}
 
 
@@ -836,6 +860,7 @@ def _change_accounting(
         key=lambda row: (str(row.get("created_at") or ""), str(row.get("order_id") or ""))
     )
     rows: list[dict[str, Any]] = []
+    preliminary: list[dict[str, Any]] = []
     for order in change_orders:
         order_id = order.get("order_id")
         product_id = order.get("product_id")
@@ -869,6 +894,75 @@ def _change_accounting(
             order, order_releases, products_by_id.get(product_id)
         )
         accepted = bool(evidence)
+        preliminary.append(
+            {
+                "order": order,
+                "order_id": order_id,
+                "product_id": product_id,
+                "order_releases": order_releases,
+                "commit_shas": commit_shas,
+                "stages": order_stage_records,
+                "model_calls": order_model_calls,
+                "evidence": evidence,
+                "accepted": accepted,
+                "retry_attempt_order_ids": [],
+            }
+        )
+    accepted_by_product_run: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
+    for entry in preliminary:
+        if entry["accepted"]:
+            order = entry["order"]
+            accepted_by_product_run[
+                (entry["product_id"], order.get("run_id"))
+            ].append(entry)
+    for accepted_list in accepted_by_product_run.values():
+        accepted_list.sort(key=lambda item: (str(item["order"].get("created_at") or ""), str(item["order_id"] or "")))
+        for entry in preliminary:
+            if entry["accepted"]:
+                continue
+            order = entry["order"]
+            key = (entry["product_id"], order.get("run_id"))
+            candidates = accepted_by_product_run.get(key, [])
+            if not candidates:
+                candidates = [
+                    item
+                    for (product, _run), items in accepted_by_product_run.items()
+                    if product == entry["product_id"]
+                    for item in items
+                ]
+                candidates.sort(key=lambda item: (str(item["order"].get("created_at") or ""), str(item["order_id"] or "")))
+            created = str(order.get("created_at") or "")
+            target = next(
+                (
+                    item
+                    for item in candidates
+                    if str(item["order"].get("created_at") or "") >= created
+                ),
+                None,
+            )
+            if target is None:
+                continue
+            target["retry_attempt_order_ids"].append(entry["order_id"])
+            seen_stage_ids = {id(row) for row in target["stages"]}
+            for row in entry["stages"]:
+                if id(row) not in seen_stage_ids:
+                    target["stages"].append(row)
+                    seen_stage_ids.add(id(row))
+            seen_call_ids = {id(row) for row in target["model_calls"]}
+            for row in entry["model_calls"]:
+                if id(row) not in seen_call_ids:
+                    target["model_calls"].append(row)
+                    seen_call_ids.add(id(row))
+    for entry in preliminary:
+        order = entry["order"]
+        order_id = entry["order_id"]
+        product_id = entry["product_id"]
+        order_releases = entry["order_releases"]
+        commit_shas = entry["commit_shas"]
+        order_stage_records = entry["stages"]
+        order_model_calls = entry["model_calls"]
+        evidence = entry["evidence"]
+        accepted = entry["accepted"]
         stage_cost, stage_unknown = _cost_summary(order_stage_records)
         model_cost, model_unknown = _cost_summary(order_model_calls)
         failed_stages = sum(
@@ -915,6 +1009,7 @@ def _change_accounting(
                 "failed_model_calls": failed_calls,
                 "model_known_cost_usd": _cost_text(model_cost),
                 "model_unknown_cost_calls": model_unknown,
+                "retry_attempt_order_ids": sorted(entry["retry_attempt_order_ids"]),
             }
         )
     accepted_rows = [row for row in rows if row["accepted"]]
@@ -1149,8 +1244,9 @@ def _compute_accounting(
             "known_cost": "cost_usd is not NULL and pricing_status is not unknown/unpriced/missing/unavailable/null/none",
             "unknown_cost": "rows with NULL cost_usd or pricing_status='unknown' are excluded from known cost sums and reported as unknown counts, never as zero",
             "stage_cost": "sum of known cost_usd over every stage_runs row, including failed outcomes; unknown rows counted separately",
-            "accepted_change": "order.kind='change' with live evidence on a linked release: switched_live_at, release status active/superseded, product active_release_id/active_version, or order state live with matching release_version; failed stage_runs and model_calls with the same order_id (or candidate commit when order_id is absent) are included",
-            "live_model_cost": "sum of known cost_usd over model_calls rows once per row for the run, where stage is deliver/delivery/live/serve/serving or request_id matches a delivery request_id; replayed deliveries do not multiply this total",
+            "accepted_change": "order.kind='change' with live evidence on a linked release: switched_live_at, release status active/superseded, product active_release_id/active_version, or order state live with matching release_version; failed stage_runs and model_calls with the same order_id (or candidate commit when order_id is absent) are included; earlier failed change orders for the same product/run are attributed to the next accepted change order and included in its totals via retry_attempt_order_ids",
+            "live_model_cost": "sum of known cost_usd over model_calls rows once per row for the run, where stage is deliver/delivery/live/serve/serving/readiness or request_id matches a delivery request_id; includes cached/uncached readiness probes only when recorded as model_calls rows; replayed deliveries do not multiply this total",
+            "stage_vs_model_cost_overlap": "stage_runs.cost_usd and model_calls.cost_usd can describe the same model call (for example build codegen); the two totals are reported separately to avoid double-counting and must not be added together; fully_allocated_model_cost uses model_calls only",
             "unique_served_requests": "distinct deliveries.request_id among rows with status handled/deferred/rejected; duplicate rows with the same request_id are counted once",
             "live_cost_per_unique_request": "live_model_cost / unique_served_requests, rounded to 6 decimals; n/a when unique_served_requests is 0",
             "fully_allocated_model_cost": "sum of known cost_usd over all model_calls rows for the run once per row, including failed attempts and discovery/build/test/deploy/change calls",
@@ -1248,6 +1344,8 @@ def _render_stage_table(stage_rows: list[dict[str, Any]]) -> list[str]:
 def _render_change_table(changes: dict[str, Any]) -> list[str]:
     lines = [
         "Source: `harness.db` tables `orders`, `products`, `releases`, `stage_runs` and `model_calls`, exported to `ledger/orders.jsonl`, `ledger/products.jsonl`, `ledger/releases.jsonl`, `ledger/stage_runs.jsonl` and `ledger/model_calls.jsonl`. A change is accepted only with live evidence on a linked release (switched_live_at, release status active/superseded, product active pointer, or order state live with matching release_version); a candidate release row alone is not accepted. Failed stage_runs and model_calls tied to the change order are included in cost and time. Known cost sums exclude unknown-priced rows, which are counted separately.",
+        "",
+        "Stage and model cost columns describe the same underlying calls (for example build codegen) and must not be added together. Accepted rows include earlier failed change attempts attributed to them (listed in `retry_attempt_order_ids` in accounting.json).",
         "",
         "| Change order | Product | Run ID | State | Accepted | Live evidence | Stage runs | Failed stage runs | Total duration ms | Input tokens | Output tokens | Stage known cost USD | Stage unknown rows | Model calls | Failed model calls | Model known cost USD | Model unknown calls | Release versions | Release statuses | Commit SHA |",
         "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |",

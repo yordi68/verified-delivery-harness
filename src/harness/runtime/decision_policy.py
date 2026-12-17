@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import importlib
@@ -20,6 +21,103 @@ class DecisionModuleError(RuntimeError):
 
 
 _APPROVAL_REQUEST_MARKERS = ("request_approval", "approval_request")
+_MUTATION_PARTS = {
+    "create",
+    "update",
+    "delete",
+    "remove",
+    "set",
+    "put",
+    "post",
+    "patch",
+    "write",
+    "insert",
+    "upsert",
+    "refund",
+    "credit",
+    "charge",
+    "book",
+    "booking",
+    "cancel",
+    "send",
+    "approve",
+    "reject",
+    "assign",
+    "close",
+    "open",
+    "submit",
+    "pay",
+    "payment",
+    "transfer",
+    "notify",
+    "add",
+    "edit",
+    "modify",
+    "save",
+    "process",
+    "execute",
+    "apply",
+    "issue",
+    "schedule",
+    "reschedule",
+    "waive",
+}
+_ALLOWED_DECISION_IMPORTS = frozenset(
+    {
+        "__future__",
+        "collections",
+        "datetime",
+        "decimal",
+        "functools",
+        "itertools",
+        "json",
+        "math",
+        "re",
+        "typing",
+    }
+)
+_DISALLOWED_DECISION_CALLS = frozenset(
+    {
+        "__import__",
+        "breakpoint",
+        "compile",
+        "eval",
+        "exec",
+        "getattr",
+        "globals",
+        "input",
+        "locals",
+        "open",
+        "setattr",
+        "vars",
+    }
+)
+
+
+def validate_decision_source_safety(source: str) -> None:
+    if not isinstance(source, str) or not source.strip():
+        raise DecisionModuleError("decision module source is empty")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise DecisionModuleError(f"decision module is not valid Python: {exc.msg}") from None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_name = str(alias.name or "").split(".")[0]
+                if root_name not in _ALLOWED_DECISION_IMPORTS:
+                    raise DecisionModuleError(f"decision module imports disallowed module {root_name}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                raise DecisionModuleError("decision module relative imports are not allowed")
+            root_name = str(node.module or "").split(".")[0]
+            if root_name not in _ALLOWED_DECISION_IMPORTS:
+                raise DecisionModuleError(f"decision module imports disallowed module {root_name}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _DISALLOWED_DECISION_CALLS:
+                raise DecisionModuleError(f"decision module calls disallowed builtin {node.func.id}")
+            if isinstance(node.func, ast.Attribute) and str(node.func.attr) in {"system", "popen", "spawn", "execv", "remove", "unlink", "rmdir", "mkdir", "makedirs"}:
+                raise DecisionModuleError(f"decision module calls disallowed method {node.func.attr}")
 _READ_ONLY_PARTS = {
     "get",
     "list",
@@ -274,6 +372,14 @@ def load_decision_module(
                 f"decision module {name} was not found in release checkout",
                 code="decision_module_missing",
             )
+        try:
+            candidate_source = candidate.read_text(encoding="utf-8")
+        except OSError:
+            raise DecisionModuleError(
+                f"decision module {name} could not be read",
+                code="decision_module_invalid",
+            ) from None
+        validate_decision_source_safety(candidate_source)
         source_path = str(candidate)
         digest = hashlib.sha256(
             f"{candidate}:{candidate.stat().st_mtime_ns}".encode("utf-8")
@@ -534,6 +640,8 @@ def is_read_only_tool(tool_name: str) -> bool:
     if lowered in _READ_ONLY_NAMES:
         return True
     parts = [part for part in lowered.replace("-", "_").split("_") if part]
+    if any(part in _MUTATION_PARTS for part in parts):
+        return False
     return any(part in _READ_ONLY_PARTS for part in parts)
 
 

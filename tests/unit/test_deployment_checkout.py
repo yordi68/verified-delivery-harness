@@ -346,3 +346,31 @@ async def test_release_to_public_dict_uses_world_inbound_url_base(settings: Sett
         world={"inbound_url": "https://sandbox.simhours.test/inbound/token"},
     )
     assert explicit["webhook_url"] == "https://override.example.test/hooks/refund-desk"
+
+async def test_spawn_fails_closed_for_discovered_mold_without_checkout(
+    db: Database, settings: Settings, monkeypatch
+):
+    from harness.deployment.manager import DeploymentError
+
+    builder = PlaceholderBuilder(settings, db)
+    mold = _mold("1.0.0")
+    await db.save_mold(product_id="refund-desk", version="1.0.0", content=mold)
+    release = await builder.build(_order(), None)
+    stored = await db.get_release(release["id"])
+    assert stored is not None
+    manager = DeploymentManager(settings, db)
+    monkeypatch.setattr(manager, "_materialize_release", lambda _release: None)
+    with pytest.raises(DeploymentError):
+        manager._spawn(stored, 12345)
+
+
+async def test_verify_remote_commit_keeps_old_release_verifiable_after_v2_push(
+    db: Database, settings: Settings, tmp_path, monkeypatch
+):
+    remote_root = tmp_path / "remotes"
+    monkeypatch.setenv("SIMHOURS_GIT_REMOTE", str(remote_root))
+    remote_settings = Settings(_env_file=None)
+    release_v1, release_v2 = await _build_v1_v2(db, remote_settings)
+    manager = DeploymentManager(remote_settings, db)
+    assert await manager.verify_remote_commit(release_v2) is True
+    assert await manager.verify_remote_commit(release_v1) is True

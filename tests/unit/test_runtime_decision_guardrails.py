@@ -1019,3 +1019,34 @@ def evaluate(delivery, facts):
     refund_calls = [args for name, args in world.calls if name == "refund_order"]
     assert len(refund_calls) == 1
     assert refund_calls[0]["amount_cents"] == 2500
+
+
+def test_deterministic_terminal_decision_runs_without_gateway_or_model_calls(tmp_path):
+    db = make_db(tmp_path / "db", model_gateway={})
+    checkout = write_checkout(
+        tmp_path / "release",
+        product_id="prod-1",
+        version="1.0.0",
+        rule_ids=["R1", "R2"],
+        evaluate_source="""
+def evaluate(delivery, facts):
+    return {"status": "handled", "summary": "Deterministic answer without gateway.", "requires_approval": False, "actions": []}
+""",
+    )
+    world = make_world()
+    runtime = GenericRuntime(
+        product_id="prod-1",
+        version="1.0.0",
+        run_id="run-1",
+        order_id="order-1",
+        db_path=db,
+        world_tools_factory=make_factory(world),
+        gateway_factory=lambda _config: None,
+        enable_background_retry=False,
+        release_checkout=checkout,
+        decision_module="app.decision",
+    )
+    result = runtime.handle_delivery(delivery("req-det-1"))
+    assert result == {"status": "handled", "summary": "Deterministic answer without gateway."}
+    assert world.calls == []
+    assert query(db, "SELECT * FROM model_calls") == []

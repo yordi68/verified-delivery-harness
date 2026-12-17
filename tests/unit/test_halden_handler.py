@@ -1320,13 +1320,13 @@ def test_duplicate_approval_delivery_kind(tmp_path):
 
 
 def test_gating_falls_back_to_placeholder(tmp_path):
-    # Non-Halden order.
+    # Non-Halden order is blocked safely instead of returning false success.
     fake = FakeWorld()
     db = make_db(tmp_path / "nonhalden", client_name="Acme Outdoors", request_text="A different client request")
     runtime = make_runtime(db, fake)
     res = deliver_ticket(runtime, request_id="r1", ticket_id="TK-X")
-    assert res["status"] == "handled"
-    assert res["summary"].startswith("Placeholder app halden-prod v1.0.0 handled ticket.created")
+    assert res["status"] == "deferred"
+    assert "no unsafe action" in res["summary"].lower()
     assert fake.calls == []
 
     # Halden order but local-only tool set (like contract-check simulator).
@@ -1346,13 +1346,13 @@ def test_gating_falls_back_to_placeholder(tmp_path):
     assert res3["summary"].startswith("Placeholder app")
     assert len(fake2.calls) == calls_before
 
-    # Missing DB path -> placeholder, no world calls.
+    # Missing DB path -> blocked safely, no world calls.
     fake3 = FakeWorld()
     runtime3 = HaldenRuntime(product_id="halden-prod", version="1.0.0", db_path=None, world_tools_factory=lambda *a, **k: WorldTools(
         *a, transport=fake3.transport, backoff=(0.0,), sleep_func=_noop_sleep, total_budget_seconds=1000.0, clock=lambda: 0.0,
     ))
     res4 = runtime3.handle_delivery({"product_id": "halden-prod", "request_id": "r4", "kind": "ticket.created", "payload": {"ticket_id": "TK-Z"}})
-    assert res4["status"] == "handled" and res4["summary"].startswith("Placeholder app")
+    assert res4["status"] == "deferred" and "no unsafe action" in res4["summary"].lower()
     assert fake3.calls == []
 
 

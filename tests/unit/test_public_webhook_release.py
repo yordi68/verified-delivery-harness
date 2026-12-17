@@ -192,6 +192,7 @@ def test_public_hook_route_bypasses_front_door_auth_and_delegates(
 
     module.handle_inbound_webhook = handle_inbound_webhook  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "harness.runtime.delivery_handler", module)
+    monkeypatch.setattr("harness.app.select_webhook_handler", lambda **_: "halden")
 
     app = create_app(settings)
     raw_body = b'{"type":"approval.decided","data":{"decision":"approved"}}'
@@ -228,6 +229,7 @@ def test_public_hook_route_returns_500_when_handler_fails(settings: Settings, mo
 
     module.handle_inbound_webhook = broken  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "harness.runtime.delivery_handler", module)
+    monkeypatch.setattr("harness.app.select_webhook_handler", lambda **_: "halden")
 
     app = create_app(settings)
     with TestClient(app) as client:

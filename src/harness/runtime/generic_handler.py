@@ -652,6 +652,44 @@ class GenericRuntime:
         except Exception:
             return False
 
+    def supports_deterministic_product(self, product_id: str) -> bool:
+        try:
+            path = self.db_path or resolve_db_path(None)
+            if not path or not Path(path).is_file():
+                return False
+            state = AppState(path)
+            if not state.available:
+                return False
+            pctx = state.get_product_context(product_id)
+            if not isinstance(pctx, dict):
+                return False
+            version = self._resolved_version(state, pctx)
+            release = self._release_info_for(version=version)
+            checkout = release.get("checkout")
+            module_name = release.get("decision_module")
+            mold = self._load_mold(
+                state,
+                pctx,
+                version_override=version,
+                checkout_override=checkout,
+            )
+            if not _valid_mold(mold):
+                return False
+            context = self._decision_context(
+                state=state,
+                pctx=pctx,
+                version_override=version,
+                checkout_override=checkout,
+                module_override=module_name,
+                mold_content=mold.get("content") if isinstance(mold, dict) else None,
+            )
+            if not context.get("expected") or context.get("error"):
+                return False
+            decision = context.get("decision")
+            return isinstance(decision, dict) and callable(decision.get("evaluate"))
+        except Exception:
+            return False
+
     def _make_tools(self, mcp_url: str, token: str, remaining: float) -> WorldTools:
         total = max(0.05, remaining)
         timeout = min(7.0, max(0.25, total * 0.5))
@@ -926,6 +964,74 @@ class GenericRuntime:
                 "reason": "model gateway is not configured",
             }
         return {"ready": True, "code": "injected", "reason": "injected test gateway"}
+
+    def _ensure_ready_gateway(
+        self,
+        state: AppState,
+        *,
+        run_id: str,
+        order_id: str,
+        deadline: float,
+    ) -> dict[str, Any]:
+        try:
+            gateway = self._get_gateway(state, run_id=run_id, order_id=order_id)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "retry": True,
+                "summary": "Model gateway could not be initialized; no unsafe action was taken.",
+                "error": _error_details(exc),
+            }
+        if gateway is None:
+            return {
+                "ok": False,
+                "retry": False,
+                "summary": _GATEWAY_UNCONFIGURED_SUMMARY,
+                "error": {"code": "not_configured", "message": _GATEWAY_UNCONFIGURED_SUMMARY},
+            }
+        remaining = deadline - self._clock()
+        if remaining <= 0:
+            return {
+                "ok": False,
+                "retry": True,
+                "summary": "The delivery budget was exhausted; no unsafe action was taken.",
+                "error": {"code": "budget", "message": "delivery budget exhausted"},
+            }
+        readiness = self._gateway_readiness(gateway, timeout_seconds=min(2.0, remaining))
+        if readiness.get("ready") is not True:
+            summary = (
+                "Model gateway is not ready: "
+                f"{readiness.get('reason') or readiness.get('code') or 'not ready'}. "
+                "No unsafe action was taken."
+            )
+            return {
+                "ok": False,
+                "retry": False,
+                "summary": summary,
+                "error": {
+                    "code": str(readiness.get("code") or "not_ready"),
+                    "message": summary,
+                },
+            }
+        return {"ok": True, "gateway": gateway}
+
+    def _persist_delivery_response(
+        self,
+        state: AppState,
+        delivery_key: str,
+        event_full_key: str | None,
+        response: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            state.complete_effect(delivery_key, status="done", response=response)
+        except Exception:
+            pass
+        if event_full_key:
+            try:
+                state.complete_event(event_full_key, response, state="done")
+            except Exception:
+                pass
+        return response
 
     def _delivery_key_candidate(self, state: AppState | None, request: Any) -> str | None:
         if not isinstance(request, dict):
@@ -1295,31 +1401,6 @@ class GenericRuntime:
                     pass
             return response
         decision = decision_context.get("decision") if decision_context.get("expected") else None
-        try:
-            gateway = self._get_gateway(
-                state, run_id=run_id, order_id=origin_order_id
-            )
-        except Exception as exc:
-            return self._delivery_retry(
-                state,
-                delivery_key,
-                event_full_key,
-                summary="Model gateway could not be initialized; no unsafe action was taken.",
-                error=_error_details(exc),
-                schedule=True,
-            )
-        if gateway is None:
-            response = {"status": "deferred", "summary": _GATEWAY_UNCONFIGURED_SUMMARY}
-            try:
-                state.complete_effect(delivery_key, status="done", response=response)
-            except Exception:
-                pass
-            if event_full_key:
-                try:
-                    state.complete_event(event_full_key, response, state="done")
-                except Exception:
-                    pass
-            return response
         remaining = deadline - self._clock()
         if remaining <= 0:
             return self._delivery_retry(
@@ -1330,26 +1411,32 @@ class GenericRuntime:
                 error={"code": "budget", "message": "delivery budget exhausted"},
                 schedule=True,
             )
-        readiness = self._gateway_readiness(gateway, timeout_seconds=min(2.0, remaining))
-        if readiness.get("ready") is not True:
-            response = {
-                "status": "deferred",
-                "summary": (
-                    "Model gateway is not ready: "
-                    f"{readiness.get('reason') or readiness.get('code') or 'not ready'}. "
-                    "No unsafe action was taken."
-                ),
-            }
-            try:
-                state.complete_effect(delivery_key, status="done", response=response)
-            except Exception:
-                pass
-            if event_full_key:
-                try:
-                    state.complete_event(event_full_key, response, state="done")
-                except Exception:
-                    pass
-            return response
+        gateway = None
+        if decision is None:
+            gate = self._ensure_ready_gateway(
+                state,
+                run_id=run_id,
+                order_id=origin_order_id,
+                deadline=deadline,
+            )
+            if not gate.get("ok"):
+                if gate.get("retry"):
+                    return self._delivery_retry(
+                        state,
+                        delivery_key,
+                        event_full_key,
+                        summary=str(gate.get("summary") or ""),
+                        error=gate.get("error") if isinstance(gate.get("error"), dict) else {"code": "gateway", "message": "gateway unavailable"},
+                        schedule=True,
+                    )
+                response = {
+                    "status": "deferred",
+                    "summary": str(gate.get("summary") or _GATEWAY_UNCONFIGURED_SUMMARY),
+                }
+                return self._persist_delivery_response(
+                    state, delivery_key, event_full_key, response
+                )
+            gateway = gate.get("gateway")
         tools = self._make_tools(mcp_url, app_token, remaining)
         try:
             tools_list = self._call_list_tools(tools, max(0.05, remaining))
@@ -1404,7 +1491,7 @@ class GenericRuntime:
                     delivery_key=delivery_key,
                     version=execution_version,
                     release=execution_release,
-                    gateway=gateway,
+                    gateway=None,
                 )
             except Exception:
                 summary = (
@@ -1422,6 +1509,30 @@ class GenericRuntime:
                 )
             fallback_policy_plan = outcome.pop("_policy_plan", None) if isinstance(outcome, dict) else None
             if isinstance(outcome, dict) and outcome.get("kind") == "model_loop":
+                gate = self._ensure_ready_gateway(
+                    state,
+                    run_id=run_id,
+                    order_id=origin_order_id,
+                    deadline=deadline,
+                )
+                if not gate.get("ok"):
+                    if gate.get("retry"):
+                        return self._delivery_retry(
+                            state,
+                            delivery_key,
+                            event_full_key,
+                            summary=str(gate.get("summary") or ""),
+                            error=gate.get("error") if isinstance(gate.get("error"), dict) else {"code": "gateway", "message": "gateway unavailable"},
+                            schedule=True,
+                        )
+                    response = {
+                        "status": "deferred",
+                        "summary": str(gate.get("summary") or _GATEWAY_UNCONFIGURED_SUMMARY),
+                    }
+                    return self._persist_delivery_response(
+                        state, delivery_key, event_full_key, response
+                    )
+                gateway = gate.get("gateway")
                 policy = build_policy(
                     mold_content=mold_content,
                     plan=fallback_policy_plan,
@@ -2212,32 +2323,6 @@ class GenericRuntime:
                 if decision_context.get("expected")
                 else None
             )
-            try:
-                gateway = self._get_gateway(
-                    state, run_id=run_id, order_id=origin_order_id
-                )
-            except Exception as exc:
-                return self._approval_fail(
-                    state=state,
-                    approval_id=approval_id,
-                    decision=decision,
-                    event_key_full=event_key_full,
-                    summary="Model gateway could not be initialized; no unsafe action was taken.",
-                    error=_error_details(exc),
-                    transient=True,
-                    delivery_key=delivery_key,
-                )
-            if gateway is None:
-                return self._approval_fail(
-                    state=state,
-                    approval_id=approval_id,
-                    decision=decision,
-                    event_key_full=event_key_full,
-                    summary=_GATEWAY_UNCONFIGURED_SUMMARY,
-                    error={"code": "not_configured", "message": _GATEWAY_UNCONFIGURED_SUMMARY},
-                    transient=False,
-                    delivery_key=delivery_key,
-                )
             remaining = deadline - self._clock()
             if remaining <= 0:
                 return self._approval_fail(
@@ -2303,11 +2388,29 @@ class GenericRuntime:
                     delivery_key=delivery_key,
                     version=policy_version,
                     release=execution_release,
-                    gateway=gateway,
+                    gateway=None,
                 )
                 policy_plan = None
                 if isinstance(outcome, dict) and outcome.get("kind") == "model_loop":
                     policy_plan = outcome.pop("_policy_plan", None)
+                    gate = self._ensure_ready_gateway(
+                        state,
+                        run_id=run_id,
+                        order_id=origin_order_id,
+                        deadline=deadline,
+                    )
+                    if not gate.get("ok"):
+                        return self._approval_fail(
+                            state=state,
+                            approval_id=approval_id,
+                            decision=decision,
+                            event_key_full=event_key_full,
+                            summary=str(gate.get("summary") or _GATEWAY_UNCONFIGURED_SUMMARY),
+                            error=gate.get("error") if isinstance(gate.get("error"), dict) else {"code": "gateway", "message": "gateway unavailable"},
+                            transient=bool(gate.get("retry")),
+                            delivery_key=delivery_key,
+                        )
+                    gateway = gate.get("gateway")
                     approval_fact = self._approval_fact_from_context(approval_context)
                     policy = build_policy(
                         mold_content=mold_content,
@@ -2337,6 +2440,24 @@ class GenericRuntime:
                         execution_release=execution_release,
                     )
             else:
+                gate = self._ensure_ready_gateway(
+                    state,
+                    run_id=run_id,
+                    order_id=origin_order_id,
+                    deadline=deadline,
+                )
+                if not gate.get("ok"):
+                    return self._approval_fail(
+                        state=state,
+                        approval_id=approval_id,
+                        decision=decision,
+                        event_key_full=event_key_full,
+                        summary=str(gate.get("summary") or _GATEWAY_UNCONFIGURED_SUMMARY),
+                        error=gate.get("error") if isinstance(gate.get("error"), dict) else {"code": "gateway", "message": "gateway unavailable"},
+                        transient=bool(gate.get("retry")),
+                        delivery_key=delivery_key,
+                    )
+                gateway = gate.get("gateway")
                 approval_fact = self._approval_fact_from_context(approval_context)
                 policy = build_policy(
                     mold_content=mold_content,

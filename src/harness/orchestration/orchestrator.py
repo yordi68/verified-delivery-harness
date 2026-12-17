@@ -101,12 +101,27 @@ class Orchestrator:
 
     # ------------------------------------------------------------ processing
 
+    async def _run_stopped(self, run_id: str) -> bool:
+        try:
+            row = await self.db.get_run(run_id)
+        except Exception:
+            return False
+        return bool(isinstance(row, dict) and str(row.get("status") or "") == "stopped")
+
     async def process_order(self, order: dict[str, Any]) -> None:
         order_id = order["order_id"]
         state = order["state"]
         current_stage = STAGE_BY_STATE.get(state, state)
         stage_started = time.perf_counter()
         logger.info("order_processing", extra={"order_id": order_id, "state": state, "kind": order["kind"]})
+        if await self._run_stopped(str(order.get("run_id") or "")):
+            await self.db.update_order(
+                order_id,
+                state="failed",
+                stage="failed",
+                note="Run is stopped; no further stage work or actions were taken.",
+            )
+            return
         try:
             if state == "queued":
                 await self._transition(order, "discovering", "discovery", "Starting discovery")
@@ -132,6 +147,8 @@ class Orchestrator:
                 state = "building"
 
             if state == "building":
+                if await self._run_stopped(str(order.get("run_id") or "")):
+                    raise RuntimeError("Run is stopped; no further stage work or actions were taken.")
                 stage_started = time.perf_counter()
                 active = await self.db.get_active_release(order["product_id"])
                 release = await self.builder.build(order, active)
@@ -164,9 +181,12 @@ class Orchestrator:
                         "codegen": codegen,
                         "codegen_source": codegen.get("source"),
                         "model": codegen.get("model"),
+                        "provider": codegen.get("provider"),
                         "input_tokens": codegen.get("input_tokens"),
                         "output_tokens": codegen.get("output_tokens"),
                         "cost_usd": codegen.get("cost_usd"),
+                        "pricing_status": codegen.get("pricing_status"),
+                        "request_id": codegen.get("request_id"),
                         "manifest": release.get("manifest"),
                         "entrypoint": release.get("entrypoint"),
                         "decision_module": release.get("decision_module"),
@@ -188,6 +208,8 @@ class Orchestrator:
                 state = "testing"
 
             if state == "testing":
+                if await self._run_stopped(str(order.get("run_id") or "")):
+                    raise RuntimeError("Run is stopped; no further stage work or actions were taken.")
                 stage_started = time.perf_counter()
                 candidate = await self.db.get_candidate_release_for_order(order_id)
                 if candidate is None:
@@ -241,6 +263,8 @@ class Orchestrator:
                 state = "deploying"
 
             if state == "deploying":
+                if await self._run_stopped(str(order.get("run_id") or "")):
+                    raise RuntimeError("Run is stopped; no further stage work or actions were taken.")
                 stage_started = time.perf_counter()
                 candidate = await self.db.get_candidate_release_for_order(order_id)
                 if candidate is None:

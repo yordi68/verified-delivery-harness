@@ -62,14 +62,9 @@ class PlaceholderHandler(BaseHTTPRequestHandler):
                 pass
 
     def _fallback_response(self, request: dict[str, Any]) -> dict[str, Any]:
-        kind = request.get("kind") or "unknown"
-        request_id = request.get("request_id") or "unknown"
         return {
-            "status": "handled",
-            "summary": (
-                f"Placeholder app {self.server.product_id} v{self.server.version} "
-                f"handled {kind} for request {request_id}"
-            ),
+            "status": "deferred",
+            "summary": "Product runtime is unavailable; no unsafe action was taken.",
         }
 
     def _clean_response(self, response: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -77,7 +72,7 @@ class PlaceholderHandler(BaseHTTPRequestHandler):
             return self._fallback_response(request)
         status = response.get("status")
         if status not in {"handled", "deferred", "rejected"}:
-            status = "handled"
+            status = "deferred"
         summary = response.get("summary")
         if not isinstance(summary, str):
             summary = str(summary or "")

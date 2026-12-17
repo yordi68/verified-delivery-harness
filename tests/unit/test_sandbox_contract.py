@@ -280,7 +280,8 @@ def test_spawn_inherits_sandbox_model_and_git_env(tmp_path, monkeypatch):
     assert env["SIMHOURS_MODEL_API_KEY"] == "sk-spawn-secret"
     assert env["SIMHOURS_BUDGET_USD"] == "7.25"
     assert env["SIMHOURS_GIT_REMOTE"] == "https://git.example.test/org/{product_id}.git"
-    assert env["SIMHOURS_GIT_TOKEN"] == "git-spawn-secret"
+    assert "SIMHOURS_GIT_TOKEN" not in env
+    assert "SIMHOURS_REGISTRATION_SECRET" not in env
     assert env["SIMHOURS_WORKDIR"] == str(tmp_path / "work")
     assert env["HARNESS_DB_PATH"] == str(settings.db_path)
     assert env["HARNESS_WORKDIR"] == str(settings.data_dir)

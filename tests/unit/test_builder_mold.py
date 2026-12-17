@@ -909,3 +909,107 @@ def test_generated_decision_evaluate_contract_phases():
             "required_tools",
         ):
             assert key in result
+
+
+def test_change_version_advances_past_failed_candidate_versions():
+    order = {"kind": "change", "order_id": "order-3", "run_id": "run-1"}
+    assert (
+        PlaceholderBuilder._next_version(
+            order,
+            {"version": "1.0.0"},
+            [{"version": "1.0.0"}, {"version": "2.0.0", "status": "candidate"}],
+        )
+        == "3.0.0"
+    )
+
+
+async def test_build_codegen_uses_run_ledger_and_preserves_unknown_pricing(
+    db: Database, settings: Settings
+):
+    from harness.runtime.model_gateway import ModelGateway
+
+    mold = _harbor_mold()
+    await db.save_mold(product_id="refund-desk", version="1.0.0", content=mold)
+    source = generate_decision_source(mold)
+    order_payload = _order()
+    order_payload["model_gateway"] = {
+        "openai_base_url": "https://gateway.example.test/v1",
+        "api_key": "test-key",
+        "model": "codegen-model",
+        "budget_usd": 1.0,
+    }
+    order_row, created = await db.submit_order_atomic(
+        order_id="order-1",
+        run_id="run-1",
+        kind="new_product",
+        product_id="refund-desk",
+        client_name="Harbor Clinic",
+        request_text="Build an appointment desk",
+        world=None,
+        model_gateway=order_payload["model_gateway"],
+        virtual_now="2026-12-17T08:00:00Z",
+    )
+    assert created is True
+    gateway = ModelGateway(
+        order_payload["model_gateway"],
+        environ={},
+        db_path=db.path,
+        run_id="run-1",
+        product_id="refund-desk",
+        order_id="order-1",
+        stage="build",
+        request_id="codegen:order-1",
+        transport=lambda url, headers, payload, timeout: {
+            "choices": [{"message": {"content": source}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+        },
+    )
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    release = await builder.build(order_row, None)
+    codegen = release["codegen"]
+    assert codegen["source"] == "model"
+    assert codegen["cost_usd"] is None
+    assert codegen["pricing_status"] == "unknown"
+    assert codegen["request_id"] == "codegen:order-1"
+    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
+    assert len(calls) == 1
+    row = calls[0]
+    assert row["request_id"] == "codegen:order-1"
+    assert row["provider"] == "openai"
+    assert row["cost_usd"] is None
+    assert row["pricing_status"] == "unknown"
+
+
+async def test_build_codegen_respects_run_stop(db: Database, settings: Settings, monkeypatch):
+    from harness.runtime.model_gateway import ModelGateway
+
+    mold = _harbor_mold()
+    await db.save_mold(product_id="refund-desk", version="1.0.0", content=mold)
+    order_payload = _order()
+    await db.submit_order_atomic(
+        order_id="order-1",
+        run_id="run-1",
+        kind="new_product",
+        product_id="refund-desk",
+        client_name="Harbor Clinic",
+        request_text="Build an appointment desk",
+        world=None,
+        model_gateway={"openai_base_url": "https://gateway.example.test/v1", "model": "m"},
+        virtual_now="2026-12-17T08:00:00Z",
+    )
+    await db.stop_run("run-1")
+    gateway = ModelGateway(
+        {"openai_base_url": "https://gateway.example.test/v1", "api_key": "test-key", "model": "m"},
+        environ={},
+        db_path=db.path,
+        run_id="run-1",
+        product_id="refund-desk",
+        order_id="order-1",
+        stage="build",
+        request_id="codegen:order-1",
+        transport=lambda url, headers, payload, timeout: {"choices": [{"message": {"content": "nope"}}]},
+    )
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    with pytest.raises(BuilderError):
+        await builder.build(order_payload, None)
+    assert await db.get_candidate_release_for_order("order-1") is None

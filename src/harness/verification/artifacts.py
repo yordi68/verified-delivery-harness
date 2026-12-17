@@ -282,6 +282,16 @@ def validate_candidate_artifacts(
                 ast.parse(decision_text)
             except SyntaxError as exc:
                 errors.append(f"app/decision.py is not valid Python: {exc}")
+            else:
+                from harness.runtime.decision_policy import (
+                    DecisionModuleError,
+                    validate_decision_source_safety,
+                )
+
+                try:
+                    validate_decision_source_safety(decision_text)
+                except DecisionModuleError as exc:
+                    errors.append(f"app/decision.py failed safety validation: {exc.message}")
     if "app/server.py" in path_set:
         ok_server, server_text, server_err = commit_file(repo_path, commit_sha, "app/server.py")
         if not ok_server:

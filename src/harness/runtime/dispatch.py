@@ -92,6 +92,16 @@ def _blocked_summary(product_id: str, reason: str, detail: str = "") -> str:
     )
 
 
+def _context_unavailable(product_id: str, detail: str = "") -> BlockedRuntime:
+    suffix = f": {redact_text(str(detail))[:200]}" if detail else ""
+    return BlockedRuntime(
+        f"Product runtime context is unavailable for product {product_id or '(unknown)'}{suffix}; "
+        "no unsafe action was taken.",
+        code="context_unavailable",
+        product_id=product_id,
+    )
+
+
 def select_product_runtime(
     *,
     halden_runtime: Any,
@@ -107,17 +117,23 @@ def select_product_runtime(
     try:
         path = resolve_db_path(db_path)
         if not path or not Path(path).is_file():
-            return halden_runtime if halden_runtime is not None else generic_runtime
+            return _context_unavailable(product_id, "database is unavailable")
         state = AppState(path)
         if not state.available:
-            return halden_runtime if halden_runtime is not None else generic_runtime
+            return _context_unavailable(product_id, "database is unavailable")
         try:
             context = state.get_product_context(product_id, order_id, run_id)
         except Exception:
             context = None
         if not isinstance(context, Mapping):
-            return halden_runtime if halden_runtime is not None else generic_runtime
+            return _context_unavailable(product_id)
         if _is_halden_like_pctx(context):
+            if halden_runtime is None:
+                return BlockedRuntime(
+                    "Halden runtime is unavailable for this product; no unsafe action was taken.",
+                    code="runtime_unavailable",
+                    product_id=product_id,
+                )
             return halden_runtime
         if generic_runtime is None:
             return BlockedRuntime(
@@ -136,6 +152,14 @@ def select_product_runtime(
                 code="mold_unavailable",
                 product_id=product_id,
             )
+        try:
+            deterministic_support = getattr(
+                generic_runtime, "supports_deterministic_product", None
+            )
+            if callable(deterministic_support) and deterministic_support(product_id) is True:
+                return generic_runtime
+        except Exception:
+            pass
         try:
             if readiness_probe is not None:
                 readiness = readiness_probe(state, product_id, context, environ)
@@ -162,8 +186,8 @@ def select_product_runtime(
                 product_id=product_id,
             )
         return generic_runtime
-    except Exception:
-        return halden_runtime if halden_runtime is not None else generic_runtime
+    except Exception as exc:
+        return _context_unavailable(product_id, str(exc))
 
 
 def _has_mold_or_gateway(
@@ -205,9 +229,9 @@ def select_webhook_handler(
         except Exception:
             context = None
         if not isinstance(context, Mapping):
-            return "halden"
+            return "blocked"
         if _is_halden_like_pctx(context):
             return "halden"
         return "generic"
     except Exception:
-        return "halden"
+        return "blocked"

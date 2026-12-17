@@ -141,6 +141,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
                 db_path=str(settings.db_path),
                 product_id=product_id,
             )
+            if handler_kind == "blocked":
+                return JSONResponse({"ok": False, "error": "unknown_product"}, status_code=404)
             if handler_kind == "generic":
                 from harness.runtime.generic_handler import handle_inbound_webhook_generic
 

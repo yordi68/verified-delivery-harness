@@ -322,7 +322,7 @@ def test_model_gateway_readiness_probe_rejects_empty_and_error_responses():
     assert ready["marker"] is True
 
 
-def test_select_product_runtime_missing_context_returns_halden(tmp_path):
+def test_select_product_runtime_missing_context_blocks_not_halden(tmp_path):
     db_path = make_db(tmp_path)
     halden = FakeRuntime()
     generic = FakeRuntime()
@@ -333,7 +333,10 @@ def test_select_product_runtime_missing_context_returns_halden(tmp_path):
         product_id="missing-product",
         environ=GATEWAY_ENV,
     )
-    assert selected is halden
+    assert selected is not halden
+    assert selected is not generic
+    assert selected.code == "context_unavailable"
+    assert selected.handle_delivery({})["status"] == "deferred"
 
 
 def test_select_product_runtime_never_raises(tmp_path, monkeypatch):
@@ -352,7 +355,9 @@ def test_select_product_runtime_never_raises(tmp_path, monkeypatch):
         product_id="prod-1",
         environ=GATEWAY_ENV,
     )
-    assert selected is halden
+    assert selected is not halden
+    assert selected is not generic
+    assert selected.code == "context_unavailable"
 
     selected_without_halden = select_product_runtime(
         halden_runtime=None,
@@ -361,7 +366,8 @@ def test_select_product_runtime_never_raises(tmp_path, monkeypatch):
         product_id="prod-1",
         environ=GATEWAY_ENV,
     )
-    assert selected_without_halden is generic
+    assert selected_without_halden is not generic
+    assert selected_without_halden.code == "context_unavailable"
 
 
 def test_select_webhook_handler_routes_by_product_context(tmp_path):
@@ -369,7 +375,7 @@ def test_select_webhook_handler_routes_by_product_context(tmp_path):
     generic_db = make_db(tmp_path / "generic", product_id="generic-product")
     assert select_webhook_handler(db_path=halden_db, product_id="prod-1") == "halden"
     assert select_webhook_handler(db_path=generic_db, product_id="generic-product") == "generic"
-    assert select_webhook_handler(db_path=generic_db, product_id="missing-product") == "halden"
+    assert select_webhook_handler(db_path=generic_db, product_id="missing-product") == "blocked"
 
 
 def test_select_webhook_handler_without_mold_or_gateway_routes_generic(tmp_path):
@@ -384,7 +390,7 @@ def test_select_webhook_handler_never_raises(tmp_path, monkeypatch):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(dispatch, "AppState", broken_state)
-    assert select_webhook_handler(db_path=db_path, product_id="prod-1") == "halden"
+    assert select_webhook_handler(db_path=db_path, product_id="prod-1") == "blocked"
 
 
 def test_placeholder_select_runtime_uses_dispatch_and_legacy_fallback(tmp_path, monkeypatch):
@@ -463,3 +469,26 @@ def test_public_hook_route_selects_generic_handler(tmp_path, monkeypatch):
         assert captured["product_id"] == "generic-product"
         assert captured["raw_body"] == raw_body
         assert captured["db_path"] == str(settings.db_path)
+
+
+def test_select_product_runtime_deterministic_product_skips_unready_gateway(tmp_path):
+    db_path = make_db(tmp_path)
+
+    class DeterministicRuntime(FakeRuntime):
+        def supports_deterministic_product(self, product_id):
+            return product_id == "prod-1"
+
+    generic = DeterministicRuntime()
+
+    def failing_probe(*_args, **_kwargs):
+        raise RuntimeError("gateway probe should not run")
+
+    selected = select_product_runtime(
+        halden_runtime=FakeRuntime(),
+        generic_runtime=generic,
+        db_path=db_path,
+        product_id="prod-1",
+        environ={},
+        readiness_probe=failing_probe,
+    )
+    assert selected is generic

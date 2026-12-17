@@ -86,7 +86,8 @@ class PlaceholderBuilder:
             return existing
 
         product_id = order["product_id"]
-        version = self._next_version(order, active_release)
+        existing_releases = await self.db.list_releases(product_id)
+        version = self._next_version(order, active_release, existing_releases)
         repo_path = self.settings.products_dir / product_id
         repo_path.mkdir(parents=True, exist_ok=True)
 
@@ -426,26 +427,41 @@ class PlaceholderBuilder:
         order: dict[str, Any],
         *,
         model: str | None,
+        provider: str | None = None,
         input_tokens: int | None,
         output_tokens: int | None,
         cost_usd: float | None,
+        pricing_status: str | None = None,
         latency_ms: int,
         outcome: str,
+        request_id: str | None = None,
     ) -> None:
+        normalized_cost = cost_usd
+        if normalized_cost is not None:
+            try:
+                normalized_cost = float(normalized_cost)
+            except (TypeError, ValueError):
+                normalized_cost = None
+        status = pricing_status or ("unknown" if normalized_cost is None else "known")
+        if normalized_cost is None:
+            status = "unknown" if pricing_status is None else pricing_status
         try:
             await self.db._write(
-                "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, "
-                "input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO model_calls (run_id, product_id, order_id, stage, request_id, model, provider, "
+                "input_tokens, output_tokens, cost_usd, pricing_status, latency_ms, outcome, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     order.get("run_id"),
                     order.get("product_id"),
                     order.get("order_id"),
                     "build",
+                    request_id or f"codegen:{order.get('order_id')}",
                     model,
+                    provider,
                     input_tokens,
                     output_tokens,
-                    cost_usd,
+                    normalized_cost,
+                    status,
                     latency_ms,
                     outcome,
                     utcnow(),
@@ -477,10 +493,20 @@ class PlaceholderBuilder:
         gateway = self.codegen_gateway
         gateway_configured = gateway is not None and getattr(gateway, "configured", True) is not False
         if gateway is None:
-            candidate_gateway = ModelGateway(order.get("model_gateway"), environ=os.environ)
+            candidate_gateway = ModelGateway(
+                order.get("model_gateway"),
+                environ=os.environ,
+                db_path=self.db.path,
+                run_id=order.get("run_id"),
+                product_id=product_id,
+                order_id=order.get("order_id"),
+                stage="build",
+                request_id=f"codegen:{order.get('order_id')}",
+            )
             if candidate_gateway.configured:
                 gateway = candidate_gateway
                 gateway_configured = True
+        auto_records = bool(getattr(gateway, "records_model_calls", False)) if gateway is not None else False
         started = time.perf_counter()
         if gateway is None or not gateway_configured:
             source = generate_decision_source(mold_content)
@@ -519,15 +545,19 @@ class PlaceholderBuilder:
         except Exception as exc:
             duration_ms = int((time.perf_counter() - started) * 1000)
             safe_error = redact_text(str(exc))[:500]
-            await self._record_model_call(
-                order,
-                model=getattr(gateway, "model", None),
-                input_tokens=0,
-                output_tokens=0,
-                cost_usd=0.0,
-                latency_ms=duration_ms,
-                outcome="failed",
-            )
+            if not auto_records:
+                await self._record_model_call(
+                    order,
+                    model=getattr(gateway, "model", None),
+                    provider=getattr(gateway, "provider", None),
+                    input_tokens=0,
+                    output_tokens=0,
+                    cost_usd=None,
+                    pricing_status="unknown",
+                    latency_ms=duration_ms,
+                    outcome="failed",
+                    request_id=f"codegen:{order.get('order_id')}",
+                )
             logger.error(
                 "build_codegen_model_failed",
                 extra={
@@ -540,27 +570,43 @@ class PlaceholderBuilder:
                 f"code generation model call failed: {safe_error}"
             ) from None
         duration_ms = int((time.perf_counter() - started) * 1000)
+        pricing_status: str | None = None
         if isinstance(result, dict):
             text = str(result.get("text") or "")
             model = result.get("model")
             provider = result.get("provider")
             input_tokens = int(result.get("input_tokens") or 0)
             output_tokens = int(result.get("output_tokens") or 0)
-            cost_usd = float(result.get("cost_usd") or 0.0)
+            raw_cost = result.get("cost_usd")
+            pricing_status = result.get("pricing_status")
         elif isinstance(result, ModelResult) or hasattr(result, "text"):
             text = str(getattr(result, "text", "") or "")
             model = getattr(result, "model", None)
             provider = getattr(result, "provider", None)
             input_tokens = int(getattr(result, "input_tokens", 0) or 0)
             output_tokens = int(getattr(result, "output_tokens", 0) or 0)
-            cost_usd = float(getattr(result, "cost_usd", 0.0) or 0.0)
+            raw_cost = getattr(result, "cost_usd", None)
+            pricing_status = getattr(result, "pricing_status", None)
         else:
             text = str(result or "")
             model = getattr(gateway, "model", None)
             provider = getattr(gateway, "provider", None)
             input_tokens = 0
             output_tokens = 0
-            cost_usd = 0.0
+            raw_cost = None
+            pricing_status = None
+        cost_usd: float | None
+        if raw_cost is None or isinstance(raw_cost, bool):
+            cost_usd = None
+        else:
+            try:
+                cost_usd = float(raw_cost)
+            except (TypeError, ValueError):
+                cost_usd = None
+        if cost_usd is None:
+            pricing_status = "unknown"
+        elif not pricing_status:
+            pricing_status = "explicit"
         model_name = str(model or getattr(gateway, "model", "") or "unknown")
         try:
             source = extract_decision_source(text)
@@ -586,15 +632,19 @@ class PlaceholderBuilder:
             outcome = "invalid_model_output_fallback"
             codegen_source = "deterministic_template_after_invalid_model_output"
             model_call_outcome = "invalid_output"
-        await self._record_model_call(
-            order,
-            model=model_name,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost_usd,
-            latency_ms=duration_ms,
-            outcome=model_call_outcome,
-        )
+        if not auto_records:
+            await self._record_model_call(
+                order,
+                model=model_name,
+                provider=provider,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost_usd,
+                pricing_status=pricing_status,
+                latency_ms=duration_ms,
+                outcome=model_call_outcome,
+                request_id=f"codegen:{order.get('order_id')}",
+            )
         metadata = {
             "source": codegen_source,
             "model": model_name,
@@ -602,6 +652,8 @@ class PlaceholderBuilder:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
+            "pricing_status": pricing_status,
+            "request_id": f"codegen:{order.get('order_id')}",
             "duration_ms": duration_ms,
             "outcome": outcome,
             "model_called": True,
@@ -615,18 +667,35 @@ class PlaceholderBuilder:
         return {"source_code": source, "metadata": metadata}
 
     @staticmethod
-    def _next_version(order: dict[str, Any], active_release: dict[str, Any] | None) -> str:
+    def _next_version(
+        order: dict[str, Any],
+        active_release: dict[str, Any] | None,
+        existing_releases: list[dict[str, Any]] | None = None,
+    ) -> str:
         if order["kind"] != "change":
             return "1.0.0"
         if not active_release:
             return "1.0.0"
-        version = str(active_release.get("version") or "1.0.0")
-        major = version.split(".")[0]
-        try:
-            next_major = int(major) + 1
-        except ValueError:
-            next_major = 2
-        return f"{next_major}.0.0"
+        majors: list[int] = []
+        versions: list[str] = []
+        versions.append(str(active_release.get("version") or "1.0.0"))
+        for release in existing_releases or []:
+            if isinstance(release, dict) and release.get("version"):
+                versions.append(str(release["version"]))
+        for version in versions:
+            major = version.split(".")[0]
+            try:
+                majors.append(int(major))
+            except ValueError:
+                continue
+        if not majors:
+            return "2.0.0"
+        next_major = max(majors) + 1
+        next_version = f"{next_major}.0.0"
+        while next_version in versions:
+            next_major += 1
+            next_version = f"{next_major}.0.0"
+        return next_version
 
     def _release_repo_url(self, resolved_repo_url: str | None = None) -> str | None:
         """Return a valid public https repo URL for the release.

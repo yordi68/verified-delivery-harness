@@ -102,8 +102,8 @@ def evaluate(delivery, facts):
         assert deliver.status_code == 200
         body = deliver.json()
         assert body["status"] == "deferred"
-        assert "not ready" in body["summary"].lower() or "not configured" in body["summary"].lower()
         assert "Placeholder app" not in body["summary"]
+        assert "no unsafe action" in body["summary"].lower()
     finally:
         process.terminate()
         try:

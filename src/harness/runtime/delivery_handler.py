@@ -3605,21 +3605,25 @@ class HaldenRuntime:
                 f"handled {kind} for request {request_id}"
             ),
         }
+        blocked = {
+            "status": "deferred",
+            "summary": "Product runtime context is unavailable or does not match Halden Trail; no unsafe action was taken.",
+        }
         try:
             db_path = self._resolve_db_path()
             if not db_path or not Path(db_path).is_file():
-                return fallback
+                return blocked
             state = AppState(db_path)
             if not state.available:
-                return fallback
+                return blocked
             pctx = state.get_product_context(self.product_id, self.order_id, self.run_id)
             if not pctx:
-                return fallback
+                return blocked
             if not self._is_halden_like(pctx):
-                return fallback
+                return blocked
             world = pctx.get("world") or {}
             if not world.get("mcp_url") or not world.get("app_token"):
-                return fallback
+                return blocked
             fast_duplicate = self._fast_local_duplicate(state, request)
             if fast_duplicate is not None:
                 return {
@@ -3685,7 +3689,7 @@ class HaldenRuntime:
                 return {"status": "deferred", "summary": summary}
             ctx = self._load_context(state=state, pctx=pctx)
             if ctx is None:
-                return fallback
+                return blocked
             ctx.deadline = deadline
             ctx.clock = self._clock
             result = self._dispatch_active(ctx, request)

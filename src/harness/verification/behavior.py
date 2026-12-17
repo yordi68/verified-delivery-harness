@@ -775,6 +775,11 @@ def _validate_shape(result: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(result, dict):
         return ["evaluate result must be a JSON object/dict"]
+    if not result:
+        return ["evaluate result must not be an empty object"]
+    contract_fields = {"status", "summary", "requires_approval", "amount_cents", "actions", "lookup", "allowed_tools", "forbidden_tools", "required_tools"}
+    if not any(key in result for key in contract_fields):
+        errors.append("evaluate result does not contain any decision-contract field")
     if "status" in result and result["status"] is not None:
         if result["status"] not in {"handled", "deferred", "rejected"}:
             errors.append(f"invalid status {result['status']!r}")

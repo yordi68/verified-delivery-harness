@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -235,6 +236,33 @@ class DeploymentManager:
             raise
         return checkout
 
+    def _requires_product_checkout(self, release: dict[str, Any]) -> bool:
+        product_id = str(release.get("product_id") or "")
+        version = str(release.get("version") or "")
+        db_path = getattr(getattr(self, "db", None), "path", None) or self.settings.db_path
+        if not product_id or not version or not Path(db_path).is_file():
+            return False
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        except sqlite3.Error:
+            return False
+        try:
+            row = conn.execute(
+                "SELECT content_json FROM molds WHERE product_id = ? AND version = ?",
+                (product_id, version),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        finally:
+            conn.close()
+        if row is None:
+            return False
+        try:
+            content = json.loads(row[0])
+        except (TypeError, ValueError):
+            return True
+        return not (isinstance(content, dict) and content.get("placeholder") is True)
+
     def _spawn(self, release: dict[str, Any], port: int) -> subprocess.Popen[Any]:
         product_id = release["product_id"]
         version = release["version"]
@@ -242,6 +270,15 @@ class DeploymentManager:
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{product_id}-{version}.log"
         env = os.environ.copy()
+        for secret_key in (
+            "SIMHOURS_GIT_TOKEN",
+            "SIMHOURS_REGISTRATION_SECRET",
+            "SIMHOURS_SIGNING_SECRET",
+            "HARNESS_GIT_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+        ):
+            env.pop(secret_key, None)
         env.update(
             {
                 "HARNESS_PRODUCT_ID": product_id,
@@ -255,6 +292,11 @@ class DeploymentManager:
             }
         )
         checkout = self._materialize_release(release)
+        if checkout is None and self._requires_product_checkout(release):
+            raise DeploymentError(
+                f"release {product_id} v{version} requires an immutable product checkout; "
+                "no valid manifest/commit was available"
+            )
         command: list[str]
         cwd: str | None = None
         if checkout is not None:
@@ -343,12 +385,16 @@ class DeploymentManager:
         async with self._lock:
             release_id = int(release["id"])
             if release.get("port") and await self.check_health(release):
-                checkout = self._checkouts.get(release_id)
+                checkout = await asyncio.to_thread(self._materialize_release, release)
+                if checkout is None and self._requires_product_checkout(release):
+                    raise DeploymentError(
+                        f"release {release['product_id']} v{release['version']} is healthy but has no immutable checkout"
+                    )
+                refreshed = dict(release)
                 if checkout is not None:
-                    refreshed = dict(release)
+                    self._checkouts[release_id] = checkout
                     refreshed["release_checkout"] = str(checkout)
-                    return refreshed
-                return release
+                return refreshed
 
             started = time.monotonic()
             budget = float(self.settings.product_startup_timeout_seconds)

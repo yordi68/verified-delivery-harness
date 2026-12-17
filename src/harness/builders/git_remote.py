@@ -629,6 +629,22 @@ def verify_remote_commit_exists(
         except (OSError, subprocess.SubprocessError):
             return False
         return proc.returncode == 0
+    if resolved.hostname == "github.com" and resolved.owner and resolved.repo:
+        headers = {"Accept": "application/vnd.github+json"}
+        if token_text:
+            headers["Authorization"] = f"Bearer {token_text}"
+        try:
+            response = httpx.get(
+                f"{_GITHUB_API}/repos/{resolved.owner}/{resolved.repo}/commits/{expected}",
+                headers=headers,
+                timeout=15.0,
+            )
+            if response.status_code == 200:
+                return True
+            if response.status_code in (404, 422):
+                return False
+        except httpx.HTTPError:
+            pass
     push_target = resolved.push_target
     if token_text:
         push_target = _github_push_url(push_target, token_text)
@@ -642,9 +658,7 @@ def verify_remote_commit_exists(
                 "-C",
                 str(repo_path),
                 "ls-remote",
-                "--refs",
                 push_target,
-                "refs/heads/main",
             ],
             capture_output=True,
             text=True,
@@ -658,6 +672,10 @@ def verify_remote_commit_exists(
         return False
     if proc.returncode != 0:
         return False
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0].strip().lower() == expected:
+            return True
     for line in (proc.stdout or "").splitlines():
         parts = line.strip().split()
         if len(parts) >= 2 and parts[1] == "refs/heads/main":
