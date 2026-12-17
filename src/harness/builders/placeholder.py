@@ -12,20 +12,48 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 from harness.builders.git_remote import (
     GitRemoteError,
     default_public_repo_url,
+    ensure_github_repository,
+    find_or_create_github_issue,
     normalize_public_repo_url,
     push_product_repo,
+    resolve_remote_target,
+)
+from harness.builders.product_codegen import (
+    build_codegen_messages,
+    derive_mold_policy,
+    extract_decision_source,
+    generate_decision_source,
+    validate_decision_source,
 )
 from harness.config import Settings
+from harness.redaction import redact_text
+from harness.runtime.model_gateway import ModelGateway, ModelResult
 from harness.storage.database import Database, utcnow
 
 logger = logging.getLogger("harness.builder")
+
+_DECISION_MODULE = "app.decision"
+_ENTRYPOINT = "app.server"
+_PRODUCT_SCHEMA = "forge-product-v1"
+_SERVER_SOURCE = (
+    "try:\n"
+    "    from harness.runtime.product_server import main\n"
+    "except ImportError:\n"
+    "    from harness.builders.fallback_server import main\n"
+    "\n"
+    "if __name__ == \"__main__\":\n"
+    "    main()\n"
+)
 
 
 class BuilderError(RuntimeError):
@@ -33,14 +61,28 @@ class BuilderError(RuntimeError):
 
 
 class PlaceholderBuilder:
-    def __init__(self, settings: Settings, db: Database) -> None:
+    def __init__(self, settings: Settings, db: Database, codegen_gateway: Any | None = None) -> None:
         self.settings = settings
         self.db = db
+        self.codegen_gateway = codegen_gateway
 
     async def build(self, order: dict[str, Any], active_release: dict[str, Any] | None) -> dict[str, Any]:
         """Create (or reuse) a candidate release for this order."""
         existing = await self.db.get_candidate_release_for_order(order["order_id"])
         if existing is not None:
+            metadata = await self._load_metadata(existing["product_id"], existing["version"])
+            if metadata:
+                return self._merge_metadata(existing, metadata)
+            issue = await self._find_issue(order["product_id"], self._order_marker(order["order_id"]))
+            if issue is not None:
+                return self._merge_metadata(
+                    existing,
+                    {
+                        "issue_ref": issue.get("ref"),
+                        "issue_number": issue.get("number"),
+                        "issue_file": f"issues/issue-{issue.get('number')}.md",
+                    },
+                )
             return existing
 
         product_id = order["product_id"]
@@ -66,6 +108,43 @@ class PlaceholderBuilder:
                 "note": "Placeholder mold from Sprint 1-2; replaced by discovery/mold generation in later sprints.",
                 "created_at": utcnow(),
             }
+
+        issue, repo_ensured = await self._ensure_issue(order, product_id, using_discovery_mold)
+        decision_source = ""
+        codegen_metadata: dict[str, Any] = {}
+        manifest: dict[str, Any] | None = None
+        if using_discovery_mold:
+            codegen = await self._generate_decision(order, product_id, version, mold_content)
+            decision_source = codegen["source_code"]
+            codegen_metadata = codegen["metadata"]
+            policy = derive_mold_policy(mold_content)
+            manifest = {
+                "schema": _PRODUCT_SCHEMA,
+                "product_id": product_id,
+                "version": version,
+                "entrypoint": _ENTRYPOINT,
+                "decision_module": _DECISION_MODULE,
+                "mold": f"mold/v{version}.json",
+                "rules": [str(rule_id) for rule_id in policy.get("rule_ids") or []],
+                "issue_ref": issue["ref"],
+            }
+        else:
+            codegen_metadata = {
+                "source": "deterministic_template_legacy_placeholder",
+                "model": "deterministic-template",
+                "provider": None,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "duration_ms": 0,
+                "outcome": "placeholder_fallback_no_gateway",
+                "model_called": False,
+                "gateway_configured": False,
+                "prompt_inputs": [],
+                "rules_count": 0,
+                "decision_sha256": None,
+            }
+
         commit_sha, repo_url = await asyncio.to_thread(
             self._write_and_commit,
             repo_path,
@@ -74,7 +153,43 @@ class PlaceholderBuilder:
             version,
             mold_content,
             using_discovery_mold,
+            issue,
+            decision_source,
+            manifest,
+            repo_ensured,
         )
+        issue_number = issue.get("number")
+        issue_file = f"issues/issue-{issue_number}.md" if issue_number is not None else None
+        metadata = {
+            "issue_ref": issue["ref"],
+            "issue_number": issue_number,
+            "issue_url": issue.get("url") or "",
+            "issue_file": issue_file,
+            "issue_title": issue.get("title") or "",
+            "codegen": codegen_metadata,
+            "manifest": manifest,
+            "entrypoint": _ENTRYPOINT if using_discovery_mold else "harness.placeholder_app",
+            "decision_module": _DECISION_MODULE if using_discovery_mold else None,
+            "decision_sha256": codegen_metadata.get("decision_sha256"),
+            "manifest_sha256": (
+                hashlib.sha256(
+                    (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+                ).hexdigest()
+                if manifest is not None
+                else None
+            ),
+            "remote_verified": self._git_remote_configured(),
+            "placeholder": not using_discovery_mold,
+            "generated_files": self._generated_files(version, issue_number, using_discovery_mold),
+            "commit_sha": commit_sha,
+            "repo_url": repo_url,
+            "product_id": product_id,
+            "version": version,
+            "order_id": order["order_id"],
+            "run_id": order["run_id"],
+        }
+        sidecar = await self._save_metadata(product_id, version, metadata)
+        metadata["build_metadata_path"] = str(sidecar)
         notes = (
             f"Release {version} from mold {version} for order {order['order_id']}"
             if using_discovery_mold
@@ -96,9 +211,408 @@ class PlaceholderBuilder:
                 "version": version,
                 "commit_sha": commit_sha,
                 "order_id": order["order_id"],
+                "issue_ref": issue["ref"],
+                "codegen_source": codegen_metadata.get("source"),
+                "model": codegen_metadata.get("model"),
             },
         )
-        return release
+        enriched = self._merge_metadata(release, metadata)
+        return enriched
+
+    @staticmethod
+    def _order_marker(order_id: str) -> str:
+        return f"<!-- forge-issue order_id={order_id} -->"
+
+    @staticmethod
+    def _generated_files(version: str, issue_number: Any, forge_product: bool) -> list[str]:
+        files = [f"mold/v{version}.json", "README.md"]
+        if issue_number is not None:
+            files.append(f"issues/issue-{issue_number}.md")
+        if forge_product:
+            files.extend(
+                [
+                    "product.json",
+                    "app/__init__.py",
+                    "app/decision.py",
+                    "app/server.py",
+                ]
+            )
+        else:
+            files.append("app/placeholder.txt")
+        return files
+
+    def _metadata_path(self, product_id: str, version: str) -> Path:
+        safe_product = re.sub(r"[^A-Za-z0-9._-]+", "_", str(product_id)) or "product"
+        safe_version = re.sub(r"[^A-Za-z0-9._+-]+", "_", str(version)) or "0.0.0"
+        return self.settings.data_dir / "builds" / f"{safe_product}-v{safe_version}.json"
+
+    async def _save_metadata(self, product_id: str, version: str, metadata: dict[str, Any]) -> Path:
+        path = self._metadata_path(product_id, version)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.loads(json.dumps(metadata, default=str))
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+
+    async def _load_metadata(self, product_id: str, version: str) -> dict[str, Any] | None:
+        path = self._metadata_path(product_id, version)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        data["build_metadata_path"] = str(path)
+        return data
+
+    @staticmethod
+    def _merge_metadata(release: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(release)
+        for key, value in metadata.items():
+            if key in {"product_id", "version", "commit_sha", "repo_url", "order_id", "run_id"}:
+                continue
+            merged[key] = value
+        return merged
+
+    async def _find_issue(self, product_id: str, marker: str) -> dict[str, Any] | None:
+        try:
+            rows = await self.db._fetchall(
+                "SELECT * FROM issues WHERE product_id = ? ORDER BY id ASC", (product_id,)
+            )
+        except Exception:
+            return None
+        for row in rows:
+            body = str(row["body"] or "")
+            if marker not in body:
+                continue
+            ref = str(row["issue_ref"] or "").strip()
+            match = re.fullmatch(r"#(\d+)", ref)
+            if match is None:
+                continue
+            number = int(match.group(1))
+            return {
+                "number": number,
+                "ref": ref,
+                "title": str(row["title"] or ""),
+                "body": body,
+                "url": "",
+            }
+        return None
+
+    async def _persist_issue(
+        self,
+        *,
+        product_id: str,
+        issue_ref: str | None,
+        title: str,
+        body: str,
+        status: str = "open",
+    ) -> int:
+        return await self.db._write(
+            "INSERT INTO issues (product_id, issue_ref, title, body, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (product_id, issue_ref, title, body, status, utcnow()),
+        )
+
+    async def _ensure_issue(
+        self,
+        order: dict[str, Any],
+        product_id: str,
+        using_discovery_mold: bool,
+    ) -> tuple[dict[str, Any], bool]:
+        order_id = str(order["order_id"])
+        marker = self._order_marker(order_id)
+        existing = await self._find_issue(product_id, marker)
+        token = (
+            self.settings.git_token.get_secret_value()
+            if self.settings.git_token is not None
+            else None
+        )
+        token_text = token.strip() if isinstance(token, str) and token.strip() else None
+        if existing is not None:
+            return existing, False
+        subject = f"{product_id}: {order.get('kind') or 'order'} {order_id}"
+        request_text = redact_text(str(order.get("request_text") or ""))[:4000]
+        body = (
+            f"# {subject}\n\n"
+            f"Order: {order_id}\n"
+            f"Run: {order['run_id']}\n"
+            f"Product: {product_id}\n"
+            f"Kind: {order.get('kind') or 'new_product'}\n"
+            f"Request: {request_text}\n\n"
+            f"{marker}\n"
+        )
+        repo_ensured = False
+        github_info: dict[str, Any] | None = None
+        if self._git_remote_configured() and token_text and self.settings.git_auto_create:
+            remote = str(self.settings.git_remote or "").strip()
+            try:
+                resolved = resolve_remote_target(
+                    remote,
+                    product_id,
+                    fallback_repo_url=self.settings.repo_url,
+                )
+            except GitRemoteError as exc:
+                raise BuilderError(redact_text(str(exc))[:500]) from None
+            if (
+                resolved.kind == "https"
+                and resolved.hostname == "github.com"
+                and resolved.owner
+                and resolved.repo
+            ):
+                if self.settings.git_auto_create:
+                    try:
+                        ensure_github_repository(resolved.owner, resolved.repo, token_text)
+                    except GitRemoteError as exc:
+                        raise BuilderError(redact_text(str(exc))[:500]) from None
+                    repo_ensured = True
+                try:
+                    github_info = find_or_create_github_issue(
+                        resolved.owner,
+                        resolved.repo,
+                        token_text,
+                        title=subject,
+                        body=body,
+                        marker=marker,
+                    )
+                except GitRemoteError as exc:
+                    raise BuilderError(redact_text(str(exc))[:500]) from None
+        if github_info is not None:
+            ref = str(github_info["ref"])
+            number = int(github_info["number"])
+            await self._persist_issue(
+                product_id=product_id,
+                issue_ref=ref,
+                title=subject,
+                body=body,
+            )
+            return {
+                "number": number,
+                "ref": ref,
+                "title": subject,
+                "body": body,
+                "url": str(github_info.get("url") or ""),
+            }, repo_ensured
+        max_number = 0
+        try:
+            rows = await self.db._fetchall(
+                "SELECT issue_ref FROM issues WHERE product_id = ?", (product_id,)
+            )
+        except Exception:
+            rows = []
+        for row in rows:
+            match = re.fullmatch(r"#(\d+)", str(row["issue_ref"] or "").strip())
+            if match is not None:
+                max_number = max(max_number, int(match.group(1)))
+        number = max_number + 1
+        ref = f"#{number}"
+        await self._persist_issue(
+            product_id=product_id,
+            issue_ref=ref,
+            title=subject,
+            body=body,
+        )
+        return {
+            "number": number,
+            "ref": ref,
+            "title": subject,
+            "body": body,
+            "url": "",
+        }, repo_ensured
+
+    async def _record_model_call(
+        self,
+        order: dict[str, Any],
+        *,
+        model: str | None,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        cost_usd: float | None,
+        latency_ms: int,
+        outcome: str,
+    ) -> None:
+        try:
+            await self.db._write(
+                "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, "
+                "input_tokens, output_tokens, cost_usd, latency_ms, outcome, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    order.get("run_id"),
+                    order.get("product_id"),
+                    order.get("order_id"),
+                    "build",
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cost_usd,
+                    latency_ms,
+                    outcome,
+                    utcnow(),
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "build_model_call_record_failed",
+                extra={"order_id": order.get("order_id"), "product_id": order.get("product_id")},
+            )
+
+    @staticmethod
+    def _call_gateway(gateway: Any, messages: list[dict[str, str]]) -> Any:
+        complete = getattr(gateway, "complete")
+        try:
+            return complete(messages, max_tokens=4096, temperature=0.0)
+        except TypeError:
+            return complete(messages)
+
+    async def _generate_decision(
+        self,
+        order: dict[str, Any],
+        product_id: str,
+        version: str,
+        mold_content: dict[str, Any],
+    ) -> dict[str, Any]:
+        policy = derive_mold_policy(mold_content)
+        rule_ids = [str(rule_id) for rule_id in policy.get("rule_ids") or []]
+        gateway = self.codegen_gateway
+        gateway_configured = gateway is not None and getattr(gateway, "configured", True) is not False
+        if gateway is None:
+            candidate_gateway = ModelGateway(order.get("model_gateway"), environ=os.environ)
+            if candidate_gateway.configured:
+                gateway = candidate_gateway
+                gateway_configured = True
+        started = time.perf_counter()
+        if gateway is None or not gateway_configured:
+            source = generate_decision_source(mold_content)
+            validate_decision_source(
+                source,
+                product_id=product_id,
+                version=version,
+                rule_ids=rule_ids,
+            )
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            metadata = {
+                "source": "deterministic_template",
+                "model": "deterministic-template",
+                "provider": None,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cost_usd": 0.0,
+                "duration_ms": duration_ms,
+                "outcome": "fallback_no_gateway",
+                "model_called": False,
+                "gateway_configured": False,
+                "prompt_inputs": ["client_mold", "public_contract"],
+                "rules_count": len(rule_ids),
+                "decision_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+            }
+            return {"source_code": source, "metadata": metadata}
+
+        messages = build_codegen_messages(
+            mold=mold_content,
+            product_id=product_id,
+            version=version,
+            rule_ids=rule_ids,
+        )
+        try:
+            result = await asyncio.to_thread(self._call_gateway, gateway, messages)
+        except Exception as exc:
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            safe_error = redact_text(str(exc))[:500]
+            await self._record_model_call(
+                order,
+                model=getattr(gateway, "model", None),
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                latency_ms=duration_ms,
+                outcome="failed",
+            )
+            logger.error(
+                "build_codegen_model_failed",
+                extra={
+                    "order_id": order.get("order_id"),
+                    "product_id": product_id,
+                    "error": safe_error[:300],
+                },
+            )
+            raise BuilderError(
+                f"code generation model call failed: {safe_error}"
+            ) from None
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        if isinstance(result, dict):
+            text = str(result.get("text") or "")
+            model = result.get("model")
+            provider = result.get("provider")
+            input_tokens = int(result.get("input_tokens") or 0)
+            output_tokens = int(result.get("output_tokens") or 0)
+            cost_usd = float(result.get("cost_usd") or 0.0)
+        elif isinstance(result, ModelResult) or hasattr(result, "text"):
+            text = str(getattr(result, "text", "") or "")
+            model = getattr(result, "model", None)
+            provider = getattr(result, "provider", None)
+            input_tokens = int(getattr(result, "input_tokens", 0) or 0)
+            output_tokens = int(getattr(result, "output_tokens", 0) or 0)
+            cost_usd = float(getattr(result, "cost_usd", 0.0) or 0.0)
+        else:
+            text = str(result or "")
+            model = getattr(gateway, "model", None)
+            provider = getattr(gateway, "provider", None)
+            input_tokens = 0
+            output_tokens = 0
+            cost_usd = 0.0
+        model_name = str(model or getattr(gateway, "model", "") or "unknown")
+        try:
+            source = extract_decision_source(text)
+            validate_decision_source(
+                source,
+                product_id=product_id,
+                version=version,
+                rule_ids=rule_ids,
+            )
+            outcome = "succeeded"
+            codegen_source = "model"
+            model_call_outcome = "succeeded"
+            error_text = ""
+        except Exception as exc:
+            error_text = redact_text(str(exc))[:300]
+            source = generate_decision_source(mold_content)
+            validate_decision_source(
+                source,
+                product_id=product_id,
+                version=version,
+                rule_ids=rule_ids,
+            )
+            outcome = "invalid_model_output_fallback"
+            codegen_source = "deterministic_template_after_invalid_model_output"
+            model_call_outcome = "invalid_output"
+        await self._record_model_call(
+            order,
+            model=model_name,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cost_usd=cost_usd,
+            latency_ms=duration_ms,
+            outcome=model_call_outcome,
+        )
+        metadata = {
+            "source": codegen_source,
+            "model": model_name,
+            "provider": provider,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": cost_usd,
+            "duration_ms": duration_ms,
+            "outcome": outcome,
+            "model_called": True,
+            "gateway_configured": True,
+            "prompt_inputs": ["client_mold", "public_contract"],
+            "rules_count": len(rule_ids),
+            "decision_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
+        }
+        if error_text:
+            metadata["error"] = error_text
+        return {"source_code": source, "metadata": metadata}
 
     @staticmethod
     def _next_version(order: dict[str, Any], active_release: dict[str, Any] | None) -> str:
@@ -132,7 +646,13 @@ class PlaceholderBuilder:
         remote = self.settings.git_remote
         return isinstance(remote, str) and bool(remote.strip())
 
-    def _publish_product_repo(self, repo_path: Path, product_id: str) -> str:
+    def _publish_product_repo(
+        self,
+        repo_path: Path,
+        product_id: str,
+        *,
+        repo_ensured: bool = False,
+    ) -> str:
         """Push the local product commit and return its public release repo URL."""
         if not self._git_remote_configured():
             resolved = self._release_repo_url()
@@ -150,11 +670,11 @@ class PlaceholderBuilder:
                 product_id,
                 remote,
                 token=token,
-                auto_create=self.settings.git_auto_create,
+                auto_create=self.settings.git_auto_create and not repo_ensured,
                 fallback_repo_url=self.settings.repo_url,
             )
         except GitRemoteError as exc:
-            safe_message = str(exc)
+            safe_message = redact_text(str(exc))
             logger.error(
                 "product_repo_publish_failed",
                 extra={"product_id": product_id, "error": safe_message[:300]},
@@ -168,6 +688,46 @@ class PlaceholderBuilder:
         )
         return resolved
 
+    def _write_readme(
+        self,
+        repo_path: Path,
+        order: dict[str, Any],
+        product_id: str,
+        version: str,
+        using_discovery_mold: bool,
+        issue: dict[str, Any],
+    ) -> None:
+        readme = repo_path / "README.md"
+        if using_discovery_mold:
+            client = order.get("client_name") or product_id
+            content = (
+                f"# {client}\n\n"
+                f"Product `{product_id}` version `{version}` built by Forge from `mold/v{version}.json`.\n\n"
+                f"Issue: {issue['ref']}\n\n"
+                "## Layout\n\n"
+                "- `product.json` — product manifest\n"
+                f"- `mold/v{version}.json` — discovered mold committed with this release\n"
+                "- `app/decision.py` — executable decision module generated from the mold\n"
+                "- `app/server.py` — shared runtime launcher\n"
+                f"- `issues/issue-{issue['number']}.md` — order issue record\n\n"
+                "## Launch\n\n"
+                "Install the harness runtime on `PYTHONPATH`, then start the product from this checkout:\n\n"
+                "```bash\n"
+                "PYTHONPATH=<checkout>:<harness-src> python -m app.server\n"
+                "```\n\n"
+                "The deployment manager sets the required environment variables:\n"
+                "`HARNESS_PRODUCT_ID`, `HARNESS_VERSION`, `HARNESS_RUN_ID`, `HARNESS_ORDER_ID`, "
+                "`HARNESS_PRODUCT_HOST`, `HARNESS_PRODUCT_PORT`, `HARNESS_DB_PATH`, `HARNESS_WORKDIR`, "
+                "`HARNESS_RELEASE_CHECKOUT`, `HARNESS_RELEASE_COMMIT`, and `HARNESS_DECISION_MODULE`.\n"
+            )
+            readme.write_text(content, encoding="utf-8")
+            return
+        if not readme.exists():
+            readme.write_text(
+                f"# product-{product_id}\n\nGenerated product workspace for {order.get('client_name') or product_id}.\n",
+                encoding="utf-8",
+            )
+
     def _write_and_commit(
         self,
         repo_path: Path,
@@ -176,20 +736,49 @@ class PlaceholderBuilder:
         version: str,
         mold_content: dict[str, Any],
         using_discovery_mold: bool = False,
+        issue: dict[str, Any] | None = None,
+        decision_source: str = "",
+        manifest: dict[str, Any] | None = None,
+        repo_ensured: bool = False,
     ) -> tuple[str, str | None]:
+        issue = issue or {"number": 1, "ref": "#1", "title": "", "body": ""}
         (repo_path / "mold").mkdir(parents=True, exist_ok=True)
         (repo_path / "app").mkdir(parents=True, exist_ok=True)
+        (repo_path / "issues").mkdir(parents=True, exist_ok=True)
         mold_path = repo_path / "mold" / f"v{version}.json"
         mold_path.write_text(json.dumps(mold_content, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        (repo_path / "app" / "placeholder.txt").write_text(
-            f"Placeholder product {product_id} version {version}\n", encoding="utf-8"
-        )
-        readme = repo_path / "README.md"
-        if not readme.exists():
-            readme.write_text(
-                f"# product-{product_id}\n\nGenerated product workspace for {order.get('client_name') or product_id}.\n",
+        issue_path = repo_path / "issues" / f"issue-{issue['number']}.md"
+        issue_body = str(issue.get("body") or f"# {issue.get('title') or product_id}\n")
+        issue_path.write_text(issue_body, encoding="utf-8")
+        if using_discovery_mold:
+            manifest_doc = manifest or {
+                "schema": _PRODUCT_SCHEMA,
+                "product_id": product_id,
+                "version": version,
+                "entrypoint": _ENTRYPOINT,
+                "decision_module": _DECISION_MODULE,
+                "mold": f"mold/v{version}.json",
+                "rules": [],
+                "issue_ref": issue["ref"],
+            }
+            (repo_path / "product.json").write_text(
+                json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+            (repo_path / "app" / "__init__.py").write_text("", encoding="utf-8")
+            (repo_path / "app" / "decision.py").write_text(decision_source, encoding="utf-8")
+            (repo_path / "app" / "server.py").write_text(_SERVER_SOURCE, encoding="utf-8")
+            placeholder_file = repo_path / "app" / "placeholder.txt"
+            if placeholder_file.exists():
+                try:
+                    placeholder_file.unlink()
+                except OSError:
+                    pass
+        else:
+            (repo_path / "app" / "placeholder.txt").write_text(
+                f"Placeholder product {product_id} version {version}\n", encoding="utf-8"
+            )
+        self._write_readme(repo_path, order, product_id, version, using_discovery_mold, issue)
         subject = (
             f"feat: release {version} from mold {version}"
             if using_discovery_mold
@@ -197,7 +786,7 @@ class PlaceholderBuilder:
         )
         message = (
             f"{subject}\n\n"
-            f"Issue: #1\n"
+            f"Issue: {issue['ref']}\n"
             f"Run: {order['run_id']}\n"
             f"Order: {order['order_id']}\n"
             f"Stage: build\n"
@@ -226,12 +815,14 @@ class PlaceholderBuilder:
                 raise BuilderError(
                     "local git commit failed; cannot publish product repository"
                 ) from None
-            # Keep the placeholder pipeline runnable even without a git binary
-            # when no product remote is configured.
             digest = hashlib.sha256(mold_path.read_bytes()).hexdigest()
             logger.warning("git_unavailable_using_content_hash", extra={"error": str(exc), "product_id": product_id})
             return digest, self._release_repo_url()
-        return sha, self._publish_product_repo(repo_path, product_id)
+        return sha, self._publish_product_repo(
+            repo_path,
+            product_id,
+            repo_ensured=repo_ensured,
+        )
 
     @staticmethod
     def _git(repo_path: Path, *args: str) -> str:

@@ -432,6 +432,85 @@ def ensure_github_repository(owner: str, repo: str, token: str) -> None:
         raise GitRemoteError(safe) from None
 
 
+def find_or_create_github_issue(
+    owner: str,
+    repo: str,
+    token: str,
+    *,
+    title: str,
+    body: str,
+    marker: str,
+) -> dict[str, Any]:
+    secrets = [token, quote(token, safe=""), quote_plus(token)]
+    owner_q = quote(owner, safe="")
+    repo_q = quote(repo, safe="")
+    base = f"{_GITHUB_API}/repos/{owner_q}/{repo_q}/issues"
+    try:
+        listing = _github_api_request(
+            "GET",
+            f"{base}?state=all&per_page=100",
+            token=token,
+        )
+        status = int(listing.status_code)
+        if status == 200:
+            try:
+                payload = listing.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, list):
+                for item in payload:
+                    if not isinstance(item, dict) or item.get("pull_request") is not None:
+                        continue
+                    raw_body = item.get("body")
+                    if isinstance(raw_body, str) and marker in raw_body:
+                        number = item.get("number")
+                        if isinstance(number, int) and not isinstance(number, bool):
+                            ref = f"#{number}"
+                            return {
+                                "number": number,
+                                "ref": ref,
+                                "url": str(item.get("html_url") or ""),
+                                "created": False,
+                            }
+        elif status != 404:
+            detail = _response_message(listing)
+            raise GitRemoteError(
+                f"GitHub issue lookup for {owner}/{repo} failed with HTTP {status}{detail}"
+            )
+        created = _github_api_request(
+            "POST",
+            base,
+            token=token,
+            json_body={"title": title, "body": body},
+        )
+        create_status = int(created.status_code)
+        if create_status not in (200, 201):
+            detail = _response_message(created)
+            raise GitRemoteError(
+                f"GitHub issue creation for {owner}/{repo} failed with HTTP {create_status}{detail}"
+            )
+        try:
+            created_payload = created.json()
+        except Exception:
+            created_payload = None
+        if not isinstance(created_payload, dict):
+            raise GitRemoteError(f"GitHub issue creation for {owner}/{repo} returned an invalid response")
+        number = created_payload.get("number")
+        if not isinstance(number, int) or isinstance(number, bool):
+            raise GitRemoteError(f"GitHub issue creation for {owner}/{repo} returned no issue number")
+        return {
+            "number": number,
+            "ref": f"#{number}",
+            "url": str(created_payload.get("html_url") or ""),
+            "created": True,
+        }
+    except GitRemoteError as exc:
+        safe = _redact(str(exc), secrets)
+        if safe == str(exc):
+            raise
+        raise GitRemoteError(safe) from None
+
+
 def _github_push_url(target: str, token: str) -> str:
     try:
         parts = urlsplit(target)
@@ -446,6 +525,144 @@ def _github_push_url(target: str, token: str) -> str:
     query = f"?{parts.query}" if parts.query else ""
     fragment = f"#{parts.fragment}" if parts.fragment else ""
     return f"https://x-access-token:{quote(token, safe='')}@{netloc}{path}{query}{fragment}"
+
+
+def verify_remote_head(
+    repo_path: Path | str,
+    push_target: str,
+    expected_sha: str,
+    *,
+    secrets: Iterable[str] = (),
+    display: str = "remote",
+) -> str:
+    git_dir = Path(repo_path)
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    expected = str(expected_sha or "").strip().lower()
+    if not expected:
+        raise GitRemoteError(f"cannot verify remote {display}: expected commit is empty")
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(git_dir),
+                "ls-remote",
+                "--refs",
+                push_target,
+                "refs/heads/main",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        message = _redact(str(exc), secrets)
+        raise GitRemoteError(
+            f"remote verification for {display} failed: {message[:300]}"
+        ) from None
+    if proc.returncode != 0:
+        output = (proc.stderr or proc.stdout or "").strip()
+        message = _redact(output, secrets)
+        raise GitRemoteError(
+            f"remote verification for {display} failed: {message[:500]}"
+        )
+    remote_sha = ""
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "refs/heads/main":
+            remote_sha = parts[0].strip().lower()
+            break
+    if not remote_sha:
+        raise GitRemoteError(
+            f"remote verification for {display} failed: refs/heads/main is missing"
+        )
+    if remote_sha != expected:
+        raise GitRemoteError(
+            f"remote verification for {display} failed: remote main is {remote_sha}, "
+            f"expected {expected}"
+        )
+    return remote_sha
+
+
+def verify_remote_commit_exists(
+    repo_path: Path | str,
+    product_id: str,
+    commit_sha: str,
+    remote: str,
+    *,
+    token: str | None = None,
+    fallback_repo_url: str | None = None,
+) -> bool:
+    expected = str(commit_sha or "").strip().lower()
+    if not expected or not re.fullmatch(r"[0-9a-f]{7,64}", expected):
+        return False
+    token_text = token.strip() if isinstance(token, str) and token.strip() else None
+    resolved = resolve_remote_target(remote, product_id, fallback_repo_url=fallback_repo_url)
+    secrets: list[str] = list(resolved.embedded_secrets)
+    if token_text:
+        secrets.extend([token_text, quote(token_text, safe=""), quote_plus(token_text)])
+    if resolved.kind == "local":
+        if resolved.local_path is None:
+            return False
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "--git-dir",
+                    str(resolved.local_path),
+                    "cat-file",
+                    "-e",
+                    f"{expected}^{{commit}}",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return proc.returncode == 0
+    push_target = resolved.push_target
+    if token_text:
+        push_target = _github_push_url(push_target, token_text)
+        secrets.append(push_target)
+    try:
+        env = os.environ.copy()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_path),
+                "ls-remote",
+                "--refs",
+                push_target,
+                "refs/heads/main",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    for line in (proc.stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "refs/heads/main":
+            return parts[0].strip().lower() == expected
+    return False
 
 
 def _push_git(
@@ -483,6 +700,28 @@ def _push_git(
         output = (proc.stderr or proc.stdout or "").strip()
         message = _redact(output, secrets)
         raise GitRemoteError(f"git push to {display} failed: {message[:500]}")
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=15,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        message = _redact(str(exc), secrets)
+        raise GitRemoteError(f"remote verification for {display} failed: {message[:300]}") from None
+    expected_sha = head_proc.stdout.strip().lower() if head_proc.returncode == 0 else ""
+    verify_remote_head(
+        repo_path,
+        push_target,
+        expected_sha,
+        secrets=secrets,
+        display=display,
+    )
 
 
 def push_product_repo(

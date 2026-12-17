@@ -397,6 +397,72 @@ async def test_nonhalden_order_rehearsal_delivery_approval_and_change(tmp_path):
         assert change_commit in log
         assert (repo / "mold" / "v1.0.0.json").exists()
         assert (repo / "mold" / "v2.0.0.json").exists()
+        assert (repo / "product.json").is_file()
+        assert (repo / "app" / "decision.py").is_file()
+        assert (repo / "app" / "server.py").is_file()
+        assert (repo / "issues" / "issue-1.md").is_file()
+        assert (repo / "issues" / "issue-2.md").is_file()
+        for sha, expected_issue, expected_version in (
+            (release_v1["commit_sha"], "Issue: #1", "Mold: 1.0.0"),
+            (change_commit, "Issue: #2", "Mold: 2.0.0"),
+        ):
+            message = subprocess.run(
+                ["git", "-C", str(repo), "show", "-s", "--format=%B", sha],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            assert expected_issue in message
+            assert expected_version in message
+            assert f"Run: {run_id}" in message
+        v1_checkout = work / "releases" / product_id / f"v1.0.0-{release_v1['commit_sha']}"
+        v2_checkout = work / "releases" / product_id / f"v2.0.0-{change_commit}"
+        assert v1_checkout.is_dir()
+        assert v2_checkout.is_dir()
+        assert json.loads((v1_checkout / "product.json").read_text(encoding="utf-8"))["version"] == "1.0.0"
+        assert json.loads((v2_checkout / "product.json").read_text(encoding="utf-8"))["version"] == "2.0.0"
+        assert "VERSION = '1.0.0'" in (v1_checkout / "app" / "decision.py").read_text(encoding="utf-8")
+        assert "VERSION = '2.0.0'" in (v2_checkout / "app" / "decision.py").read_text(encoding="utf-8")
+        assert (v1_checkout / "issues" / "issue-1.md").is_file()
+        assert (v2_checkout / "issues" / "issue-2.md").is_file()
+        build_rows = [row for row in stage_runs if row["stage"] == "build"]
+        assert len(build_rows) == 2
+        by_commit = {row["commit_sha"]: row for row in build_rows}
+        for sha, expected_issue in ((release_v1["commit_sha"], "#1"), (change_commit, "#2")):
+            row = by_commit[sha]
+            assert row["issue_id"] == expected_issue
+            assert row["model"] == "fake-model"
+            assert row["input_tokens"] > 0
+            assert row["output_tokens"] > 0
+            assert row["cost_usd"] > 0
+            assert row["duration_ms"] >= 0
+            assert row["outcome"] == "succeeded"
+            details = json.loads(row["details_json"])
+            assert details["issue_id"] == expected_issue
+            assert details["codegen"]["source"] == "model"
+            assert details["codegen"]["model"] == "fake-model"
+            assert details["manifest"]["schema"] == "forge-product-v1"
+            assert details["manifest"]["entrypoint"] == "app.server"
+            assert details["manifest"]["decision_module"] == "app.decision"
+            assert details["entrypoint"] == "app.server"
+            assert details["decision_module"] == "app.decision"
+            assert len(details["decision_hash"]) == 64
+            assert details["commit_sha"] == sha
+        async_db = Database(work / "harness.db")
+        await async_db.initialize()
+        try:
+            issue_rows = await async_db._fetchall(
+                "SELECT * FROM issues WHERE product_id = ? ORDER BY id", (product_id,)
+            )
+            build_model_calls = await async_db._fetchall(
+                "SELECT * FROM model_calls WHERE stage = 'build'"
+            )
+        finally:
+            await async_db.close()
+        assert [row["issue_ref"] for row in issue_rows] == ["#1", "#2"]
+        assert len(build_model_calls) == 2
+        assert all(row["model"] == "fake-model" for row in build_model_calls)
+        assert all(row["outcome"] == "succeeded" for row in build_model_calls)
 
         gateway_state = gateway.read_state()
         assert gateway_state["call_count"] > 0

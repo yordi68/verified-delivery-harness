@@ -96,11 +96,23 @@ async def test_contract_check_end_to_end(tmp_path, mode):
                 "deploy",
             ]
             assert all(entry["outcome"] == "succeeded" for entry in stages)
-            assert all(entry["input_tokens"] is None and entry["output_tokens"] is None for entry in stages)
-            assert all(entry["cost_usd"] is None and entry["model"] is None for entry in stages)
+            non_build = [entry for entry in stages if entry["stage"] != "build"]
+            assert all(entry["input_tokens"] is None and entry["output_tokens"] is None for entry in non_build)
+            assert all(entry["cost_usd"] is None and entry["model"] is None for entry in non_build)
             build_entries = [entry for entry in stages if entry["stage"] == "build"]
             assert build_entries[0]["commit_sha"] == report.release_v1["commit_sha"]
             assert build_entries[1]["commit_sha"] == report.release_v2["commit_sha"]
+            assert [entry["issue_id"] for entry in build_entries] == ["#1", "#2"]
+            for entry in build_entries:
+                assert entry["model"] == "deterministic-template"
+                assert entry["input_tokens"] == 0
+                assert entry["output_tokens"] == 0
+                assert entry["cost_usd"] == 0.0
+                details = entry["details"]
+                assert details["codegen_source"] == "deterministic_template"
+                assert details["entrypoint"] == "app.server"
+                assert details["manifest"]["schema"] == "forge-product-v1"
+                assert len(details["decision_hash"]) == 64
             deploy_entries = [entry for entry in stages if entry["stage"] == "deploy"]
             assert deploy_entries[0]["details"]["world_action"] == "mark_build_complete"
             assert deploy_entries[1]["details"]["world_action"] == "report_change_live"

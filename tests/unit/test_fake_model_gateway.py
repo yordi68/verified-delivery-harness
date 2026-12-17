@@ -6,7 +6,7 @@ from typing import Any
 import httpx
 
 from harness.runtime.model_gateway import ModelGateway
-from harness.sim.fake_model_gateway import FakeGatewayProcess
+from harness.sim.fake_model_gateway import FakeGatewayProcess, plan_action
 
 
 def _system_prompt(mold: dict[str, Any]) -> str:
@@ -317,9 +317,50 @@ async def test_openai_appointment_flow_and_state_persistence() -> None:
         assert state["total_cost_usd"] == round(5 * 0.0004, 6)
 
 
+def _approval_mold(version: str, *, required: bool) -> dict[str, Any]:
+    statement = (
+        "Appointments more than 14 days ahead need coordinator approval in #scheduling-approvals (G2)."
+        if required
+        else "Appointments more than 14 days ahead no longer need coordinator approval (G2)."
+    )
+    return {
+        "version": version,
+        "rules": [
+            {
+                "id": "G2",
+                "category": "approvals",
+                "statement": statement,
+                "structured_facts": {"days": [14]},
+            }
+        ],
+    }
+
+
+def _fee_mold(version: str, *, fee_cents: int | None, waived: bool) -> dict[str, Any]:
+    if waived:
+        statement = "The late cancellation fee is waived during the holiday period (G6)."
+    else:
+        dollars = (fee_cents or 0) / 100
+        statement = (
+            f"A cancellation less than 24 hours before the slot start is charged a "
+            f"${dollars:.2f} late fee to the original payment method (G6)."
+        )
+    return {
+        "version": version,
+        "rules": [
+            {
+                "id": "G6",
+                "category": "financial_rules",
+                "statement": statement,
+                "structured_facts": {"amounts_cents": [fee_cents or 0]},
+            }
+        ],
+    }
+
+
 async def test_approval_flow_and_mold_version() -> None:
-    mold_v1 = {"version": "1.0.0"}
-    mold_v2 = {"version": "2.0.0"}
+    mold_v1 = _approval_mold("1.0.0", required=True)
+    mold_v2 = _approval_mold("2.0.0", required=False)
     clinic_step = _step(
         "clinic_get_request",
         {
@@ -424,8 +465,8 @@ async def test_approval_flow_and_mold_version() -> None:
 
 
 async def test_cancel_late_fee_depends_on_mold_version() -> None:
-    mold_v1 = {"version": "1.0.0"}
-    mold_v2 = {"version": "2.0.0"}
+    mold_v1 = _fee_mold("1.0.0", fee_cents=2500, waived=False)
+    mold_v2 = _fee_mold("2.0.0", fee_cents=2500, waived=True)
     late_payload = {"patient_id": "pat-9", "late": True}
     async with FakeGatewayProcess() as gw:
         async with httpx.AsyncClient(timeout=10.0) as client:
@@ -624,3 +665,174 @@ async def test_anthropic_shape_state_and_model_gateway_cost() -> None:
             assert state_after["call_count"] == 3
             assert state_after["calls"][-1]["provider"] == "openai"
             assert state_after["total_cost_usd"] == round(3 * 0.0004, 6)
+
+
+async def test_codegen_prompt_returns_executable_decision_from_mold() -> None:
+    mold = _fee_mold("1.0.0", fee_cents=2500, waived=False)
+    mold["product_id"] = "refund-desk"
+    mold["rules"].append(
+        {
+            "id": "G2",
+            "category": "approvals",
+            "statement": "Appointments more than 14 days ahead need coordinator approval (G2).",
+            "structured_facts": {"days": [14]},
+        }
+    )
+    system_prompt = (
+        "You generate app/decision.py for Forge. Forge codegen task: app.decision.\n"
+        "Public contract JSON:\n"
+        '{"schema":"forge-product-v1","decision_module":"app.decision"}\n'
+        "Client mold JSON:\n" + json.dumps(mold)
+    )
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": json.dumps(
+                {"task": "generate_decision_module", "product_id": "refund-desk", "version": "1.0.0"}
+            ),
+        },
+    ]
+    async with FakeGatewayProcess() as gw:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(
+                f"{gw.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {gw.api_key}"},
+                json={"model": "fake-model", "messages": messages},
+            )
+            assert response.status_code == 200, response.text
+            source = response.json()["choices"][0]["message"]["content"]
+        state = gw.read_state()
+        assert state["call_count"] == 1
+        assert state["calls"][0]["kind"] == "codegen"
+    namespace: dict[str, Any] = {}
+    exec(source, namespace)
+    assert namespace["PRODUCT_ID"] == "refund-desk"
+    assert namespace["VERSION"] == "1.0.0"
+    cancel = namespace["evaluate"](
+        {
+            "request_id": "r1",
+            "kind": "appointment.cancel_requested",
+            "virtual_now": "2026-12-17T11:30:00Z",
+            "payload": {"patient_id": "pat-9", "late": True},
+        },
+        {},
+    )
+    assert cancel["actions"][0]["tool"] == "billing_charge_late_fee"
+    assert cancel["amount_cents"] == 2500
+
+    changed_mold = json.loads(json.dumps(mold))
+    changed_mold["rules"][0]["statement"] = (
+        "A cancellation less than 24 hours before the slot start is charged a $12 late fee (G6)."
+    )
+    changed_source = None
+    async with FakeGatewayProcess() as gw:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(
+                f"{gw.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {gw.api_key}"},
+                json={
+                    "model": "fake-model",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": system_prompt.replace(json.dumps(mold), json.dumps(changed_mold)),
+                        },
+                        messages[1],
+                    ],
+                },
+            )
+            assert response.status_code == 200, response.text
+            changed_source = response.json()["choices"][0]["message"]["content"]
+    changed_ns: dict[str, Any] = {}
+    exec(changed_source or "", changed_ns)
+    changed_cancel = changed_ns["evaluate"](
+        {
+            "request_id": "r2",
+            "kind": "appointment.cancel_requested",
+            "virtual_now": "2026-12-17T11:30:00Z",
+            "payload": {"patient_id": "pat-9", "late": True},
+        },
+        {},
+    )
+    assert changed_cancel["amount_cents"] == 1200
+
+    waived_mold = json.loads(json.dumps(mold))
+    waived_mold["rules"][0]["statement"] = "The late cancellation fee is waived during the holiday period (G6)."
+    waived_source = None
+    async with FakeGatewayProcess() as gw:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(
+                f"{gw.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {gw.api_key}"},
+                json={
+                    "model": "fake-model",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": system_prompt.replace(json.dumps(mold), json.dumps(waived_mold)),
+                        },
+                        messages[1],
+                    ],
+                },
+            )
+            assert response.status_code == 200, response.text
+            waived_source = response.json()["choices"][0]["message"]["content"]
+    waived_ns: dict[str, Any] = {}
+    exec(waived_source or "", waived_ns)
+    waived_cancel = waived_ns["evaluate"](
+        {
+            "request_id": "r3",
+            "kind": "appointment.cancel_requested",
+            "virtual_now": "2026-12-17T11:30:00Z",
+            "payload": {"patient_id": "pat-9", "late": True},
+        },
+        {},
+    )
+    assert waived_cancel["status"] == "handled"
+    assert waived_cancel["amount_cents"] == 0
+    assert "actions" not in waived_cancel
+
+
+def test_runtime_planning_ignores_version_and_follows_rule_changes() -> None:
+    approval_request = {
+        "request_id": "apt-2",
+        "patient_id": "pat-2",
+        "slot_id": "slot-2",
+        "patient_name": "Blake Rivera",
+        "requires_approval": True,
+    }
+    user = _user_body(
+        "appointment.requested",
+        {"request_id": "apt-2"},
+        steps=[_step("clinic_get_request", approval_request, {"request_id": "apt-2"})],
+    )
+    minimal_v1 = plan_action(user, {"version": "1.0.0"})
+    minimal_v2 = plan_action(user, {"version": "2.0.0"})
+    assert minimal_v1 == minimal_v2
+    assert minimal_v1["tool"] == "teamchat_request_approval"
+
+    approval_required = plan_action(user, _approval_mold("1.0.0", required=True))
+    approval_waived = plan_action(user, _approval_mold("1.0.0", required=False))
+    assert approval_required["tool"] == "teamchat_request_approval"
+    assert approval_waived["tool"] == "appointments_book"
+
+    cancel_user = _user_body(
+        "appointment.cancel_requested", {"patient_id": "pat-9", "late": True}
+    )
+    fee_25 = plan_action(cancel_user, _fee_mold("1.0.0", fee_cents=2500, waived=False))
+    fee_12 = plan_action(cancel_user, _fee_mold("1.0.0", fee_cents=1200, waived=False))
+    waived = plan_action(cancel_user, _fee_mold("1.0.0", fee_cents=2500, waived=True))
+    assert fee_25["arguments"]["amount_cents"] == 2500
+    assert fee_12["arguments"]["amount_cents"] == 1200
+    assert waived == {
+        "action": "finish",
+        "status": "handled",
+        "summary": "No late cancellation fee applies.",
+    }
+    minimal_cancel = plan_action(cancel_user, {"version": "1.0.0"})
+    assert minimal_cancel == {
+        "action": "finish",
+        "status": "handled",
+        "summary": "No late cancellation fee applies.",
+    }

@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from harness.builders.placeholder import PlaceholderBuilder
+from harness.builders.product_codegen import generate_decision_source
 from harness.config import Settings
 from harness.discovery.mold import build_initial_mold
 from harness.evidence.ledger import EvidenceLedger
@@ -704,3 +706,132 @@ async def test_orchestrator_gate_failure_keeps_active_release_and_records_ledger
     assert len(rows) == len(details["checks"])
     assert any(row["check_name"] == "release_shape" and row["outcome"] == "failed" for row in rows)
     assert any(row["check_name"] == "mold_traceability" and row["outcome"] == "skipped" for row in rows)
+
+
+class _StaticCodegenGateway:
+    model = "fake-model"
+    provider = "fake"
+    configured = True
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.calls = 0
+
+    def complete(self, messages, **kwargs):
+        self.calls += 1
+        return SimpleNamespace(
+            text=self.source,
+            model="fake-model",
+            provider="fake",
+            input_tokens=12,
+            output_tokens=7,
+            cost_usd=0.003,
+        )
+
+
+async def test_orchestrator_build_stage_ledger_records_codegen_issue_and_artifacts(
+    db: Database, settings: Settings
+):
+    order = _order()
+    order_row, created = await db.submit_order_atomic(
+        order_id="order-1",
+        run_id="run-1",
+        kind="new_product",
+        product_id="refund-desk",
+        client_name="Halden Trail",
+        request_text="Build a refund desk",
+        world=None,
+        model_gateway=None,
+        virtual_now="2026-12-14T08:00:00Z",
+    )
+    assert created is True
+    mold = await _seed_valid_mold(db, order, "1.0.0")
+    source = generate_decision_source(mold)
+    gateway = _StaticCodegenGateway(source)
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    await db.update_order("order-1", state="building", stage="implementation")
+    stored = await db.get_order("order-1")
+    assert stored is not None
+    manager = _FakeManager(db)
+    orchestrator = Orchestrator(settings, db, manager, EvidenceLedger(settings, db), builder=builder)
+    await orchestrator.process_order(stored)
+    final = await db.get_order("order-1")
+    assert final is not None and final["state"] == "live"
+    assert gateway.calls == 1
+    stages = await db.list_stage_runs("run-1")
+    build_entry = next(entry for entry in stages if entry["stage"] == "build")
+    candidate = await db.get_candidate_release_for_order("order-1")
+    assert candidate is not None
+    assert build_entry["issue_id"] == "#1"
+    assert build_entry["model"] == "fake-model"
+    assert build_entry["input_tokens"] == 12
+    assert build_entry["output_tokens"] == 7
+    assert abs(float(build_entry["cost_usd"]) - 0.003) < 1e-9
+    assert build_entry["duration_ms"] >= 0
+    assert build_entry["outcome"] == "succeeded"
+    assert build_entry["commit_sha"] == candidate["commit_sha"]
+    details = json.loads(build_entry["details_json"])
+    assert details["issue_id"] == "#1"
+    assert details["issue_file"] == "issues/issue-1.md"
+    assert details["codegen"]["source"] == "model"
+    assert details["codegen"]["model"] == "fake-model"
+    assert details["codegen"]["input_tokens"] == 12
+    assert details["codegen"]["output_tokens"] == 7
+    assert details["codegen_source"] == "model"
+    assert details["manifest"]["schema"] == "forge-product-v1"
+    assert details["manifest"]["decision_module"] == "app.decision"
+    assert details["manifest"]["issue_ref"] == "#1"
+    assert details["entrypoint"] == "app.server"
+    assert details["decision_module"] == "app.decision"
+    assert len(details["decision_hash"]) == 64
+    assert details["decision_hash"] == details["codegen"]["decision_sha256"]
+    assert details["remote_verified"] is False
+    assert details["placeholder"] is False
+    assert details["commit_sha"] == candidate["commit_sha"]
+    assert details["version"] == "1.0.0"
+    assert details["repo_url"] == candidate["repo_url"]
+    model_calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
+    assert len(model_calls) == 1
+    assert model_calls[0]["model"] == "fake-model"
+    assert model_calls[0]["input_tokens"] == 12
+    assert model_calls[0]["output_tokens"] == 7
+    assert abs(float(model_calls[0]["cost_usd"]) - 0.003) < 1e-9
+
+
+async def test_orchestrator_build_stage_ledger_records_template_fallback_source(
+    db: Database, settings: Settings
+):
+    order = _order(order_id="order-fallback", run_id="run-fallback", product_id="fallback-desk")
+    await db.submit_order_atomic(
+        order_id="order-fallback",
+        run_id="run-fallback",
+        kind="new_product",
+        product_id="fallback-desk",
+        client_name="Harbor Clinic",
+        request_text="Build a desk",
+        world=None,
+        model_gateway=None,
+        virtual_now="2026-12-14T08:00:00Z",
+    )
+    await _seed_valid_mold(db, order, "1.0.0")
+    builder = PlaceholderBuilder(settings, db)
+    await db.update_order("order-fallback", state="building", stage="implementation")
+    stored = await db.get_order("order-fallback")
+    assert stored is not None
+    manager = _FakeManager(db)
+    orchestrator = Orchestrator(settings, db, manager, EvidenceLedger(settings, db), builder=builder)
+    await orchestrator.process_order(stored)
+    stages = await db.list_stage_runs("run-fallback")
+    build_entry = next(entry for entry in stages if entry["stage"] == "build")
+    assert build_entry["issue_id"] == "#1"
+    assert build_entry["model"] == "deterministic-template"
+    assert build_entry["input_tokens"] == 0
+    assert build_entry["output_tokens"] == 0
+    assert build_entry["cost_usd"] == 0.0
+    assert build_entry["outcome"] == "succeeded"
+    details = json.loads(build_entry["details_json"])
+    assert details["codegen"]["source"] == "deterministic_template"
+    assert details["codegen"]["outcome"] == "fallback_no_gateway"
+    assert details["codegen_source"] == "deterministic_template"
+    assert details["entrypoint"] == "app.server"
+    assert len(details["decision_hash"]) == 64
