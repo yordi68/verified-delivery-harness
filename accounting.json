@@ -1,0 +1,239 @@
+{
+  "changes": {
+    "accepted": {
+      "count": 1,
+      "failed_model_calls": 0,
+      "failed_stage_runs": 0,
+      "model_calls": 0,
+      "model_known_cost_usd": "0.000000",
+      "model_unknown_cost_calls": 0,
+      "stage_duration_ms": 41976,
+      "stage_input_tokens": 0,
+      "stage_known_cost_usd": "0.000000",
+      "stage_output_tokens": 0,
+      "stage_runs": 4,
+      "stage_unknown_cost_rows": 4
+    },
+    "accepted_orders": [
+      "halden-change-1"
+    ],
+    "all_attempts": {
+      "count": 1,
+      "failed_model_calls": 0,
+      "failed_stage_runs": 0,
+      "model_calls": 0,
+      "model_known_cost_usd": "0.000000",
+      "model_unknown_cost_calls": 0,
+      "stage_duration_ms": 41976,
+      "stage_input_tokens": 0,
+      "stage_known_cost_usd": "0.000000",
+      "stage_output_tokens": 0,
+      "stage_runs": 4,
+      "stage_unknown_cost_rows": 4
+    },
+    "orders": [
+      {
+        "accepted": true,
+        "commit_shas": [
+          "2aa9efe6029b7a6730e32eb39c8507d1d8c809b5"
+        ],
+        "failed_model_calls": 0,
+        "failed_stage_runs": 0,
+        "live_evidence": [
+          "2.0.0:order_live_release_version",
+          "2.0.0:product_active_release_id",
+          "2.0.0:product_active_version",
+          "2.0.0:release_status_active",
+          "2.0.0:switched_live_at"
+        ],
+        "model_calls": 0,
+        "model_known_cost_usd": "0.000000",
+        "model_unknown_cost_calls": 0,
+        "order_id": "halden-change-1",
+        "product_id": "halden-trail",
+        "release_statuses": [
+          "active"
+        ],
+        "release_versions": [
+          "2.0.0"
+        ],
+        "retry_attempt_order_ids": [],
+        "run_id": "01a27f21-7430-7346-a429-fdc7fc8520d6",
+        "stage_duration_ms": 41976,
+        "stage_input_tokens": 0,
+        "stage_known_cost_usd": "0.000000",
+        "stage_output_tokens": 0,
+        "stage_runs": 4,
+        "stage_unknown_cost_rows": 4,
+        "state": "live"
+      }
+    ],
+    "unaccepted": {
+      "count": 0,
+      "failed_model_calls": 0,
+      "failed_stage_runs": 0,
+      "model_calls": 0,
+      "model_known_cost_usd": "0.000000",
+      "model_unknown_cost_calls": 0,
+      "stage_duration_ms": 0,
+      "stage_input_tokens": 0,
+      "stage_known_cost_usd": "0.000000",
+      "stage_output_tokens": 0,
+      "stage_runs": 0,
+      "stage_unknown_cost_rows": 0
+    },
+    "unaccepted_orders": []
+  },
+  "definitions": {
+    "accepted_change": "order.kind='change' with live evidence on a linked release: switched_live_at, release status active/superseded, product active_release_id/active_version, or order state live with matching release_version; failed stage_runs and model_calls with the same order_id (or candidate commit when order_id is absent) are included; earlier failed change orders for the same product/run are attributed to the next accepted change order and included in its totals via retry_attempt_order_ids",
+    "fully_allocated_cost_per_unique_request": "fully_allocated_model_cost / unique_served_requests, rounded to 6 decimals; n/a when unique_served_requests is 0",
+    "fully_allocated_model_cost": "sum of known cost_usd over all model_calls rows for the run once per row, including failed attempts and discovery/build/test/deploy/change calls",
+    "known_cost": "cost_usd is not NULL and pricing_status is not unknown/unpriced/missing/unavailable/null/none",
+    "latency": "delivery duration_ms avg/max over unique served request ids; live model latency avg over live model_calls rows",
+    "live_cost_per_unique_request": "live_model_cost / unique_served_requests, rounded to 6 decimals; n/a when unique_served_requests is 0",
+    "live_model_cost": "sum of known cost_usd over model_calls rows once per row for the run, where stage is deliver/delivery/live/serve/serving/readiness or request_id matches a delivery request_id; includes cached/uncached readiness probes only when recorded as model_calls rows; replayed deliveries do not multiply this total",
+    "stage_cost": "sum of known cost_usd over every stage_runs row, including failed outcomes; unknown rows counted separately",
+    "stage_vs_model_cost_overlap": "stage_runs.cost_usd and model_calls.cost_usd can describe the same model call (for example build codegen); the two totals are reported separately to avoid double-counting and must not be added together; fully_allocated_model_cost uses model_calls only",
+    "unique_served_requests": "distinct deliveries.request_id among rows with status handled/deferred/rejected; duplicate rows with the same request_id are counted once",
+    "unknown_cost": "rows with NULL cost_usd or pricing_status='unknown' are excluded from known cost sums and reported as unknown counts, never as zero"
+  },
+  "live": {
+    "by_run": {
+      "01a27f21-7430-7346-a429-fdc7fc8520d6": {
+        "avg_delivery_latency_ms": "13086.7",
+        "avg_live_model_latency_ms": "0.0",
+        "deferred": 6,
+        "delivery_duration_ms_total": 615073,
+        "delivery_latency_samples": 47,
+        "duplicate_delivery_rows_ignored": 0,
+        "fully_allocated_known_cost_per_unique_served_request_usd": "0.000000",
+        "fully_allocated_known_cost_usd": "0.000000",
+        "fully_allocated_model_calls": 0,
+        "fully_allocated_unknown_cost_calls": 0,
+        "handled": 41,
+        "live_known_cost_per_unique_served_request_usd": "0.000000",
+        "live_known_cost_usd": "0.000000",
+        "live_model_calls": 0,
+        "live_model_latency_samples": 0,
+        "live_unknown_cost_calls": 0,
+        "max_delivery_latency_ms": 38455,
+        "products": [
+          "halden-trail"
+        ],
+        "rejected": 0,
+        "run_id": "01a27f21-7430-7346-a429-fdc7fc8520d6",
+        "unique_served_requests": 47
+      }
+    },
+    "totals": {
+      "avg_delivery_latency_ms": "13086.7",
+      "avg_live_model_latency_ms": "0.0",
+      "deferred": 6,
+      "delivery_duration_ms_total": 615073,
+      "delivery_latency_samples": 47,
+      "duplicate_delivery_rows_ignored": 0,
+      "fully_allocated_known_cost_per_unique_served_request_usd": "0.000000",
+      "fully_allocated_known_cost_usd": "0.000000",
+      "fully_allocated_model_calls": 0,
+      "fully_allocated_unknown_cost_calls": 0,
+      "handled": 41,
+      "live_known_cost_per_unique_served_request_usd": "0.000000",
+      "live_known_cost_usd": "0.000000",
+      "live_model_calls": 0,
+      "live_model_latency_samples": 0,
+      "live_unknown_cost_calls": 0,
+      "max_delivery_latency_ms": 38455,
+      "rejected": 0,
+      "run_ids": [
+        "01a27f21-7430-7346-a429-fdc7fc8520d6"
+      ],
+      "unique_served_requests": 47
+    }
+  },
+  "model_calls": {
+    "avg_latency_ms": "0.0",
+    "count": 0,
+    "input_tokens": 0,
+    "known_cost_usd": "0.000000",
+    "output_tokens": 0,
+    "unknown_cost_calls": 0
+  },
+  "schema": "forge-accounting-v1",
+  "sources": [
+    "ledger/stage_runs.jsonl",
+    "ledger/model_calls.jsonl",
+    "ledger/orders.jsonl",
+    "ledger/releases.jsonl",
+    "ledger/products.jsonl",
+    "deliveries/all_deliveries.jsonl"
+  ],
+  "stage": {
+    "by_stage": {
+      "build": {
+        "avg_duration_ms": "3033.5",
+        "count": 2,
+        "duration_ms": 6067,
+        "duration_samples": 2,
+        "input_tokens": 0,
+        "known_cost_usd": "0.000000",
+        "outcomes": {
+          "succeeded": 2
+        },
+        "output_tokens": 0,
+        "unknown_cost_rows": 2
+      },
+      "deploy": {
+        "avg_duration_ms": "5229.0",
+        "count": 2,
+        "duration_ms": 10458,
+        "duration_samples": 2,
+        "input_tokens": 0,
+        "known_cost_usd": "0.000000",
+        "outcomes": {
+          "succeeded": 2
+        },
+        "output_tokens": 0,
+        "unknown_cost_rows": 2
+      },
+      "discover": {
+        "avg_duration_ms": "61070.0",
+        "count": 2,
+        "duration_ms": 122140,
+        "duration_samples": 2,
+        "input_tokens": 0,
+        "known_cost_usd": "0.000000",
+        "outcomes": {
+          "succeeded": 2
+        },
+        "output_tokens": 0,
+        "unknown_cost_rows": 2
+      },
+      "test": {
+        "avg_duration_ms": "4216.5",
+        "count": 2,
+        "duration_ms": 8433,
+        "duration_samples": 2,
+        "input_tokens": 0,
+        "known_cost_usd": "0.000000",
+        "outcomes": {
+          "succeeded": 2
+        },
+        "output_tokens": 0,
+        "unknown_cost_rows": 2
+      }
+    },
+    "totals": {
+      "avg_duration_ms": "18387.2",
+      "count": 8,
+      "duration_ms": 147098,
+      "duration_samples": 8,
+      "input_tokens": 0,
+      "known_cost_usd": "0.000000",
+      "outcomes": {
+        "succeeded": 8
+      },
+      "output_tokens": 0,
+      "unknown_cost_rows": 8
+    }
+  }
+}
