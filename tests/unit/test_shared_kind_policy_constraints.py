@@ -1501,10 +1501,10 @@ def test_current_pantry_artifact_policy_and_probe_regressions():
                 "subscription_swap",
             )
         )
-        assert ("meal" in payload) == ("subscription_swap" in probe_id)
-        assert ("week" in payload) == ("subscription_skip" in probe_id)
-        assert ("until_week" in payload) == ("subscription_pause" in probe_id)
-        assert ("address" in payload) == ("orders_update_address" in probe_id)
+        assert "meal" not in payload
+        assert "week" not in payload
+        assert "until_week" not in payload
+        assert "address" not in payload
 
     merge_probe = probes["intent_r2_helpdesk_merge_main"]
     merge_expectation = merge_probe["expectation"]
@@ -1871,6 +1871,10 @@ def test_current_pantry_artifact_candidate_has_only_genuine_model_mismatches(tmp
         "intent_r5_subscription_cancel_approval_approved",
         "intent_r5_subscription_cancel_boundary_inside",
         "intent_r5_subscription_cancel_replay",
+        "intent_r6_orders_update_address_main",
+        "intent_r6_orders_update_address_boundary_inside",
+        "intent_r6_orders_update_address_replay",
+        "intent_r8_subscription_swap_approval_pending",
         "intent_r8_subscription_swap_approval_approved",
         "intent_r8_subscription_swap_boundary_inside",
         "intent_r8_subscription_swap_replay",
@@ -1894,9 +1898,13 @@ def test_current_pantry_artifact_candidate_has_only_genuine_model_mismatches(tmp
                 for message in messages
             )
         else:
+            allowed_patterns = (
+                "required companion action tool(s) helpdesk_reply, helpdesk_set_status were not emitted",
+                "expected main action tool ",
+                "intent requiring approval did not set requires_approval=true or emit an approval request action",
+            )
             assert any(
-                "required companion action tool(s) helpdesk_reply, helpdesk_set_status were not emitted"
-                in message
+                any(pattern in message for pattern in allowed_patterns)
                 for message in messages
             )
             assert not any(
@@ -1912,11 +1920,7 @@ def test_current_pantry_artifact_candidate_has_only_genuine_model_mismatches(tmp
         "intent_r5_subscription_cancel_approval_pending",
         "intent_r5_subscription_skip_approval_denied",
         "intent_r5_subscription_skip_boundary_outside",
-        "intent_r6_orders_update_address_main",
-        "intent_r6_orders_update_address_replay",
-        "intent_r6_orders_update_address_boundary_inside",
         "intent_r6_orders_update_address_boundary_outside",
-        "intent_r8_subscription_swap_approval_pending",
         "intent_r8_subscription_swap_approval_denied",
         "intent_r8_subscription_swap_boundary_outside",
         "intent_r9_kitchen_file_packing_report_main",

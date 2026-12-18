@@ -1818,7 +1818,7 @@ def _build_intent_lookup_catalog(
         "timezone": "Europe/London",
         "final_sale": False,
         "gift_card": False,
-        "address": "42 Pantry Lane",
+        "address": "1 Old Street, Dublin",
         "status": "delivered",
         "state": "delivered",
         "packed": bool(order_packed),
@@ -2376,12 +2376,22 @@ def _generate_multi_intent_probes(
                 "merge" in primary_tool.lower()
                 or re.search(r"\b(?:duplicate|duplicates|second ticket|merge)\b", statement, re.IGNORECASE)
             )
-            if "swap" in primary_tool.lower():
+            tool_lower = primary_tool.lower()
+            if escalation:
+                ticket_text = "This ticket is escalated to customer care."
+            elif "swap" in tool_lower:
                 ticket_text = "Please swap my meal to Probe Meal."
+            elif "skip" in tool_lower:
+                ticket_text = f"Please skip my box for week {week}."
+            elif "pause" in tool_lower:
+                ticket_text = f"Please pause my subscription until week {week}."
+            elif "cancel" in tool_lower:
+                ticket_text = "Please cancel my subscription."
+            elif "address" in tool_lower or primary_tool == "orders_update_address":
+                ticket_text = "Please change my delivery address to 42 Pantry Lane."
             else:
                 ticket_text = scenario_statement
             days_ahead = days_threshold if days_threshold is not None else None
-            tool_lower = primary_tool.lower()
             kind_lower = str(kind or "").lower()
             packing_intent = (
                 "packing" in kind_lower
@@ -2414,14 +2424,6 @@ def _generate_multi_intent_probes(
                 )
                 if subscription_intent:
                     payload["subscription_id"] = subscription_id
-                if "swap" in tool_lower:
-                    payload["meal"] = "Probe Meal"
-                elif "skip" in tool_lower:
-                    payload["week"] = week
-                elif "pause" in tool_lower:
-                    payload["until_week"] = week
-                if "address" in tool_lower or primary_tool == "orders_update_address":
-                    payload["address"] = "42 Pantry Lane"
                 if days_threshold is not None:
                     primary_props = _tool_schema_for(primary_tool, schemas).get(
                         "properties"
@@ -2649,8 +2651,14 @@ def _generate_multi_intent_probes(
             if duplicate and "into_ticket_id" in primary_props:
                 expected_arguments["into_ticket_id"] = first_ticket_id
                 not_equal_pairs.append(["ticket_id", "into_ticket_id"])
-            if "address" in primary_props:
+            if ticket_like and "address" in primary_props:
                 expected_arguments["address"] = "42 Pantry Lane"
+            if ticket_like and "week" in primary_props:
+                expected_arguments["week"] = week
+            if ticket_like and "until_week" in primary_props:
+                expected_arguments["until_week"] = week
+            if ticket_like and "meal" in primary_props:
+                expected_arguments["meal"] = "Probe Meal"
             if "status" in primary_props:
                 status_value = _expected_status_argument(statement, primary_schema)
                 if status_value is not None:

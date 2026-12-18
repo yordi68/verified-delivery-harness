@@ -3475,7 +3475,11 @@ def public_contract(
                 else ""
             )
             + " Classify the intent from the fetched record fields (status flags, text, allergens, dates, "
-            "amounts); never assume record fields are echoed in the payload. For time-window or packed "
+            "amounts); never assume record fields are echoed in the payload. Ticket.created payloads often "
+            "carry only identifier fields; extract request details such as skip week, pause until_week, "
+            "swap meal, and new address from the ticket text returned by the ticket lookup record when those "
+            "fields are absent from the payload, and pass the extracted values as action arguments. "
+            "For time-window or packed "
             "checks read delivery timestamps and packed flags from the actual lookup records and tolerate "
             "common aliases such as delivery_at, delivered_at, next_delivery, next_delivery_date, "
             "delivery_date, and packed. Also execute every read-only "

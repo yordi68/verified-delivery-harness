@@ -382,7 +382,11 @@ def evaluate(delivery, facts):
             base['summary'] = 'Looking up order'
             base['lookup'] = [{{'tool': 'orders_get', 'arguments': {{'order_id': order_id}}}}]
             return base
-        address = str(payload.get('address') or order.get('address') or '42 Pantry Lane')
+        address = str(payload.get('address') or '')
+        if not address:
+            import re as _re
+            match = _re.search(r'address to ([^.;]+)', str(ticket.get('text') or ''))
+            address = match.group(1).strip() if match else str(order.get('address') or '42 Pantry Lane')
         base['status'] = 'handled'
         base['summary'] = 'Updating address'
         base['actions'] = [{{'tool': 'orders_update_address', 'arguments': {{'order_id': order_id, 'address': address, 'idempotency_key': 'address:' + PRODUCT_ID + ':' + order_id + ':' + request_id}}}}]
