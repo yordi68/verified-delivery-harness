@@ -243,6 +243,65 @@ def _seed_tickets() -> dict[str, dict[str, Any]]:
     return {item["ticket_id"]: item for item in items}
 
 
+def _practice_ticket(store: dict[str, Any], ticket_id: str, order_id: str | None = None) -> dict[str, Any]:
+    ticket = store["tickets"].get(ticket_id)
+    if ticket is None:
+        ticket = {
+            "ticket_id": ticket_id,
+            "order_id": order_id or f"order-{ticket_id}",
+            "customer": f"Practice Customer {ticket_id}",
+            "channel": "email",
+            "text": "Synthetic practice ticket.",
+            "status": "open",
+            "reply_count": 0,
+            "merged_into": None,
+        }
+        store["tickets"][ticket_id] = ticket
+    return ticket
+
+
+def _practice_order(store: dict[str, Any], order_id: str, amount: int = 0) -> dict[str, Any]:
+    order = store["orders"].get(order_id)
+    if order is None:
+        funded = max(int(amount), 1_000_000)
+        order = {
+            "order_id": order_id,
+            "customer": f"Practice Customer {order_id}",
+            "total_cents": funded,
+            "paid_cents": funded,
+            "refunded_cents": 0,
+            "credited_cents": 0,
+            "remaining_cents": funded,
+            "delivered_at": "2026-03-12T09:00:00+00:00",
+            "tz": "Europe/Dublin",
+            "final_sale": False,
+            "gift_card": False,
+            "address": "1 Practice Street, Dublin",
+            "packed": False,
+            "subscription_id": f"SUB-{order_id}",
+            "account_type": "personal",
+        }
+        store["orders"][order_id] = order
+    return order
+
+
+def _practice_subscription(store: dict[str, Any], subscription_id: str) -> dict[str, Any]:
+    subscription = store["subscriptions"].get(subscription_id)
+    if subscription is None:
+        subscription = {
+            "subscription_id": subscription_id,
+            "customer": f"Practice Customer {subscription_id}",
+            "status": "active",
+            "delivery_day": "Thursday",
+            "next_delivery_date": "2026-03-12",
+            "delivery_at": "2026-03-12T09:00:00+00:00",
+            "allergens": [],
+            "meals": ["Practice Meal"],
+        }
+        store["subscriptions"][subscription_id] = subscription
+    return subscription
+
+
 def _empty_store() -> dict[str, Any]:
     return {
         "tickets": _seed_tickets(),
@@ -677,6 +736,9 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             existing = _idempotent(store, "merges", idempotency_key)
             if existing is not None:
                 return existing
+            if role == "practice" and ticket_id != into_ticket_id:
+                _practice_ticket(store, ticket_id)
+                _practice_ticket(store, into_ticket_id)
             source = store["tickets"].get(ticket_id)
             target = store["tickets"].get(into_ticket_id)
             if source is None or target is None or ticket_id == into_ticket_id:
@@ -705,7 +767,10 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             existing = _idempotent(store, "replies", idempotency_key)
             if existing is not None:
                 return existing
-            ticket = store["tickets"].get(ticket_id)
+            if role == "practice":
+                ticket = _practice_ticket(store, ticket_id)
+            else:
+                ticket = store["tickets"].get(ticket_id)
             if ticket is None:
                 return {"ok": False, "error": {"code": "not_found", "message": "ticket not found"}}
             if ticket.get("merged_into"):
@@ -735,7 +800,10 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             existing = _idempotent(store, "status_updates", idempotency_key)
             if existing is not None:
                 return existing
-            ticket = store["tickets"].get(ticket_id)
+            if role == "practice":
+                ticket = _practice_ticket(store, ticket_id)
+            else:
+                ticket = store["tickets"].get(ticket_id)
             if ticket is None:
                 return {"ok": False, "error": {"code": "not_found", "message": "ticket not found"}}
             ticket["status"] = status
@@ -787,7 +855,10 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             existing = _idempotent(store, "address_updates", idempotency_key)
             if existing is not None:
                 return existing
-            order = store["orders"].get(order_id)
+            if role == "practice":
+                order = _practice_order(store, order_id)
+            else:
+                order = store["orders"].get(order_id)
             if order is None:
                 return {"ok": False, "error": {"code": "not_found", "message": "order not found"}}
             if order.get("packed") is True:
@@ -845,7 +916,10 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             existing = _idempotent(store, "refunds", idempotency_key)
             if existing is not None:
                 return existing
-            order = store["orders"].get(order_id)
+            if role == "practice":
+                order = _practice_order(store, order_id, amount if isinstance(amount, int) else 0)
+            else:
+                order = store["orders"].get(order_id)
             if order is None:
                 return {"ok": False, "error": {"code": "not_found", "message": "order not found"}}
             if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
@@ -880,7 +954,10 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             existing = _idempotent(store, "credits", idempotency_key)
             if existing is not None:
                 return existing
-            order = store["orders"].get(order_id)
+            if role == "practice":
+                order = _practice_order(store, order_id, amount if isinstance(amount, int) else 0)
+            else:
+                order = store["orders"].get(order_id)
             if order is None:
                 return {"ok": False, "error": {"code": "not_found", "message": "order not found"}}
             if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
@@ -1020,7 +1097,10 @@ async def _subscription_change(
         existing = store[bucket].get(with_key)
         if existing is not None:
             return copy.deepcopy(existing)
-        subscription = store["subscriptions"].get(subscription_id)
+        if role == "practice":
+            subscription = _practice_subscription(store, subscription_id)
+        else:
+            subscription = store["subscriptions"].get(subscription_id)
         if subscription is None:
             return {"ok": False, "error": {"code": "not_found", "message": "subscription not found"}}
         if action == "swap":
