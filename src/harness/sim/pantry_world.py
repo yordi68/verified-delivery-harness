@@ -324,8 +324,8 @@ def _answer_question(persona_id: str, question: str) -> str:
             )
         if any(x in q for x in ("escalat", "person", "without an order")):
             parts.append(
-                "Escalated complaints or tickets without an order id are set pending for customer care and no "
-                "payment or subscription action is taken."
+                "Escalated complaints or tickets without an order id: do not reply, set the ticket status to "
+                "pending for customer care, and take no payment or subscription action."
             )
         if any(x in q for x in ("ticket state", "ticket status", "status", "reply", "replies", "state")):
             parts.append(
@@ -400,9 +400,9 @@ def _answer_question(persona_id: str, question: str) -> str:
             )
         if any(x in q for x in ("exception", "office", "cutoff", "packed")):
             parts.append(
-                "Office accounts are exempt from the standard kitchen cutoff; office account box changes are "
-                "allowed until 12:00 local time the day before delivery; cancellations still need approval from "
-                "office accounts in #subscriptions before calling subscription_cancel."
+                "Office accounts are exempt from the standard kitchen cutoff and office account box changes are "
+                "allowed until 12:00 local time the day before delivery; to cancel a subscription, office "
+                "accounts approval in #subscriptions is needed before calling subscription_cancel."
             )
         if not parts:
             parts.append("Account manager for small-office customers. I look after office customers and their orders.")
