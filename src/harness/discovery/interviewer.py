@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
+import json
 import logging
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from harness.config import Settings
@@ -20,11 +23,15 @@ from harness.discovery.coverage import (
     QuestionBudget,
     Stakeholder,
     classify_answer,
+    is_generic_reply,
     is_refusal,
+    non_substantive_reason,
+    plan_domain_followup_questions,
     plan_followup_questions,
     plan_initial_questions,
     route_category,
     stakeholders_from_brief,
+    uses_domain_role_plan,
     uses_targeted_plan,
 )
 from harness.discovery.mold import (
@@ -283,6 +290,328 @@ class DiscoveryEngine:
         return None
 
     @staticmethod
+    def _parse_policy_datetime(value: Any) -> datetime | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            parsed = None
+            for fmt in (
+                "%Y-%m-%d",
+                "%Y/%m/%d",
+                "%d %b %Y",
+                "%d %B %Y",
+                "%b %d, %Y",
+                "%B %d, %Y",
+                "%b %d %Y",
+                "%B %d %Y",
+            ):
+                try:
+                    parsed = datetime.strptime(text, fmt)
+                    break
+                except ValueError:
+                    continue
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    @classmethod
+    def _policy_staleness(
+        cls, updated: Any, virtual_now: Any, order: dict[str, Any] | None = None
+    ) -> tuple[bool, int | None]:
+        updated_dt = cls._parse_policy_datetime(updated)
+        now_dt = cls._parse_policy_datetime(virtual_now)
+        if now_dt is None and isinstance(order, dict):
+            now_dt = cls._parse_policy_datetime(order.get("virtual_now"))
+        if updated_dt is None:
+            return True, None
+        if now_dt is None:
+            return False, None
+        age_days = (now_dt - updated_dt).days
+        return age_days > 180 or age_days < 0, age_days
+
+    @classmethod
+    def _policy_items(cls, raw: Any) -> list[dict[str, Any]]:
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return []
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return [{"page_id": text, "title": text}]
+            return cls._policy_items(parsed)
+        if isinstance(raw, dict):
+            for key in (
+                "pages",
+                "policies",
+                "policy_pages",
+                "items",
+                "results",
+                "data",
+                "response",
+                "result",
+                "payload",
+                "page",
+                "policy",
+            ):
+                if key in raw and isinstance(raw[key], (list, tuple, dict)):
+                    return cls._policy_items(raw[key])
+            if isinstance(raw.get("ids"), (list, tuple)):
+                return [
+                    {"page_id": str(item), "title": str(item)}
+                    for item in raw["ids"]
+                    if str(item).strip()
+                ]
+            if any(
+                key in raw
+                for key in ("id", "page_id", "key", "slug", "title", "name")
+            ):
+                return [raw]
+            mapped: list[dict[str, Any]] = []
+            for key, value in raw.items():
+                if not isinstance(key, str) or key.lower() in {
+                    "ok",
+                    "status",
+                    "error",
+                    "count",
+                    "total",
+                }:
+                    continue
+                if isinstance(value, dict):
+                    item = copy.deepcopy(value)
+                    item.setdefault("page_id", key)
+                    item.setdefault("id", key)
+                    mapped.append(item)
+                elif isinstance(value, str) and value.strip():
+                    mapped.append({"page_id": key, "title": value.strip()})
+            return mapped
+        if isinstance(raw, (list, tuple)):
+            items: list[dict[str, Any]] = []
+            for item in raw:
+                if isinstance(item, dict):
+                    items.append(item)
+                elif isinstance(item, str) and item.strip():
+                    items.append({"page_id": item.strip(), "title": item.strip()})
+            return items
+        return []
+
+    @staticmethod
+    def _policy_page_fields(
+        raw: Any, fallback: dict[str, Any] | None = None
+    ) -> tuple[str, str, str, str]:
+        fallback = fallback or {}
+        page = raw if isinstance(raw, dict) else {}
+        for wrapper_key in ("data", "response", "result", "payload", "value", "page", "policy"):
+            nested = page.get(wrapper_key)
+            if (
+                isinstance(nested, dict)
+                and not any(
+                    key in page
+                    for key in (
+                        "page_id",
+                        "id",
+                        "key",
+                        "slug",
+                        "title",
+                        "name",
+                        "content",
+                        "text",
+                        "body",
+                        "last_updated",
+                        "updated_at",
+                    )
+                )
+            ):
+                return DiscoveryEngine._policy_page_fields(nested, fallback)
+        page_id = str(
+            page.get("page_id")
+            or page.get("id")
+            or page.get("key")
+            or page.get("slug")
+            or fallback.get("page_id")
+            or ""
+        ).strip()
+        title = str(
+            page.get("title")
+            or page.get("name")
+            or fallback.get("title")
+            or page_id
+            or "policy page"
+        ).strip()
+        updated = str(
+            page.get("last_updated")
+            or page.get("lastUpdated")
+            or page.get("updated_at")
+            or page.get("updatedAt")
+            or page.get("updated")
+            or page.get("date")
+            or page.get("modified_at")
+            or page.get("modified")
+            or fallback.get("last_updated")
+            or ""
+        ).strip()
+        text = ""
+        for key in ("text", "body", "content", "markdown", "summary", "description"):
+            value = page.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value.strip()
+                break
+        if not text and isinstance(page.get("page"), dict):
+            return DiscoveryEngine._policy_page_fields(page["page"], fallback)
+        return page_id, title, updated, text
+
+    async def _call_policy_tool(
+        self, client: Any, name: str, arguments: dict[str, Any]
+    ) -> Any:
+        call_tool = getattr(client, "call_tool", None)
+        if callable(call_tool):
+            result = call_tool(name, arguments)
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        direct = getattr(client, name, None)
+        if callable(direct):
+            result = direct(**arguments) if arguments else direct()
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        raise WorldClientError(f"world tool {name} unavailable")
+
+    async def _load_policy_pages(
+        self,
+        client: Any,
+        order: dict[str, Any],
+        tools: list[dict[str, Any]] | None,
+        warnings: list[str],
+    ) -> tuple[list[dict[str, Any]], list[int]]:
+        world = order.get("world") if isinstance(order, dict) else None
+        if not isinstance(world, dict) or not str(world.get("factory_token") or "").strip():
+            return [], []
+        tool_names = {
+            str(tool.get("name"))
+            for tool in (tools or [])
+            if isinstance(tool, dict) and tool.get("name")
+        }
+        if "policy_list" not in tool_names:
+            return [], []
+        if not callable(getattr(client, "call_tool", None)) and not callable(
+            getattr(client, "policy_list", None)
+        ):
+            return [], []
+        try:
+            raw_list = await self._call_with_retries(
+                "world_policy_list",
+                lambda: self._call_policy_tool(client, "policy_list", {}),
+            )
+        except Exception as exc:
+            warnings.append(self._warning(order, f"world_policy_list failed: {exc}"))
+            return [], []
+        raw_items = self._policy_items(raw_list)
+        list_pages: list[dict[str, Any]] = []
+        for item in raw_items[:20]:
+            page_id, title, updated, text = self._policy_page_fields(item)
+            if not page_id and not title:
+                continue
+            list_pages.append(
+                {
+                    "page_id": page_id or title,
+                    "title": title or page_id,
+                    "last_updated": updated,
+                    "text": text,
+                }
+            )
+        list_cid = await self._record_event(
+            order,
+            "world_policy_list",
+            data={
+                "pages": [
+                    {
+                        "page_id": page.get("page_id"),
+                        "title": page.get("title"),
+                        "last_updated": page.get("last_updated"),
+                    }
+                    for page in list_pages
+                ]
+            },
+        )
+        cids: list[int] = [list_cid]
+        pages: list[dict[str, Any]] = []
+        virtual_now = order.get("virtual_now")
+        for item in list_pages[:12]:
+            page_id = str(item.get("page_id") or "").strip()
+            title = str(item.get("title") or page_id or "policy page").strip()
+            updated = str(item.get("last_updated") or "").strip()
+            text = str(item.get("text") or "").strip()
+            read_cid: int | None = None
+            read_ok = False
+            if "policy_read" in tool_names and page_id:
+                try:
+                    raw_page = await self._call_with_retries(
+                        "world_policy_read",
+                        lambda pid=page_id: self._call_policy_tool(
+                            client, "policy_read", {"page_id": pid}
+                        ),
+                    )
+                except Exception as exc:
+                    warnings.append(
+                        self._warning(
+                            order, f"world_policy_read failed for {page_id}: {exc}"
+                        )
+                    )
+                    raw_page = None
+                else:
+                    read_ok = True
+                    nested = self._policy_items(raw_page)
+                    source = nested[0] if nested else raw_page
+                    raw_id, raw_title, raw_updated, raw_text = self._policy_page_fields(
+                        source, item
+                    )
+                    if raw_title and raw_title != page_id:
+                        title = raw_title
+                    if raw_updated:
+                        updated = raw_updated
+                    if raw_text:
+                        text = raw_text
+                    stale_tmp, _ = self._policy_staleness(updated, virtual_now, order)
+                    read_cid = await self._record_event(
+                        order,
+                        "world_policy_read",
+                        data={
+                            "page_id": page_id,
+                            "title": title,
+                            "last_updated": updated,
+                            "stale": stale_tmp,
+                            "page": raw_page,
+                        },
+                    )
+                    cids.append(read_cid)
+            stale, age_days = self._policy_staleness(updated, virtual_now, order)
+            page_entry: dict[str, Any] = {
+                "page_id": page_id,
+                "title": title,
+                "last_updated": updated,
+                "stale": stale,
+                "age_days": age_days,
+                "read": read_ok,
+                "needs_confirmation": True,
+                "list_conversation_id": list_cid,
+                "text": text[:500],
+            }
+            if read_cid is not None:
+                page_entry["read_conversation_id"] = read_cid
+            pages.append(page_entry)
+        return pages, cids
+
+    @staticmethod
     def _normalize_tools(raw: Any) -> list[dict[str, Any]]:
         if isinstance(raw, dict):
             items = raw.get("tools")
@@ -539,6 +868,52 @@ class DiscoveryEngine:
     async def _discover_new(self, order: dict[str, Any]) -> dict[str, Any]:
         order_id = order.get("order_id")
         warnings: list[str] = []
+        decision_basis: list[dict[str, Any]] = []
+        answer_counts: dict[str, int] = {}
+        clock: Any = None
+        policy_pages: list[dict[str, Any]] = []
+        policy_cids: list[int] = []
+
+        def note_basis(
+            decision: str,
+            basis: str,
+            *,
+            category: str | None = None,
+            conversation_id: int | None = None,
+            person_id: str | None = None,
+            **extra: Any,
+        ) -> None:
+            entry: dict[str, Any] = {
+                "decision": str(decision),
+                "basis": str(basis),
+            }
+            if category is not None:
+                entry["category"] = category
+            if conversation_id is not None:
+                entry["conversation_id"] = conversation_id
+            if person_id is not None:
+                entry["person_id"] = person_id
+            for key, value in extra.items():
+                if value is not None:
+                    entry[key] = value
+            decision_basis.append(entry)
+            logger.info(
+                "discovery_decision order=%s decision=%s category=%s "
+                "conversation_id=%s basis=%s",
+                order_id,
+                decision,
+                category,
+                conversation_id,
+                basis,
+                extra={
+                    "order_id": order_id,
+                    "decision": decision,
+                    "category": category,
+                    "conversation_id": conversation_id,
+                    "person_id": person_id,
+                    "basis": str(basis),
+                },
+            )
 
         existing_rows = await self.db.list_conversations(order_id)
         existing_ask_rows = [
@@ -624,6 +999,28 @@ class DiscoveryEngine:
                         tools_cid = await self._record_event(
                             order, "world_tools", data={"tools": tools}
                         )
+                try:
+                    policy_pages, policy_cids = await self._load_policy_pages(
+                        client, order, tools, warnings
+                    )
+                except Exception as exc:
+                    warnings.append(
+                        self._warning(order, f"world_policy failed: {exc}")
+                    )
+                    policy_pages, policy_cids = [], []
+                for page in policy_pages:
+                    note_basis(
+                        "policy_page_checked",
+                        (
+                            f"public policy page {page.get('page_id')!r} "
+                            f"last_updated={page.get('last_updated') or 'missing'} "
+                            f"stale={str(bool(page.get('stale'))).lower()} "
+                            f"age_days={page.get('age_days')}; "
+                            "confirmation with people required before relying on it"
+                        ),
+                        conversation_id=page.get("read_conversation_id")
+                        or page.get("list_conversation_id"),
+                    )
 
         request_text = order.get("request_text")
         if request_text is None and isinstance(brief, dict):
@@ -644,6 +1041,12 @@ class DiscoveryEngine:
         targeted_plan_used = uses_targeted_plan(
             stakeholders, context_text=halden_context
         )
+        domain_plan_used = uses_domain_role_plan(
+            stakeholders, context_text=halden_context
+        )
+        virtual_now = order.get("virtual_now")
+        if not virtual_now and isinstance(clock, dict):
+            virtual_now = clock.get("virtual_now")
 
         async def handle_planned(
             planned: Any,
@@ -676,6 +1079,8 @@ class DiscoveryEngine:
                 "person_name": person_name,
                 "role": role,
             }
+            if planned_basis := getattr(planned, "basis", None):
+                event_data["basis"] = str(planned_basis)
             if extra_data:
                 event_data.update(extra_data)
             try:
@@ -705,6 +1110,12 @@ class DiscoveryEngine:
             budget.record(stage)
             questions_asked += 1
             already_asked.add(key)
+            normalized_answer = " ".join(str(answer_text).lower().split())
+            answer_counts[normalized_answer] = answer_counts.get(normalized_answer, 0) + 1
+            repeated_generic = (
+                answer_counts[normalized_answer] > 1
+                and is_generic_reply(answer_text)
+            )
             if category is not None:
                 status = coverage.record_answer(
                     category,
@@ -714,8 +1125,28 @@ class DiscoveryEngine:
                     conversation_id=cid,
                     stage=stage,
                 )
+                reason = non_substantive_reason(answer_text)
+                if repeated_generic:
+                    reason = reason or "repeated_generic_reply"
+                basis_text = (
+                    f"answer from {person_id} in conversation #{cid} classified "
+                    f"{status} for {category}; reason={reason or 'substantive'}; "
+                    f"seen {answer_counts[normalized_answer]} time(s); "
+                    f"question_basis={getattr(planned, 'basis', None) or 'generic'}"
+                )
+                note_basis(
+                    "category_answer",
+                    basis_text,
+                    category=category,
+                    conversation_id=cid,
+                    person_id=person_id,
+                    status=status,
+                    reason=reason,
+                    repeated_generic=repeated_generic,
+                )
             else:
                 status = "role"
+                covered_categories: list[str] = []
                 for cat in list(coverage.categories):
                     if coverage.entries[cat].status not in ("pending", "partial"):
                         continue
@@ -729,6 +1160,19 @@ class DiscoveryEngine:
                             conversation_id=cid,
                             stage=stage,
                         )
+                        covered_categories.append(f"{cat}:{classified}")
+                note_basis(
+                    "role_answer",
+                    (
+                        f"answer from {person_id} in conversation #{cid} for "
+                        f"{topic}; categories={','.join(covered_categories) or 'none'}; "
+                        f"reason={non_substantive_reason(answer_text) or 'substantive'}; "
+                        f"question_basis={getattr(planned, 'basis', None) or 'generic'}"
+                    ),
+                    conversation_id=cid,
+                    person_id=person_id,
+                    status=", ".join(covered_categories) or "unanswered",
+                )
             answers.append(
                 {
                     "person_id": person_id,
@@ -751,6 +1195,10 @@ class DiscoveryEngine:
                 budget,
                 already_asked=already_asked,
                 context_text=halden_context,
+                request_text=request_text,
+                tools=tools,
+                policy_pages=policy_pages,
+                virtual_now=str(virtual_now) if virtual_now else None,
             )
             for planned in planned_initial:
                 if world_budget_exhausted:
@@ -765,13 +1213,25 @@ class DiscoveryEngine:
             if not world_budget_exhausted and not targeted_plan_used:
                 uncovered = coverage.uncovered()
                 if uncovered and stakeholders:
-                    planned_followups = plan_followup_questions(
-                        uncovered,
-                        stakeholders,
-                        budget,
-                        already_asked=already_asked,
-                        primary_people=primary_people,
-                    )
+                    if domain_plan_used:
+                        planned_followups = plan_domain_followup_questions(
+                            uncovered,
+                            stakeholders,
+                            budget,
+                            already_asked=already_asked,
+                            primary_people=primary_people,
+                            request_text=request_text,
+                            tools=tools,
+                            policy_pages=policy_pages,
+                        )
+                    else:
+                        planned_followups = plan_followup_questions(
+                            uncovered,
+                            stakeholders,
+                            budget,
+                            already_asked=already_asked,
+                            primary_people=primary_people,
+                        )
                     for planned in planned_followups:
                         if world_budget_exhausted:
                             break
@@ -784,17 +1244,39 @@ class DiscoveryEngine:
         rule_lists: list[list[dict[str, Any]]] = []
         for answer in answers:
             if is_refusal(answer["answer"]):
-                continue
-            rule_lists.append(
-                extract_rule_candidates(
-                    answer["answer"],
-                    conversation_id=answer["conversation_id"],
-                    person_id=answer["person_id"],
-                    person_name=answer["person_name"],
-                    role=answer["role"],
-                    question=answer["question"],
+                note_basis(
+                    "rule_extraction_skipped",
+                    (
+                        f"answer in conversation #{answer['conversation_id']} is "
+                        f"unresolved ({non_substantive_reason(answer['answer']) or 'refusal'}); "
+                        "no rule retained"
+                    ),
+                    category=answer.get("category"),
+                    conversation_id=answer.get("conversation_id"),
+                    person_id=answer.get("person_id"),
                 )
+                continue
+            candidates = extract_rule_candidates(
+                answer["answer"],
+                conversation_id=answer["conversation_id"],
+                person_id=answer["person_id"],
+                person_name=answer["person_name"],
+                role=answer["role"],
+                question=answer["question"],
             )
+            if candidates:
+                note_basis(
+                    "rules_retained",
+                    (
+                        f"retained {len(candidates)} rule candidate(s) from "
+                        f"conversation #{answer['conversation_id']} with source and "
+                        f"reason {answer['person_name']}:{answer['question']!r}"
+                    ),
+                    category=answer.get("category"),
+                    conversation_id=answer.get("conversation_id"),
+                    person_id=answer.get("person_id"),
+                )
+            rule_lists.append(candidates)
         merged_rules = merge_rule_lists(rule_lists)
 
         brief_source = {
@@ -862,6 +1344,8 @@ class DiscoveryEngine:
             defaults.append(item)
         for category in coverage.uncovered():
             default = default_for_category(category)
+            entry = coverage.entries.get(category)
+            status = entry.status if entry is not None else "pending"
             coverage.mark_defaulted(
                 category,
                 [default["id"]],
@@ -870,16 +1354,33 @@ class DiscoveryEngine:
                     f"marked default {default['id']}"
                 ),
             )
+            note_basis(
+                "default_applied",
+                (
+                    f"category {category} was {status} after {questions_asked} "
+                    f"question(s); marked {default['id']} with rationale and risk"
+                ),
+                category=category,
+                default_id=default["id"],
+            )
             defaults.append(default)
         defaults = self._dedupe_defaults(defaults)
         if not coverage.is_sufficient():
-            # Defensive: any remaining pending/partial category gets a marked default.
             for category in coverage.uncovered():
                 default = default_for_category(category)
                 coverage.mark_defaulted(
                     category,
                     [default["id"]],
                     reason=f"No stakeholder answer covered {category}",
+                )
+                note_basis(
+                    "default_applied",
+                    (
+                        f"category {category} remained unresolved after followups; "
+                        f"marked {default['id']} with rationale and risk"
+                    ),
+                    category=category,
+                    default_id=default["id"],
                 )
                 defaults.append(default)
             defaults = self._dedupe_defaults(defaults)
@@ -904,7 +1405,25 @@ class DiscoveryEngine:
         refs = set(mold.get("conversation_refs") or [])
         if clock_cid is not None:
             refs.add(clock_cid)
+        for policy_cid in policy_cids:
+            if policy_cid is not None:
+                refs.add(policy_cid)
         mold["conversation_refs"] = sorted(int(cid) for cid in refs)
+        discovery = mold.get("discovery")
+        if not isinstance(discovery, dict):
+            discovery = {}
+            mold["discovery"] = discovery
+        discovery["decision_basis"] = copy.deepcopy(decision_basis)
+        if policy_pages:
+            discovery["policy_pages"] = [
+                {
+                    key: copy.deepcopy(value)
+                    for key, value in page.items()
+                    if key != "text"
+                }
+                | {"text_excerpt": str(page.get("text") or "")[:200]}
+                for page in policy_pages
+            ]
         await self._sync_traceability(mold, warnings, order)
         row = await self.db.save_mold(
             product_id=order["product_id"],
@@ -921,6 +1440,17 @@ class DiscoveryEngine:
             "coverage": mold.get("discovery", {}).get("coverage", {}),
             "conversation_ids": list(mold.get("conversation_refs") or []),
             "warnings": list(warnings),
+            "policy_pages": [
+                {
+                    "page_id": page.get("page_id"),
+                    "title": page.get("title"),
+                    "last_updated": page.get("last_updated"),
+                    "stale": page.get("stale"),
+                    "read": page.get("read"),
+                }
+                for page in policy_pages
+            ],
+            "decision_basis_count": len(decision_basis),
         }
         logger.info(
             "discovery_completed",
@@ -1050,13 +1580,34 @@ class DiscoveryEngine:
                 default_meta["conversation_id"] = conversation_id
                 if answer is not None:
                     default_meta["answer"] = answer
-                change_defaults.append(
-                    default_for_topic(
-                        str(topic),
-                        default_meta,
-                        change_text,
-                        previous_mold,
-                    )
+                default_entry = default_for_topic(
+                    str(topic),
+                    default_meta,
+                    change_text,
+                    previous_mold,
+                )
+                change_defaults.append(default_entry)
+                logger.info(
+                    "discovery_decision order=%s decision=%s category=%s "
+                    "conversation_id=%s basis=%s",
+                    order_id,
+                    "change_topic_unresolved",
+                    category,
+                    conversation_id,
+                    (
+                        f"topic={topic} had no resolved answer; marked default "
+                        f"{default_entry.get('id')} with rationale and risk"
+                    ),
+                    extra={
+                        "order_id": order_id,
+                        "decision": "change_topic_unresolved",
+                        "category": category,
+                        "conversation_id": conversation_id,
+                        "basis": (
+                            f"topic={topic} had no resolved answer; marked default "
+                            f"{default_entry.get('id')}"
+                        ),
+                    },
                 )
 
             if world_budget_exhausted:
@@ -1192,6 +1743,26 @@ class DiscoveryEngine:
                 resolution.get("resolved", True)
                 if isinstance(resolution, dict)
                 else True
+            )
+            logger.info(
+                "discovery_decision order=%s decision=%s category=%s "
+                "conversation_id=%s basis=%s",
+                order_id,
+                "change_topic_resolved" if resolved_flag else "change_topic_unresolved",
+                category,
+                cid,
+                (
+                    f"topic={topic} answer in conversation #{cid} resolved="
+                    f"{resolved_flag}; decision="
+                    f"{(resolution or {}).get('decision') if isinstance(resolution, dict) else None}"
+                ),
+                extra={
+                    "order_id": order_id,
+                    "decision": "change_topic_resolved" if resolved_flag else "change_topic_unresolved",
+                    "category": category,
+                    "conversation_id": cid,
+                    "basis": f"topic={topic} answer in conversation #{cid} resolved={resolved_flag}",
+                },
             )
             followups.append(
                 {
