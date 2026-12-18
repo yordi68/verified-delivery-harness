@@ -115,6 +115,10 @@ async def test_old_model_calls_database_migrates_and_records_fields(tmp_path):
     assert rows[0]["provider"] == "openai"
     assert rows[0]["pricing_status"] == "explicit"
     assert rows[0]["cost_usd"] == pytest.approx(0.01)
+    assert rows[0]["attempt_id"] is None
+    assert rows[0]["finish_reason"] is None
+    assert rows[0]["stop_reason"] is None
+    assert rows[0]["requested_max_tokens"] is None
     db = Database(path)
     await db.initialize()
     try:
@@ -122,6 +126,10 @@ async def test_old_model_calls_database_migrates_and_records_fields(tmp_path):
         assert migrated[0]["request_id"] == "req-old"
         assert migrated[0]["provider"] == "openai"
         assert migrated[0]["pricing_status"] == "explicit"
+        assert migrated[0]["attempt_id"] is None
+        assert migrated[0]["finish_reason"] is None
+        assert migrated[0]["stop_reason"] is None
+        assert migrated[0]["requested_max_tokens"] is None
     finally:
         await db.close()
 

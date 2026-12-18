@@ -11,6 +11,7 @@ import pytest
 from harness.redaction import clear_secrets
 from harness.runtime.model_gateway import clear_readiness_cache
 from scripts.probe_codegen_model import main as probe_main
+from scripts.probe_codegen_model import synthetic_mold
 
 MODEL_ENV_KEYS = (
     "SIMHOURS_MODEL_OPENAI_BASE_URL",
@@ -24,6 +25,8 @@ MODEL_ENV_KEYS = (
     "SIMHOURS_MODEL_CALL_MAX_USD",
     "SIMHOURS_MODEL_INPUT_USD_PER_MTOK",
     "SIMHOURS_MODEL_OUTPUT_USD_PER_MTOK",
+    "SIMHOURS_BUILD_MAX_OUTPUT_TOKENS",
+    "SIMHOURS_BUILD_MAX_TOKENS",
 )
 
 
@@ -128,12 +131,17 @@ class _Handler(BaseHTTPRequestHandler):
         delay = getattr(self.server, "delay", 0.0)
         if delay:
             time.sleep(delay)
-        payload = self.server.payload
-        if callable(payload):
-            payload = payload()
+        response_factory = getattr(self.server, "response_factory", None)
+        if callable(response_factory):
+            status, payload = response_factory()
+        else:
+            status = self.server.status
+            payload = self.server.payload
+            if callable(payload):
+                payload = payload()
         encoded = json.dumps(payload).encode("utf-8")
         try:
-            self.send_response(self.server.status)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
@@ -143,13 +151,21 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _FakeServer:
-    def __init__(self, *, status: int = 200, payload: dict | None = None, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        *,
+        status: int = 200,
+        payload: dict | None = None,
+        delay: float = 0.0,
+        response_factory=None,
+    ) -> None:
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.daemon_threads = True
         self.httpd.requests = []
         self.httpd.status = status
         self.httpd.payload = payload if payload is not None else {}
         self.httpd.delay = delay
+        self.httpd.response_factory = response_factory
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property
@@ -236,7 +252,20 @@ def test_probe_codegen_valid_non_clinic_source(tmp_path, monkeypatch, capsys):
         assert request["headers"]["authorization"] == f"Bearer {secret}"
         body = json.loads(request["body"])
         assert body["model"] == "probe-codegen-model"
-        assert body["max_tokens"] == 8192
+        assert body["max_tokens"] == 16384
+        assert summary["requested_max_tokens"] == 16384
+        assert summary["attempt_id"] == "codegen-probe:attempt-1"
+        assert summary["timeout_seconds"] == 5.0
+        assert summary["finish_reason"] is None
+        assert summary["stop_reason"] is None
+        assert len(summary["attempts"]) == 1
+        first_attempt = summary["attempts"][0]
+        assert first_attempt["attempt_id"] == "codegen-probe:attempt-1"
+        assert first_attempt["outcome"] == "succeeded"
+        assert first_attempt["requested_max_tokens"] == 16384
+        assert first_attempt["input_tokens"] == 50
+        assert first_attempt["output_tokens"] == 40
+        assert first_attempt["latency_ms"] >= 0
         system_text = body["messages"][0]["content"]
         assert "freight_dispatch" in system_text
         assert "freight_lookup_shipment" in system_text
@@ -321,6 +350,257 @@ def test_probe_codegen_gateway_error_redacts_secret(tmp_path, monkeypatch, capsy
         assert secret not in captured.out
         assert secret not in captured.err
         assert secret not in out_path.read_text(encoding="utf-8")
+
+
+def test_probe_codegen_reports_finish_reason_stop_reason_and_usage(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    secret = "unit-test-codegen-finish-key-5a2b"
+    payload = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": _valid_source()},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 21000, "completion_tokens": 3500},
+        "cost_usd": 0.0123,
+    }
+    with _FakeServer(payload=payload) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", secret)
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        monkeypatch.setenv("SIMHOURS_BUDGET_USD", "3.0")
+        exit_code = probe_main(["--timeout", "5"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 0
+        assert summary["valid"] is True
+        assert summary["outcome"] == "succeeded"
+        assert summary["finish_reason"] == "stop"
+        assert summary["stop_reason"] is None
+        assert summary["requested_max_tokens"] == 16384
+        assert summary["attempts"][0]["finish_reason"] == "stop"
+        assert summary["attempts"][0]["requested_max_tokens"] == 16384
+        assert summary["attempts"][0]["input_tokens"] == 21000
+        assert summary["attempts"][0]["output_tokens"] == 3500
+        assert summary["attempts"][0]["outcome"] == "succeeded"
+        body = json.loads(server.requests[0]["body"])
+        assert body["max_tokens"] == 16384
+        assert secret not in captured.out
+
+
+def test_probe_codegen_truncation_length_and_missing_finish_reason_at_cap(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    length_payload = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": _valid_source()},
+                "finish_reason": "length",
+            }
+        ],
+        "usage": {"prompt_tokens": 21000, "completion_tokens": 16384},
+        "cost_usd": 0.02,
+    }
+    with _FakeServer(payload=length_payload) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", "test-key")
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        exit_code = probe_main(["--timeout", "5"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 1
+        assert summary["valid"] is False
+        assert summary["ready"] is True
+        assert summary["outcome"] == "truncated"
+        assert summary["code"] == "truncated"
+        assert summary["finish_reason"] == "length"
+        assert summary["requested_max_tokens"] == 16384
+        assert summary["attempts"][0]["outcome"] == "truncated"
+        assert "truncated" in summary["attempts"][0]["error"]
+        assert summary["decision_sha256"] is None
+    missing_finish_payload = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": _valid_source()},
+            }
+        ],
+        "usage": {"prompt_tokens": 21000, "completion_tokens": 16384},
+    }
+    with _FakeServer(payload=missing_finish_payload) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", "test-key")
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        exit_code = probe_main(["--timeout", "5"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 1
+        assert summary["valid"] is False
+        assert summary["code"] == "truncated"
+        assert summary["finish_reason"] is None
+        assert summary["stop_reason"] is None
+        assert summary["requested_max_tokens"] == 16384
+        assert summary["output_tokens"] == 16384
+        assert summary["attempts"][0]["outcome"] == "truncated"
+
+
+def test_probe_codegen_max_tokens_override_and_env_limit(
+    monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    payload = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": _valid_source()},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 40},
+    }
+    with _FakeServer(payload=payload) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", "test-key")
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        exit_code = probe_main(["--timeout", "5", "--max-tokens", "12288"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 0
+        assert summary["requested_max_tokens"] == 12288
+        assert json.loads(server.requests[0]["body"])["max_tokens"] == 12288
+        monkeypatch.setenv("SIMHOURS_BUILD_MAX_OUTPUT_TOKENS", "10000")
+        exit_code = probe_main(["--timeout", "5"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 0
+        assert summary["requested_max_tokens"] == 10000
+        assert json.loads(server.requests[1]["body"])["max_tokens"] == 10000
+
+
+def test_probe_codegen_unsupported_limit_falls_back_to_8192(
+    monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    responses = iter(
+        [
+            (400, {"error": {"message": "max_tokens is too large; maximum is 8192"}}),
+            (
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {"role": "assistant", "content": _valid_source()},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 60, "completion_tokens": 40},
+                },
+            ),
+        ]
+    )
+
+    def next_response():
+        return next(responses)
+
+    with _FakeServer(response_factory=next_response) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", "test-key")
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        exit_code = probe_main(["--timeout", "5"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 0
+        assert summary["valid"] is True
+        assert [json.loads(item["body"])["max_tokens"] for item in server.requests] == [
+            16384,
+            8192,
+        ]
+        assert [attempt["outcome"] for attempt in summary["attempts"]] == [
+            "failed",
+            "succeeded",
+        ]
+        assert summary["attempts"][0]["requested_max_tokens"] == 16384
+        assert summary["attempts"][0]["finish_reason"] is None
+        assert summary["attempts"][1]["requested_max_tokens"] == 8192
+        assert summary["attempts"][0]["attempt_id"] != summary["attempts"][1]["attempt_id"]
+        assert summary["requested_max_tokens"] == 8192
+
+
+def test_probe_codegen_mold_file_deduplicates_prompt_and_reports_product(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    mold = synthetic_mold()
+    shared_default = {"id": "D-1", "decision": "Synthetic default decision."}
+    mold["defaults_and_assumptions"] = [shared_default]
+    mold["outstanding_uncertainties"] = [dict(shared_default)]
+    mold["rule_precedence"] = [{"statement": "Synthetic precedence rule."}]
+    mold_path = tmp_path / "synthetic-mold.json"
+    mold_path.write_text(json.dumps(mold), encoding="utf-8")
+    payload = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": _valid_source()},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 70, "completion_tokens": 40},
+    }
+    with _FakeServer(payload=payload) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", "test-key")
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        exit_code = probe_main(["--timeout", "5", "--mold", str(mold_path)])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 0
+        assert summary["product_id"] == "freight"
+        assert summary["version"] == "1.0.0"
+        assert summary["rule_ids"] == ["R1", "R2"]
+        system_text = json.loads(server.requests[0]["body"])["messages"][0]["content"]
+        contract_part, mold_part = system_text.split("Public contract JSON:\n", 1)[1].split(
+            "\nClient mold JSON:\n", 1
+        )
+        prompt_mold = json.loads(mold_part)
+        assert "outstanding_uncertainties" not in prompt_mold
+        assert prompt_mold["rule_precedence"] == [{"statement": "Synthetic precedence rule."}]
+        prompt_contract = json.loads(contract_part)
+        assert "freight_dispatch" in prompt_contract["tool_schemas"]
+        assert system_text.count("Synthetic default decision.") == 1
+        assert "input_schema_ref" in json.dumps(prompt_mold)
+
+
+def test_probe_codegen_timeout_reports_failed_attempt(
+    monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    payload = {
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": _valid_source()},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 40},
+    }
+    with _FakeServer(payload=payload, delay=0.25) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", "test-key")
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        exit_code = probe_main(["--timeout", "0.05"])
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 1
+        assert summary["valid"] is False
+        assert summary["ready"] is False
+        assert summary["code"] == "timeout"
+        assert summary["timeout_seconds"] == 0.05
+        assert summary["attempts"][0]["outcome"] == "failed"
+        assert summary["attempts"][0]["requested_max_tokens"] == 16384
+        assert summary["attempts"][0]["latency_ms"] >= 0
+        assert summary["attempts"][0]["attempt_id"] == "codegen-probe:attempt-1"
 
 
 def test_probe_codegen_reports_approval_actions_and_optional_behavior_gate(

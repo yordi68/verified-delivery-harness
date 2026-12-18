@@ -168,8 +168,12 @@ class AppState:
             }
             for name, column_type in (
                 ("request_id", "TEXT"),
+                ("attempt_id", "TEXT"),
                 ("provider", "TEXT"),
                 ("pricing_status", "TEXT"),
+                ("finish_reason", "TEXT"),
+                ("stop_reason", "TEXT"),
+                ("requested_max_tokens", "INTEGER"),
             ):
                 if name not in columns:
                     conn.execute(
@@ -1514,9 +1518,13 @@ class AppState:
         latency_ms: int,
         outcome: str,
         request_id: str | None = None,
+        attempt_id: str | None = None,
         provider: str | None = None,
         pricing_status: str | None = None,
         reservation_id: str | None = None,
+        finish_reason: str | None = None,
+        stop_reason: str | None = None,
+        requested_max_tokens: int | None = None,
     ) -> None:
         if not self.available or not self.path:
             return
@@ -1530,6 +1538,16 @@ class AppState:
                 status = "unknown" if normalized_cost is None else "known"
             if normalized_cost is None:
                 status = "unknown" if pricing_status is None else pricing_status
+            attempt_value = str(attempt_id) if attempt_id is not None else None
+            finish_value = str(finish_reason) if finish_reason is not None else None
+            stop_value = str(stop_reason) if stop_reason is not None else None
+            requested_value = (
+                int(requested_max_tokens)
+                if isinstance(requested_max_tokens, int)
+                and not isinstance(requested_max_tokens, bool)
+                and requested_max_tokens > 0
+                else None
+            )
             if not use_full:
                 conn.execute(
                     "INSERT INTO model_calls (run_id, product_id, order_id, stage, model, "
@@ -1553,15 +1571,16 @@ class AppState:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT INTO model_calls (run_id, product_id, order_id, stage, request_id, "
-                "model, provider, input_tokens, output_tokens, cost_usd, pricing_status, "
-                "latency_ms, outcome, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "attempt_id, model, provider, input_tokens, output_tokens, cost_usd, pricing_status, "
+                "latency_ms, outcome, finish_reason, stop_reason, requested_max_tokens, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     product_id,
                     order_id,
                     stage,
                     request_id,
+                    attempt_value,
                     model,
                     provider,
                     input_tokens,
@@ -1570,6 +1589,9 @@ class AppState:
                     status,
                     latency_ms,
                     outcome,
+                    finish_value,
+                    stop_value,
+                    requested_value,
                     _utcnow(),
                 ),
             )
