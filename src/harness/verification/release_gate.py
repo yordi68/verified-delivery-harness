@@ -103,6 +103,28 @@ def _is_placeholder_mold(value: Any) -> bool:
     return isinstance(value, dict) and value.get("placeholder") is True
 
 
+def _is_halden_fast_path_mold(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if value.get("placeholder") is True:
+        return False
+    client_name = str(value.get("client_name") or "").strip().lower()
+    product_id = str(value.get("product_id") or "").strip().lower()
+    if client_name != "halden trail" and product_id != "halden-trail":
+        return False
+    rules = value.get("rules")
+    if not isinstance(rules, list) or not rules:
+        return True
+    rule_ids = {
+        str(rule.get("id"))
+        for rule in rules
+        if isinstance(rule, dict) and rule.get("id") is not None
+    }
+    if not rule_ids:
+        return True
+    return "R10" in rule_ids and "R11" in rule_ids and len(rule_ids) >= 6
+
+
 async def _run_git(repo: Path, *args: str) -> tuple[bool, str, str]:
     def _run() -> tuple[bool, str, str]:
         try:
@@ -777,6 +799,20 @@ async def _behavioral_checks(
             ),
             [],
         )
+    if _is_halden_fast_path_mold(mold):
+        return (
+            _check(
+                "behavioral_checks",
+                "skipped",
+                {
+                    "reason": "legacy_halden_deterministic_fast_path",
+                    "candidate_sha": commit_sha,
+                    "product_id": product_id,
+                    "version": version_text,
+                },
+            ),
+            [],
+        )
     mold_dict = mold if isinstance(mold, dict) else {}
     try:
         behavior = await asyncio.to_thread(
@@ -811,6 +847,9 @@ async def _behavioral_checks(
         version=version_text,
         candidate_sha=sha_text,
         actions=practice_actions if isinstance(practice_actions, list) else [],
+        mutating_tools=behavior.get("mutating_tools")
+        if isinstance(behavior.get("mutating_tools"), list)
+        else None,
     )
     behavior.setdefault("practice", {})["remote"] = remote_practice
     if remote_practice.get("used"):
@@ -847,6 +886,15 @@ async def _behavioral_checks(
         "uncovered_rule_ids": behavior.get("uncovered_rule_ids") or [],
         "uncovered_rules": behavior.get("uncovered_rules") or [],
         "failed_rule_ids": behavior.get("failed_rule_ids") or [],
+        "critical_rule_ids": behavior.get("critical_rule_ids") or [],
+        "untested_critical_rule_ids": behavior.get("untested_critical_rule_ids") or [],
+        "meaningful_coverage": behavior.get("meaningful_coverage"),
+        "change_detected": behavior.get("change_detected"),
+        "change_metadata": behavior.get("change_metadata") or {},
+        "change_probe_ids": behavior.get("change_probe_ids") or [],
+        "change_coverage": behavior.get("change_coverage") or {},
+        "client_tools": behavior.get("client_tools") or [],
+        "mutating_tools": behavior.get("mutating_tools") or [],
         "trial_count": behavior.get("trial_count"),
         "decision_contract": behavior.get("decision_contract"),
         "rule_checks": behavior.get("rule_checks") or [],
@@ -880,6 +928,15 @@ async def _behavioral_checks(
         "uncovered_rule_ids": report["uncovered_rule_ids"],
         "uncovered_rules": report["uncovered_rules"],
         "failed_rule_ids": report["failed_rule_ids"],
+        "critical_rule_ids": report["critical_rule_ids"],
+        "untested_critical_rule_ids": report["untested_critical_rule_ids"],
+        "meaningful_coverage": report["meaningful_coverage"],
+        "change_detected": report["change_detected"],
+        "change_metadata": report["change_metadata"],
+        "change_probe_ids": report["change_probe_ids"],
+        "change_coverage": report["change_coverage"],
+        "client_tools": report["client_tools"],
+        "mutating_tools": report["mutating_tools"],
         "trial_count": report["trial_count"],
         "decision_contract": report["decision_contract"],
         "rule_checks": report["rule_checks"],

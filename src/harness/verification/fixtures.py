@@ -544,6 +544,149 @@ def mutated_mold_threshold(mold: dict[str, Any], style: str) -> dict[str, Any]:
     return changed
 
 
+def freight_mold(
+    *,
+    product_id: str = "freight",
+    version: str = "1.0.0",
+    threshold_dollars: int | float = 50,
+    kind: str = "new_product",
+    order_id: str = "order-freight-1",
+    service_contracts: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    threshold_text = (
+        f"{threshold_dollars:g}"
+        if isinstance(threshold_dollars, (int, float))
+        else str(threshold_dollars)
+    )
+    mold: dict[str, Any] = {
+        "product_id": product_id,
+        "version": version,
+        "kind": kind,
+        "order_id": order_id,
+        "rules": [
+            {
+                "id": "R1",
+                "statement": f"Shipping charges above ${threshold_text} require manager approval.",
+            },
+            {
+                "id": "R2",
+                "statement": "Dispatch a shipment exactly once after approval.",
+            },
+        ],
+        "service_contracts": deepcopy(
+            service_contracts
+            if service_contracts is not None
+            else [{"name": "freight_dispatch", "input_schema": {}}]
+        ),
+    }
+    if kind == "change":
+        mold["change_history"] = [
+            {
+                "kind": "new_product",
+                "version": "1.0.0",
+                "order_id": order_id,
+                "source": {"conversation_id": 10, "event": "world_brief"},
+            },
+            {
+                "kind": "change",
+                "version": version,
+                "order_id": order_id,
+                "source": {"conversation_id": 15, "event": "change_order_received"},
+            },
+        ]
+    return mold
+
+
+def freight_decision_source(
+    *,
+    product_id: str = "freight",
+    version: str = "1.0.0",
+    rule_ids: tuple[str, ...] = ("R1", "R2"),
+    threshold_cents: int = 5000,
+    tool_name: str = "freight_dispatch",
+) -> str:
+    return f'''PRODUCT_ID = {product_id!r}
+VERSION = {version!r}
+RULE_IDS = {tuple(rule_ids)!r}
+THRESHOLD_CENTS = {int(threshold_cents)!r}
+
+
+def _approval_decision(facts):
+    approval = facts.get("approval") if isinstance(facts, dict) else None
+    if not isinstance(approval, dict):
+        return ""
+    raw = approval.get("decision")
+    if raw is None:
+        raw = approval.get("status")
+    if raw is None:
+        raw = approval.get("approved")
+    if isinstance(raw, bool):
+        return "approved" if raw else "rejected"
+    text = str(raw or "").strip().lower()
+    if text.startswith("approv"):
+        return "approved"
+    if text.startswith("reject") or text in ("denied", "deny", "declined"):
+        return "rejected"
+    return text
+
+
+def evaluate(delivery, facts):
+    delivery = delivery if isinstance(delivery, dict) else {{}}
+    facts = facts if isinstance(facts, dict) else {{}}
+    payload = delivery.get("payload") if isinstance(delivery.get("payload"), dict) else {{}}
+    request_id = str(delivery.get("request_id") or payload.get("request_id") or "").strip()
+    raw_amount = payload.get("amount_cents")
+    if raw_amount is None:
+        raw_amount = payload.get("charge_cents")
+    if raw_amount is None:
+        raw_amount = payload.get("shipping_charge_cents")
+    if raw_amount is None:
+        raw_amount = payload.get("amount", 0)
+    try:
+        amount = int(raw_amount)
+    except (TypeError, ValueError):
+        amount = 0
+    decision = _approval_decision(facts)
+    requires_approval = amount > THRESHOLD_CENTS
+    base = {{
+        "summary": "",
+        "requires_approval": False,
+        "approval_reason": "",
+        "amount_cents": amount,
+        "actions": [],
+    }}
+    if requires_approval:
+        if decision == "rejected":
+            base["status"] = "handled"
+            base["summary"] = "Manager rejected the shipment dispatch."
+            return base
+        if decision != "approved":
+            base["status"] = "deferred"
+            base["requires_approval"] = True
+            base["approval_reason"] = "Shipping charges above the approval threshold require manager approval."
+            base["forbidden_tools"] = [{tool_name!r}]
+            return base
+    if not request_id:
+        base["status"] = "rejected"
+        base["summary"] = "A request_id is required."
+        return base
+    shipment_id = str(payload.get("shipment_id") or ("shipment-" + request_id))
+    base["status"] = "handled"
+    base["summary"] = "Shipment dispatched for " + request_id + "."
+    base["actions"] = [
+        {{
+            "tool": {tool_name!r},
+            "arguments": {{
+                "shipment_id": shipment_id,
+                "amount_cents": amount,
+                "idempotency_key": "dispatch:" + PRODUCT_ID + ":" + request_id,
+            }},
+        }}
+    ]
+    return base
+'''
+
+
 def harbor_change_mold(version: str, order_id: str, base: dict[str, Any] | None = None) -> dict[str, Any]:
     mold = deepcopy(base if base is not None else harbor_mold())
     mold["version"] = version
