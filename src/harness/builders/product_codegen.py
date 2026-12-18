@@ -3502,16 +3502,17 @@ def public_contract(
         ),
         "companion_action_links": (
             "delivery_kind_action_policy[kind].required_links lists required companion action "
-            "sequences and required_companion_tools lists their tools. When a concrete handled "
-            "ticket action is allowed and required_companion_tools is non-empty, emit "
+            "sequences and required_companion_tools lists their tools. Whenever a handled plan "
+            "emits any permitted mutating action for that delivery kind (including an approved "
+            "outcome, payment action, subscription change, swap, or address update), include "
             + companion_guidance
             + " in sequence order with the main action (for example "
             + companion_sequence_guidance
             + ", solved when the work is complete or pending while waiting for approval or the "
-            "customer). Do not require or emit reply/status companions on pending or denied "
-            "approval plans, escalation pending-only plans, or duplicate merge plans; a merged "
-            "duplicate prohibits reply. allowed_companion_tools lists companions that may be "
-            "emitted where permitted."
+            "customer). Do not require or emit reply/status companions on approval-request or "
+            "deferred pending plans, denied approval plans, escalation pending-only plans, or "
+            "duplicate merge plans; a merged duplicate prohibits reply. allowed_companion_tools "
+            "lists companions that may be emitted where permitted."
         ),
         "action_arguments": (
             "String values may use {{tool.field}} placeholders resolved from prior lookup and action steps; "
@@ -3753,9 +3754,10 @@ def build_codegen_messages(
         "evaluate_contract.companion_action_links and delivery_kind_action_policy.required_links / "
         "required_companion_tools: emit "
         + prompt_companion_tools
-        + " with concrete handled ticket actions when required (solved when complete, pending while "
-        "waiting), but do not require or emit them for pending/denied approvals, escalation pending-only "
-        "plans, or duplicate merge (a merged duplicate prohibits reply). Follow "
+        + " on every handled ticket.created plan that emits a permitted mutating action (including approved "
+        "outcomes, payment, subscription, swap and address actions), solved when complete "
+        "or pending while waiting; do not emit them for approval-request/deferred pending plans, denied "
+        "approvals, escalation pending-only plans, or duplicate merge (a merged duplicate prohibits reply). Follow "
         "evaluate_contract.record_search_resolution for generic record search resolution: when a duplicate "
         "rule applies and the payload or ticket has no other ticket id, call "
         + prompt_search_tool
