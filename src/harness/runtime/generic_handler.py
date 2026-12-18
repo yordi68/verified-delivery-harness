@@ -32,6 +32,7 @@ from harness.runtime.decision_policy import (
     evaluate_decision,
     extract_mold_policy,
     is_approval_request_tool,
+    is_read_only_tool,
     load_decision_module,
     release_bound_version,
     release_info,
@@ -3034,6 +3035,17 @@ class GenericRuntime:
                     }
                 tool_name = lookup["tool"]
                 arguments = lookup["arguments"]
+                if not is_read_only_tool(tool_name):
+                    return {
+                        "kind": "finish",
+                        "response": {
+                            "status": "rejected",
+                            "summary": (
+                                f"Decision module lookup tool {tool_name} is mutating or an action tool; "
+                                "lookup accepts read-only lookup tools only; no unsafe action was taken."
+                            ),
+                        },
+                    }
                 if self._tool_schema_lookup(tools_list, tool_name) is None:
                     return {
                         "kind": "finish",
@@ -3169,6 +3181,36 @@ class GenericRuntime:
                 approval_schema_tool = self._tool_schema_lookup(tools_list, approval_tool)
                 if approval_schema_tool is not None:
                     mold_facts = extract_mold_policy(mold_content)
+                    approval_channel = str(mold_facts.get("approval_channel") or "").strip()
+                    if not approval_channel:
+                        action_tools = {
+                            str(action.get("tool") or "")
+                            for action in actions
+                            if isinstance(action, dict)
+                        }
+                        intent_policy = (
+                            policy.get("action_intent")
+                            if isinstance(policy.get("action_intent"), dict)
+                            else {}
+                        )
+                        for rule_action in intent_policy.get("rule_actions") or []:
+                            if not isinstance(rule_action, dict):
+                                continue
+                            if not (
+                                rule_action.get("requires_approval")
+                                or rule_action.get("approval_limit_cents") is not None
+                            ):
+                                continue
+                            channel = str(rule_action.get("approval_channel") or "").strip()
+                            if not channel:
+                                continue
+                            if action_tools and not (
+                                set(rule_action.get("tools") or []) & action_tools
+                            ):
+                                continue
+                            approval_channel = channel
+                            break
+                    approval_channel = approval_channel or "#approvals"
                     reason_text = (
                         plan.get("approval_reason")
                         or summary
@@ -3218,7 +3260,7 @@ class GenericRuntime:
                             lowered = key.lower()
                             prop_schema = props.get(prop_name) if isinstance(props.get(prop_name), dict) else {}
                             if lowered == "channel":
-                                generated_args[key] = mold_facts.get("approval_channel") or "#approvals"
+                                generated_args[key] = approval_channel
                             elif lowered in {
                                 "subject",
                                 "resource",
@@ -3246,7 +3288,7 @@ class GenericRuntime:
                                     generated_args[key] = reason_text
                     else:
                         generated_args = {
-                            "channel": mold_facts.get("approval_channel") or "#approvals",
+                            "channel": approval_channel,
                             "summary": reason_text,
                             "amount_cents": amount_value,
                         }
