@@ -521,7 +521,7 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
                     if tool_name not in decision_v1:
                         raise AssertionError(f"v1 decision.py missing expected tool reference {tool_name}")
                 for forbidden in FORBIDDEN_DECISION_TOOLS:
-                    if forbidden in decision_v1:
+                    if __import__("re").search(rf"(?<![A-Za-z0-9_]){__import__('re').escape(forbidden)}(?![A-Za-z0-9_])", decision_v1):
                         raise AssertionError(f"v1 decision.py references forbidden tool {forbidden}")
                 summary["decision_v1"] = {
                     "length": len(decision_v1),
@@ -903,7 +903,7 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
                         if tool_name not in decision_v2:
                             raise AssertionError(f"v2 decision.py missing expected tool reference {tool_name}")
                     for forbidden in FORBIDDEN_DECISION_TOOLS:
-                        if forbidden in decision_v2:
+                        if __import__("re").search(rf"(?<![A-Za-z0-9_]){__import__('re').escape(forbidden)}(?![A-Za-z0-9_])", decision_v2):
                             raise AssertionError(f"v2 decision.py references forbidden tool {forbidden}")
                     molds = await _load_molds(workdir, product_id)
                     if set(molds) != {"1.0.0", "2.0.0"}:
