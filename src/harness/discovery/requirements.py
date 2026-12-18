@@ -16,8 +16,11 @@ from .coverage import (
     CATEGORIES,
     CATEGORY_LABELS,
     Stakeholder,
+    is_generic_nonanswer_sentence,
+    is_generic_reply,
     is_redirect_sentence,
     is_refusal,
+    is_role_introduction,
     route_category,
 )
 
@@ -744,7 +747,12 @@ _MEANINGFUL_CUE_RE = re.compile(
     r"exactly|inclusive|exclusive|returns?|returned|requests?|requested|"
     r"orders?|cancel(?:s|led|lation)?|books?|booked|bookings?|pays?|paid|"
     r"buys?|bought|sells?|sold|ships?|shipped|receives?|submits?|submitted|"
-    r"closed|open|holiday|available|policy|rules?|customers?|payments?)\b"
+    r"closed|open|holiday|available|policy|rules?|customers?|payments?|"
+    r"merge[sd]?|merging|act|acts|acting|once|only|first|second|tickets?|"
+    r"boxes?|meals?|allergens?|spoil(?:ed|s)?|missing|subscriptions?|"
+    r"address(?:es)?|pause[sd]?|skip(?:s|ped)?|swap(?:s|ped)?|status(?:es)?|"
+    r"cutoffs?|reports?|filed?|files?|escalates?|escalated|assigned?|sets?|"
+    r"marks?|updated?|updates?|changes?|changed|keep|keeps|kept)\b"
     r"|[$€£%]|\b\d+\b",
     re.IGNORECASE,
 )
@@ -759,6 +767,12 @@ def _is_filler_sentence(sentence: str) -> bool:
     if not plain:
         return True
     if is_redirect_sentence(sentence):
+        return True
+    if is_role_introduction(sentence):
+        return True
+    if is_generic_nonanswer_sentence(sentence):
+        return True
+    if is_generic_reply(sentence):
         return True
     return bool(_FILLER_SENTENCE_RE.match(plain))
 

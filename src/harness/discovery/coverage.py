@@ -450,6 +450,220 @@ def _normalize_refusal_sentence(sentence: str) -> str:
     return text.strip()
 
 
+_ROLE_INTRO_PERSON_RE = re.compile(
+    r"\b(?:i\s+(?:run|lead|manage|handle|look\s+after|plan|set\s+up|oversee|"
+    r"coordinate|cover|own|work(?:\s+(?:in|on|with))?|am|'m|help\s+(?:run|manage|"
+    r"look\s+after))|i'm|my\s+(?:role|team|area|job)|we\s+(?:run|look\s+after|"
+    r"manage|handle|are\s+responsible\s+for))\b",
+    re.IGNORECASE,
+)
+
+_ROLE_TITLE_WORDS = frozenset(
+    {
+        "customer", "customers", "care", "lead", "team", "kitchen", "operations",
+        "operation", "accounts", "account", "manager", "management", "office",
+        "finance", "financial", "billing", "support", "service", "services",
+        "packing", "fulfilment", "fulfillment", "warehouse", "head", "of",
+        "director", "coordinator", "specialist", "agent", "analyst", "clerk",
+        "supervisor", "officer", "delivery", "orders", "order", "payments",
+        "payment", "success", "experience", "cx", "small", "business", "key",
+        "for", "the", "a", "an", "and", "in", "at", "box", "boxes", "desk",
+        "helpdesk", "help", "food", "menu", "meals", "meal", "quality",
+    }
+)
+
+_POLICY_OPERATIVE_RE = re.compile(
+    r"\b(?:must|should|shall|always|never|only|unless|except|when|if|"
+    r"requires?|needs?|approved?|approval|within|before|after|exactly|"
+    r"at\s+least|more\s+than|less\s+than|above|below|merg\w*|close[sd]?|"
+    r"escalat\w*|apply|applies|applied|charg(?:e|es|ed|ing)|deduct\w*|"
+    r"refund\w*|credit\w*|cap(?:s|ped)?|round\w*|issu(?:e|es|ed)|"
+    r"send[s]?|sent|set\s+(?:the\s+)?status|mark\w*|cancel\w*|"
+    r"updat\w*|file[sd]?|go(?:es)?\s+to|waiv\w*|"
+    r"bill\w*|paid|pays?|receives?|get[s]?|stays?|remains?|kept|retain\w*|"
+    r"convert\w*|split\w*|refuse[sd]?|reject\w*|denie[sd]?|upon|per)\b|"
+    r"[$€£]|\d|%",
+    re.IGNORECASE,
+)
+
+_GENERIC_AIM_RE = re.compile(
+    r"\b(?:we\s+(?:always\s+|just\s+|really\s+)?(?:want|aim|try|strive|"
+    r"believe|value|care)|our\s+(?:goal|mission|priority|job|team)\s+(?:is|are|"
+    r"handles|serves|helps|processes|wants|aims)|everything\s+should|"
+    r"all\s+customers\s+should|every\s+customer\s+should|everyone\s+should|"
+    r"we\s+always\s+(?:try|do)|do\s+our\s+best|as\s+soon\s+as\s+possible|"
+    r"great\s+service|best\s+service|world[- ]class\s+service|"
+    r"top[- ]notch\s+service)\b",
+    re.IGNORECASE,
+)
+
+_CONCRETE_DETAIL_RE = re.compile(
+    r"\b(?:at\s+least|at\s+most|more\s+than|less\s+than|within|zero|"
+    r"percent|policy\s+breach(?:es)?|approval|refund|credit|fee|fees|cap|"
+    r"deduct\w*|escalat\w*|duplicate|merge|cutoff|schedule|reminder|"
+    r"threshold|limit|dollar|dollars|cent|cents)\b|"
+    r"[$€£]|\d|%",
+    re.IGNORECASE,
+)
+
+_CHATTER_SENTENCE_RE = re.compile(
+    r"^(?:hi|hello|hey|hiya|thanks|thank\s+you|cheers|sure|ok|okay|great|"
+    r"got\s+it|understood|of\s+course|no\s+problem|you're\s+welcome|"
+    r"happy\s+to\s+help|glad\s+to\s+help|sounds\s+good|good\s+day|"
+    r"let\s+me\s+know|hope\s+this\s+helps|hope\s+that\s+helps|"
+    r"does\s+that\s+help|any\s+questions|please\s+let\s+me\s+know|"
+    r"feel\s+free\s+to\s+ask|hello\s+there|hi\s+there)(?:\s+"
+    r"(?:hi|hello|thanks|thank\s+you|sure|ok|okay|great|so\s+much|again|"
+    r"for\s+asking|for\s+your\s+help))?$",
+    re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;\n]+")
+
+
+def _answer_clauses(text: str) -> list[str]:
+    return [chunk.strip() for chunk in _CLAUSE_SPLIT_RE.split(str(text or "")) if chunk.strip()]
+
+
+def _strip_clause_punct(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9' ]+", " ", _normalize_text(text))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _clause_is_role_intro(clause: str) -> bool:
+    cleaned = _strip_clause_punct(clause)
+    if not cleaned:
+        return False
+    person_match = _ROLE_INTRO_PERSON_RE.search(cleaned)
+    if person_match:
+        remainder = cleaned[:person_match.start()] + " " + cleaned[person_match.end():]
+        return not _POLICY_OPERATIVE_RE.search(remainder)
+    words = cleaned.split()
+    if 1 <= len(words) <= 9 and all(word in _ROLE_TITLE_WORDS for word in words):
+        if any(
+            word in {
+                "operations", "operation", "care", "support", "accounts",
+                "kitchen", "finance", "billing", "packing", "manager", "lead",
+                "team", "office", "service", "services", "coordinator",
+                "specialist", "director", "agent", "clerk", "supervisor",
+                "officer",
+            }
+            for word in words
+        ):
+            return True
+    return False
+
+
+def is_role_introduction(sentence: str) -> bool:
+    if not isinstance(sentence, str) or not sentence.strip():
+        return False
+    clauses = [clause for clause in _answer_clauses(sentence) if _strip_clause_punct(clause)]
+    if not clauses:
+        return False
+    has_role_clause = False
+    for index, clause in enumerate(clauses):
+        if _clause_is_role_intro(clause):
+            has_role_clause = True
+            continue
+        cleaned = _strip_clause_punct(clause)
+        if (
+            has_role_clause
+            and index > 0
+            and len(cleaned.split()) <= 9
+            and not _POLICY_OPERATIVE_RE.search(cleaned)
+        ):
+            continue
+        return False
+    return has_role_clause
+
+
+def is_generic_nonanswer_sentence(sentence: str) -> bool:
+    if not isinstance(sentence, str) or not sentence.strip():
+        return True
+    cleaned = _strip_clause_punct(sentence)
+    if not cleaned:
+        return True
+    if _CHATTER_SENTENCE_RE.fullmatch(cleaned):
+        return True
+    if _GENERIC_AIM_RE.search(cleaned) and not _CONCRETE_DETAIL_RE.search(cleaned):
+        return True
+    return False
+
+
+def is_generic_reply(answer: str | None) -> bool:
+    if answer is None or not isinstance(answer, str) or not answer.strip():
+        return True
+    if not substantive_sentences(answer):
+        return True
+    clauses = [clause for clause in _answer_clauses(answer) if _strip_clause_punct(clause)]
+    return bool(clauses) and all(
+        is_generic_nonanswer_sentence(clause)
+        or is_role_introduction(clause)
+        or _clause_is_refusal(clause)
+        or _clause_is_redirect(clause)
+        for clause in clauses
+    )
+
+
+def _clause_is_refusal(clause: str) -> bool:
+    normalized = _normalize_refusal_sentence(clause)
+    if not normalized:
+        return True
+    return any(pattern.fullmatch(normalized) for pattern in _REFUSAL_SENTENCE_PATTERNS)
+
+
+def _clause_is_redirect(clause: str) -> bool:
+    normalized = _normalize_refusal_sentence(clause)
+    if not normalized:
+        return False
+    return any(
+        pattern.fullmatch(normalized) for pattern in _REDIRECT_SENTENCE_PATTERNS
+    )
+
+
+def non_substantive_reason(answer: str | None) -> str | None:
+    if answer is None or not isinstance(answer, str) or not answer.strip():
+        return "empty"
+    clauses = [clause for clause in _answer_clauses(answer) if _strip_clause_punct(clause)]
+    if not clauses:
+        return "empty"
+    if substantive_sentences(answer):
+        return None
+    if is_role_introduction(answer):
+        return "role_introduction"
+    if any(_clause_is_refusal(clause) for clause in clauses):
+        return "refusal"
+    if any(_clause_is_redirect(clause) for clause in clauses):
+        return "deflection"
+    if all(is_generic_nonanswer_sentence(clause) for clause in clauses):
+        return "generic_reply"
+    return "generic_reply"
+
+
+def substantive_sentences(answer: str | None) -> list[str]:
+    if answer is None or not isinstance(answer, str) or not answer.strip():
+        return []
+    clauses = [clause for clause in _answer_clauses(answer) if _strip_clause_punct(clause)]
+    kept: list[str] = []
+    skip_role_sentence = False
+    for clause in clauses:
+        if _clause_is_refusal(clause) or _clause_is_redirect(clause):
+            skip_role_sentence = False
+            continue
+        if is_generic_nonanswer_sentence(clause):
+            skip_role_sentence = False
+            continue
+        if _clause_is_role_intro(clause):
+            skip_role_sentence = True
+            continue
+        cleaned = _strip_clause_punct(clause)
+        if skip_role_sentence and len(cleaned.split()) <= 9 and not _POLICY_OPERATIVE_RE.search(cleaned):
+            continue
+        skip_role_sentence = False
+        kept.append(clause.strip())
+    return kept
+
+
 def is_redirect_sentence(sentence: str) -> bool:
     """Return True for a single redirect/non-answer sentence ('Ask me about...')."""
     if not isinstance(sentence, str):
@@ -469,20 +683,7 @@ def is_refusal(answer: str | None) -> bool:
     text = _normalize_text(answer).strip()
     if not text:
         return True
-    sentences: list[str] = []
-    for raw_sentence in re.split(r"[.!?;\n]+", text):
-        sentence = _normalize_refusal_sentence(raw_sentence)
-        if not sentence:
-            continue
-        if any(pattern.fullmatch(sentence) for pattern in _REFUSAL_SENTENCE_PATTERNS):
-            return True
-        sentences.append(sentence)
-    if sentences and all(
-        any(pattern.fullmatch(sentence) for pattern in _REDIRECT_SENTENCE_PATTERNS)
-        for sentence in sentences
-    ):
-        return True
-    return False
+    return not substantive_sentences(text)
 
 
 def _derive_keywords(category: str) -> tuple[str, ...]:
@@ -500,9 +701,10 @@ def classify_answer(category: str, answer: str | None) -> str:
     """
     if not isinstance(answer, str) or not answer.strip():
         return "unanswered"
-    if is_refusal(answer):
+    sentences = substantive_sentences(answer)
+    if not sentences:
         return "unanswered"
-    text = _normalize_text(answer).strip()
+    text = _normalize_text(" ".join(sentences)).strip()
     if not text:
         return "unanswered"
 
@@ -725,13 +927,84 @@ _ROUTING_TERM_WEIGHTS: dict[tuple[str, str], int] = {
 }
 
 
+_CAPABILITY_ROUTE_WEIGHTS: dict[str, dict[str, int]] = {
+    "inputs": {"customer_care": 4, "kitchen_ops": 2},
+    "eligibility": {"kitchen_ops": 3, "customer_care": 2},
+    "exceptions": {"office_accounts": 8, "accounts": 2},
+    "boundaries": {"kitchen_ops": 5},
+    "financial_rules": {"accounts": 8, "office_accounts": 2},
+    "approvals": {"accounts": 6, "office_accounts": 3},
+    "escalation": {"customer_care": 5, "office_accounts": 2},
+    "integrations": {"accounts": 1, "customer_care": 1},
+    "failures": {"customer_care": 1, "accounts": 1},
+    "duplicate_events": {"customer_care": 6},
+    "scheduled_work": {"kitchen_ops": 6},
+    "communications": {"customer_care": 6},
+    "changes": {"kitchen_ops": 3, "customer_care": 2, "office_accounts": 1},
+}
+
+
+def _capability_text(stakeholder: Stakeholder) -> str:
+    parts = [stakeholder.role, stakeholder.name, stakeholder.person_id]
+    text = " ".join(str(part or "") for part in parts)
+    text = _normalize_text(text)
+    return " ".join(re.sub(r"[-/_]+", " ", text).split())
+
+
+def stakeholder_capabilities(stakeholder: Stakeholder) -> tuple[str, ...]:
+    text = _capability_text(stakeholder)
+    role_text = _normalize_text(str(stakeholder.role or "")).replace("-", " ")
+    role_text = " ".join(re.sub(r"[^a-z0-9 ]+", " ", role_text).split())
+    if not text:
+        return ()
+    capabilities: list[str] = []
+    office = bool(
+        re.search(r"\boffice\b", text)
+        or re.search(
+            r"\baccount\s+(?:manager|management|lead|executive|director)\b|"
+            r"\bkey\s+account\b|\bsmall[- ]office\b",
+            text,
+        )
+    )
+    if office:
+        capabilities.append("office_accounts")
+    customer_care = bool(
+        re.search(
+            r"\b(?:customer\s+(?:care|service|operations|success|support)|"
+            r"care\s+lead|care\s+team|support|help\s*desk|contact\s+center|"
+            r"client\s+services|cx)\b",
+            text,
+        )
+    )
+    if customer_care:
+        capabilities.append("customer_care")
+    kitchen_terms = bool(
+        re.search(
+            r"\b(?:kitchen|packing|pack|fulfilment|fulfillment|warehouse|"
+            r"production|menu|meal|meals|food|commissary|logistics|operations|"
+            r"operation|delivery\s+day|delivery\s+days)\b",
+            text,
+        )
+    )
+    if kitchen_terms and not re.search(
+        r"\b(?:customer\s+operations|customer\s+care|office|accounts?)\b",
+        text,
+    ):
+        capabilities.append("kitchen_ops")
+    finance_text = role_text or text
+    if re.search(
+        r"\b(?:finance|financial|billing|accounting|accounts|payments?|"
+        r"treasury|controller|revenue)\b",
+        finance_text,
+    ) and "office_accounts" not in capabilities:
+        capabilities.append("accounts")
+    return tuple(capabilities)
+
+
 def _route_score(category: str, stakeholder: Stakeholder) -> int:
     concepts = _ROUTING_CONCEPTS.get(category)
     if concepts is None:
         concepts = tuple(w for w in re.split(r"[^a-z0-9]+", category.lower()) if w)
-    # Real Sim Hours roles are hyphenated (e.g. "head-of-customer-operations")
-    # and display names include the role after a separator; treat hyphens as
-    # word separators so multi-word concepts match too.
     ask = _normalize_text(stakeholder.ask_about).replace("-", " ")
     role = _normalize_text(stakeholder.role).replace("-", " ")
     name = _normalize_text(stakeholder.name).replace("-", " ")
@@ -745,6 +1018,10 @@ def _route_score(category: str, stakeholder: Stakeholder) -> int:
             score += 2
         if name and _keyword_matches(name, t):
             score += 1
+    if not ask.strip():
+        weights = _CAPABILITY_ROUTE_WEIGHTS.get(category, {})
+        for capability in stakeholder_capabilities(stakeholder):
+            score += weights.get(capability, 0)
     return score
 
 
@@ -1094,6 +1371,7 @@ class PlannedQuestion:
     person_id: str
     question: str
     topic: str | None = None
+    basis: str | None = None
 
 
 _GENERAL_QUESTIONS: dict[str, str] = {
@@ -1592,6 +1870,245 @@ _ROLE_QUESTION_BANK: dict[str, tuple[tuple[str, str], ...]] = {
     ),
 }
 
+_DOMAIN_ROLE_QUESTION_BANK: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "customer_care": (
+        (
+            "duplicate_box_tickets",
+            "duplicate_events",
+            "When customers complain twice about the same box (a duplicate box "
+            "complaint), how should duplicate tickets be identified, merged into the "
+            "first ticket, and acted on only once?",
+        ),
+        (
+            "ticket_state",
+            "inputs",
+            "What ticket status or state (open, pending, solved, or closed) should "
+            "customer care set after a request is answered, merged, or escalated, and when?",
+        ),
+        (
+            "customer_replies",
+            "communications",
+            "What should customer care replies say, how should they be signed, and when "
+            "should a reply be sent or withheld on a merged ticket?",
+        ),
+        (
+            "customer_escalation",
+            "escalation",
+            "Which customer care complaints or cases (for example repeated duplicate "
+            "complaints, missing or spoiled boxes, or exceptions) require escalation to "
+            "a person, and who receives them?",
+        ),
+        (
+            "skip_pause_cancel",
+            "eligibility",
+            "When a customer asks to skip or pause a subscription (including the week or "
+            "until_week) or cancel it (cancellation), what eligibility, timing, and "
+            "approval rules apply?",
+        ),
+        (
+            "address_change",
+            "inputs",
+            "When a customer asks to change a delivery address, when is the change allowed "
+            "or refused, and what happens if the box is already packed?",
+        ),
+    ),
+    "kitchen_ops": (
+        (
+            "cutoff_timezone_boundary",
+            "boundaries",
+            "What are the packing cutoff local day, time, and timezone (time zone) for "
+            "each delivery day, and is an order exactly at the cutoff boundary included "
+            "or too late?",
+        ),
+        (
+            "meal_swaps",
+            "inputs",
+            "When a customer swaps a meal in an upcoming subscription box, what deadline, "
+            "allowed meal choices, and approval rules apply?",
+        ),
+        (
+            "allergens",
+            "exceptions",
+            "How should meal swaps handle allergens, and what must the kitchen do when a "
+            "meal or subscription has an allergen conflict?",
+        ),
+        (
+            "packing_report",
+            "scheduled_work",
+            "What should the weekly kitchen packing report contain, which week does it "
+            "cover, who files it, and what happens if it is late or corrected?",
+        ),
+        (
+            "kitchen_schedule",
+            "scheduled_work",
+            "Which delivery days and kitchen packing schedules run each week, and what "
+            "should happen if a scheduled run is missed or duplicated?",
+        ),
+        (
+            "already_packed_effects",
+            "changes",
+            "If a skip, pause, cancellation, meal swap, or address change arrives after the "
+            "cutoff when a box is already packed, what should the kitchen do?",
+        ),
+    ),
+    "accounts": (
+        (
+            "missing_vs_spoiled",
+            "financial_rules",
+            "For missing items versus spoiled or damaged items, what evidence, refund or "
+            "credit remedy, and amount should accounts apply to each?",
+        ),
+        (
+            "refund_vs_credit",
+            "financial_rules",
+            "When should accounts issue a refund to the original payment method versus "
+            "store credit, and which system records each?",
+        ),
+        (
+            "cents_rounding",
+            "financial_rules",
+            "Are refunds, credits, and order amounts calculated in integer cents (minor "
+            "units), and how should partial cents or rounding be handled?",
+        ),
+        (
+            "caps",
+            "financial_rules",
+            "What caps apply to refunds and credits (for example the amount paid or "
+            "remaining amount), and do refunds and credits share the same cap?",
+        ),
+        (
+            "account_approvals",
+            "approvals",
+            "Which refunds, credits, or account exceptions need approval, who approves "
+            "them, what exact amount threshold is inclusive or exclusive, and what happens "
+            "if an approval is rejected?",
+        ),
+    ),
+    "office_accounts": (
+        (
+            "office_exceptions",
+            "exceptions",
+            "Which office account customers, orders, or boxes (for example final-sale, "
+            "gift-card, missing, or spoiled items) are exceptions to the ordinary rules, "
+            "which rule takes precedence, and who confirms each exception?",
+        ),
+    ),
+}
+
+_POLICY_CAPABILITY_KEYWORDS: dict[str, re.Pattern[str]] = {
+    "customer_care": re.compile(
+        r"\b(?:ticket|duplicate|merge|reply|replies|support|escalat\w*|complain\w*|"
+        r"skip|pause|cancel\w*|address|help\s*desk)\b",
+        re.IGNORECASE,
+    ),
+    "kitchen_ops": re.compile(
+        r"\b(?:kitchen|packing|cutoff|cut-off|allergen\w*|meal\w*|swap\w*|"
+        r"delivery\s+day|schedule|menu|food)\b",
+        re.IGNORECASE,
+    ),
+    "accounts": re.compile(
+        r"\b(?:refund\w*|credit\w*|payment\w*|missing|spoiled|damaged|cent\w*|"
+        r"cap\w*|fee\w*|charge\w*|invoice\w*|billing|approval\w*|price\w*)\b",
+        re.IGNORECASE,
+    ),
+    "office_accounts": re.compile(
+        r"\b(?:exception\w*|override\w*|precedence|office\s+account\w*|"
+        r"final[- ]sale|gift[- ]card|gift\w*)\b",
+        re.IGNORECASE,
+    ),
+}
+
+
+def _stakeholder_for_capability(
+    capability: str, stakeholders: list[Stakeholder]
+) -> Stakeholder | None:
+    for stakeholder in stakeholders:
+        if capability in stakeholder_capabilities(stakeholder):
+            return stakeholder
+    return None
+
+
+def _policy_page_fields(page: dict[str, Any]) -> tuple[str, str, str, bool]:
+    page_id = str(
+        page.get("page_id")
+        or page.get("id")
+        or page.get("key")
+        or page.get("slug")
+        or ""
+    ).strip()
+    title = str(
+        page.get("title") or page.get("name") or page_id or "policy page"
+    ).strip()
+    updated = str(
+        page.get("last_updated")
+        or page.get("lastUpdated")
+        or page.get("updated_at")
+        or page.get("updatedAt")
+        or page.get("updated")
+        or page.get("date")
+        or ""
+    ).strip()
+    stale = bool(page.get("stale") or page.get("outdated"))
+    return page_id, title, updated, stale
+
+
+def _policy_question(
+    page: dict[str, Any], today_text: str | None = None
+) -> tuple[str, str, str]:
+    page_id, title, updated, stale = _policy_page_fields(page)
+    title_short = title[:120].strip()
+    id_short = page_id[:60].strip()
+    label = f"'{title_short}'"
+    if id_short and id_short != title_short:
+        label += f" (page id {id_short})"
+    if updated:
+        prefix = f"The public policy page {label} was last updated {updated[:60]}."
+    else:
+        prefix = f"The public policy page {label} has no recorded last-updated date."
+    if stale:
+        prefix += (
+            f" It may be out of date compared with the current virtual date"
+            + (f" ({today_text[:40]})" if today_text else "")
+            + "."
+        )
+    elif today_text:
+        prefix += f" Today is {today_text[:40]}."
+    question = (
+        prefix
+        + " Is the page still current, and which exceptions or overrides should people "
+        + "confirm for the software?"
+    )
+    if len(question) > 500:
+        question = question[:500]
+    haystack = f"{title} {page.get('text') or page.get('summary') or ''}"
+    capability = None
+    best_score = 0
+    for name, pattern in _POLICY_CAPABILITY_KEYWORDS.items():
+        score = len(pattern.findall(haystack))
+        if score > best_score:
+            best_score = score
+            capability = name
+    category = _topic_category(title) or {
+        "customer_care": "communications",
+        "kitchen_ops": "boundaries",
+        "accounts": "financial_rules",
+        "office_accounts": "exceptions",
+    }.get(capability or "", "exceptions")
+    return question, capability or "", category
+
+
+def uses_domain_role_plan(
+    stakeholders: list[Stakeholder], *, context_text: str | None = None
+) -> bool:
+    if not stakeholders:
+        return False
+    if uses_targeted_plan(stakeholders, context_text=context_text):
+        return False
+    if any(_extract_topics(s.ask_about) or _suggested_questions(s) for s in stakeholders):
+        return False
+    return any(stakeholder_capabilities(stakeholder) for stakeholder in stakeholders)
+
+
 def _normalize_role_text(value: str) -> str:
     text = _normalize_text(str(value or ""))
     text = re.sub(r"[-/_]+", " ", text)
@@ -1825,10 +2342,33 @@ def plan_initial_questions(
     *,
     already_asked: set[tuple[str, str]] | None = None,
     context_text: str | None = None,
+    request_text: str | None = None,
+    tools: Iterable[dict[str, Any]] | None = None,
+    policy_pages: list[dict[str, Any]] | None = None,
+    virtual_now: str | None = None,
 ) -> list[PlannedQuestion]:
     """Plan deterministic initial discovery questions without mutating the budget."""
     if not stakeholders:
         return []
+    tool_names = sorted(
+        {
+            str(tool.get("name") or "")
+            for tool in (tools or [])
+            if isinstance(tool, dict) and tool.get("name")
+        }
+    )
+    request_terms = sorted(
+        {
+            word
+            for word in re.findall(r"[a-z]{4,}", _normalize_text(str(request_text or "")))
+            if word
+            not in {
+                "they", "them", "their", "with", "that", "this", "from", "have",
+                "what", "when", "where", "which", "would", "could", "should",
+                "about", "there", "these", "those", "your", "ours", "will",
+            }
+        }
+    )[:12]
 
     seen = _already_asked_set(already_asked)
     seen_topics: set[tuple[str, str]] = set()
@@ -1858,6 +2398,7 @@ def plan_initial_questions(
         topic: str | None,
         *,
         dedupe_topic: bool = True,
+        basis: str | None = None,
     ) -> None:
         question_text = str(question or "")
         if len(question_text) > 500:
@@ -1882,12 +2423,42 @@ def plan_initial_questions(
                 person_id=stakeholder.person_id,
                 question=question_text,
                 topic=topic,
+                basis=basis,
             )
         )
         planned_by_stage[stage] = planned_by_stage.get(stage, 0) + 1
         seen.add(key)
         if topic_key is not None:
             seen_topics.add(topic_key)
+
+    def add_policy_pages() -> None:
+        for page in policy_pages or []:
+            if not isinstance(page, dict):
+                continue
+            page_id, _title, updated, stale = _policy_page_fields(page)
+            question, capability, category = _policy_question(page, virtual_now)
+            target = (
+                _stakeholder_for_capability(capability, stakeholders)
+                if capability
+                else None
+            )
+            if target is None:
+                target = route_category(category, stakeholders)
+            if target is None:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", _normalize_text(page_id or "page")).strip("_")
+            add(
+                category,
+                "role_specific",
+                target,
+                question,
+                f"policy_{slug or 'page'}",
+                dedupe_topic=False,
+                basis=(
+                    f"policy_page:{page_id or 'unknown'};last_updated:"
+                    f"{updated or 'missing'};stale:{str(stale).lower()}"
+                ),
+            )
 
     if targeted_mode:
         # Targeted plan: suggested questions verbatim first (in order) for all
@@ -1908,7 +2479,15 @@ def plan_initial_questions(
             if group is None:
                 continue
             for topic, question in _ROLE_QUESTION_BANK.get(group, ()):
-                add(None, "role_specific", stakeholder, question, topic)
+                add(
+                    None,
+                    "role_specific",
+                    stakeholder,
+                    question,
+                    topic,
+                    basis=f"role_bank:{group};topic:{topic}",
+                )
+        add_policy_pages()
         return generated
 
     topics_by_person: dict[str, list[str]] = {
@@ -1918,6 +2497,78 @@ def plan_initial_questions(
     focused_generic = any(topics_by_person.values()) or any(
         _suggested_questions(stakeholder) for stakeholder in stakeholders
     )
+    if not focused_generic and uses_domain_role_plan(
+        stakeholders, context_text=context_text
+    ):
+        context_basis = (
+            f"request_terms:{','.join(request_terms) or 'none'};"
+            f"tools:{','.join(tool_names) or 'none'}"
+        )
+        capability_order = (
+            "customer_care",
+            "kitchen_ops",
+            "accounts",
+            "office_accounts",
+        )
+        for capability in capability_order:
+            target = _stakeholder_for_capability(capability, stakeholders)
+            if target is None:
+                continue
+            for topic, category, question in _DOMAIN_ROLE_QUESTION_BANK.get(
+                capability, ()
+            ):
+                add(
+                    category,
+                    "role_specific",
+                    target,
+                    question,
+                    topic,
+                    dedupe_topic=False,
+                    basis=f"role_capability:{capability};{context_basis}",
+                )
+        add_policy_pages()
+        for category in _GENERAL_CATEGORY_ORDER:
+            stakeholder = route_category(category, stakeholders)
+            if stakeholder is None:
+                continue
+            add(
+                category,
+                "general",
+                stakeholder,
+                _GENERAL_QUESTIONS[category],
+                category,
+                dedupe_topic=False,
+                basis=f"general_category:{category};{context_basis}",
+            )
+        for category in ("exceptions", "boundaries"):
+            stakeholder = route_category(category, stakeholders)
+            if stakeholder is None:
+                continue
+            for question in _STAGE_QUESTIONS["exceptions_boundaries"][category]:
+                add(
+                    category,
+                    "exceptions_boundaries",
+                    stakeholder,
+                    question,
+                    category,
+                    dedupe_topic=False,
+                    basis=f"stage:exceptions_boundaries;category:{category}",
+                )
+        for category in ("integrations", "failures", "duplicate_events", "scheduled_work"):
+            stakeholder = route_category(category, stakeholders)
+            if stakeholder is None:
+                continue
+            for question in _STAGE_QUESTIONS["integrations_failures"][category]:
+                add(
+                    category,
+                    "integrations_failures",
+                    stakeholder,
+                    question,
+                    category,
+                    dedupe_topic=False,
+                    basis=f"stage:integrations_failures;category:{category}",
+                )
+        return generated
     if focused_generic:
         for stakeholder in stakeholders:
             for index, suggested in enumerate(_suggested_questions(stakeholder)):
@@ -2004,7 +2655,9 @@ def plan_initial_questions(
                 question,
                 category,
                 dedupe_topic=False,
+                basis=f"focused_topic;category:{category}",
             )
+        add_policy_pages()
         return generated
 
     # Legacy generic plan (unmatched roles / generic scenario fixtures).
@@ -2079,7 +2732,7 @@ def plan_initial_questions(
                 category,
                 dedupe_topic=False,
             )
-
+    add_policy_pages()
     return generated
 
 
@@ -2147,4 +2800,148 @@ def plan_followup_questions(
         planned += 1
         seen.add(key)
 
+    return generated
+
+
+_DOMAIN_FOLLOWUP_QUESTIONS: dict[str, str] = {
+    "business_objectives": (
+        "Please clarify measurable success outcomes, targets, and the policy "
+        "breach or resolution goals for this service."
+    ),
+    "inputs": (
+        "Please clarify the request inputs, ticket status changes, delivery "
+        "address changes, and how each should be handled."
+    ),
+    "eligibility": (
+        "Please clarify eligibility for skip, pause, cancellation, subscription "
+        "meal swaps, address changes, and allergen handling."
+    ),
+    "exceptions": (
+        "Please clarify which office account or customer cases are exceptions, "
+        "which rule takes precedence, and who confirms each exception."
+    ),
+    "boundaries": (
+        "Please clarify the exact packing cutoff time, time zone, boundary "
+        "inclusivity, and effects on boxes already packed."
+    ),
+    "financial_rules": (
+        "Please clarify missing versus spoiled item remedies, refunds versus "
+        "store credit, integer cents rounding, and the exact caps."
+    ),
+    "approvals": (
+        "Please clarify which refunds, credits, or exceptions need approval, "
+        "the exact approval threshold, who approves, and rejected handling."
+    ),
+    "escalation": (
+        "Please clarify which customer care complaints or exceptions escalate "
+        "to a person and who receives the escalation."
+    ),
+    "integrations": (
+        "Please clarify which systems are authoritative for tickets, orders, "
+        "subscriptions, payments, kitchen cutoffs, and approvals."
+    ),
+    "failures": (
+        "Please clarify how the software should handle service failures, "
+        "timeouts, retries, and unavailable systems."
+    ),
+    "duplicate_events": (
+        "Please clarify how duplicate boxes and duplicate tickets are merged "
+        "into the first ticket and acted on only once."
+    ),
+    "scheduled_work": (
+        "Please clarify the kitchen delivery schedule, packing report week, "
+        "scheduled runs, and missed or duplicated runs."
+    ),
+    "communications": (
+        "Please clarify customer care reply wording, signing, ticket statuses, "
+        "and what customers are told after each decision."
+    ),
+    "changes": (
+        "Please clarify how policy changes affect already packed boxes, open "
+        "tickets, and in-flight subscription changes."
+    ),
+}
+
+
+def plan_domain_followup_questions(
+    missing_categories: list[str],
+    stakeholders: list[Stakeholder],
+    budget: QuestionBudget,
+    *,
+    already_asked: set[tuple[str, str]] | None = None,
+    primary_people: dict[str, str] | None = None,
+    request_text: str | None = None,
+    tools: Iterable[dict[str, Any]] | None = None,
+    policy_pages: list[dict[str, Any]] | None = None,
+) -> list[PlannedQuestion]:
+    if not stakeholders:
+        return []
+    stage = "contradictions_followups"
+    seen = _already_asked_set(already_asked)
+    generated: list[PlannedQuestion] = []
+    processed: set[str] = set()
+    planned = 0
+    tool_terms = sorted(
+        {
+            str(tool.get("name"))
+            for tool in (tools or [])
+            if isinstance(tool, dict) and tool.get("name")
+        }
+    )[:6]
+    for category in missing_categories:
+        if category in processed:
+            continue
+        processed.add(category)
+        stage_limit = budget.allocations.get(stage)
+        if stage_limit is not None and budget.used_by_stage.get(stage, 0) + planned >= stage_limit:
+            break
+        if budget.used + planned >= budget.max_total:
+            break
+        preferred = {
+            "exceptions": "office_accounts",
+            "boundaries": "kitchen_ops",
+            "scheduled_work": "kitchen_ops",
+            "financial_rules": "accounts",
+            "approvals": "accounts",
+            "duplicate_events": "customer_care",
+            "communications": "customer_care",
+            "escalation": "customer_care",
+            "inputs": "customer_care",
+            "eligibility": "customer_care",
+            "changes": "kitchen_ops",
+        }.get(category)
+        target = (
+            _stakeholder_for_capability(preferred, stakeholders)
+            if preferred
+            else None
+        )
+        if target is None:
+            target = route_category(category, stakeholders)
+        if target is None:
+            continue
+        question = _DOMAIN_FOLLOWUP_QUESTIONS.get(category)
+        if question is None:
+            label = CATEGORY_LABELS.get(category, category.replace("_", " "))
+            question = (
+                f"Please clarify the {label.lower()} requirements and what the "
+                "software should do in this area."
+            )
+        key = (target.person_id, _normalize_question(question))
+        if key in seen:
+            continue
+        basis = f"missing_decision:{category};tools:{','.join(tool_terms) or 'none'}"
+        if policy_pages:
+            basis += f";policy_pages:{len(policy_pages)}"
+        generated.append(
+            PlannedQuestion(
+                category=category,
+                stage=stage,
+                person_id=target.person_id,
+                question=question,
+                topic=category,
+                basis=basis,
+            )
+        )
+        planned += 1
+        seen.add(key)
     return generated
