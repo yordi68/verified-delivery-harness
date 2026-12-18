@@ -2376,7 +2376,10 @@ def _generate_multi_intent_probes(
                 "merge" in primary_tool.lower()
                 or re.search(r"\b(?:duplicate|duplicates|second ticket|merge)\b", statement, re.IGNORECASE)
             )
-            ticket_text = scenario_statement
+            if "swap" in primary_tool.lower():
+                ticket_text = "Please swap my meal to Probe Meal."
+            else:
+                ticket_text = scenario_statement
             days_ahead = days_threshold if days_threshold is not None else None
             tool_lower = primary_tool.lower()
             kind_lower = str(kind or "").lower()

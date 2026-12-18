@@ -3580,8 +3580,13 @@ def public_contract(
             "fact": (
                 "facts.approval is null or a runtime-shaped object {approval_id, decision, status, by, "
                 "subject, product_id, amount_cents?}. Runtime always includes product_id and includes "
-                "amount_cents when a pending plan provided one; do not require an `approved` boolean and "
-                "do not assume subject equals delivery.request_id."
+                "amount_cents when a pending plan provided one; do not require an `approved` boolean. "
+                "The runtime already verified the approval; when decision or status is approved, proceed "
+                "with the approved action instead of requesting approval again. approval.subject may be "
+                "an order_id, subscription_id, ticket_id, or request_id from the trusted facts, so never "
+                "reject an approved approval only because subject does not equal ticket_id; accept it when "
+                "subject matches any trusted identifier in the delivery payload or lookup results (or is "
+                "absent)."
             ),
             "requires_approval": (
                 "Set requires_approval true when approval is needed. Without an approved approval fact, "
@@ -3743,6 +3748,9 @@ def build_codegen_messages(
         "by the public contract, using only the supplied client mold and the public contract. "
         "facts.approval always includes product_id, includes amount_cents when the pending plan provided one, "
         "and facts.lookup_results contain actual world result fields rather than an echo of the delivery payload. "
+        "When facts.approval decision/status is approved, emit the approved action without requesting approval "
+        "again; do not compare approval.subject only to ticket_id because subject may be an order_id, "
+        "subscription_id, ticket_id, or request_id from trusted facts. "
         "Emit only client-tool actions that the discovered client rules explicitly require or permit for that "
         "delivery kind, using evaluate_contract.delivery_kind_action_policy as the per-kind allowed mutating "
         "tool list; if allowed_mutating_tools is empty for a delivery kind, return status handled or rejected "
