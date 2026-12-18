@@ -2209,6 +2209,38 @@ def _derive_action_validation_context(
     return {"tools": tool_profiles, "kinds": kinds}
 
 
+def _delivery_kind_action_policy(
+    mold: dict[str, Any] | None,
+    contract: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(mold, dict) or not mold:
+        return {}
+    context = _derive_action_validation_context(mold, contract)
+    tools = context.get("tools") if isinstance(context.get("tools"), dict) else {}
+    kinds = context.get("kinds") if isinstance(context.get("kinds"), dict) else {}
+    read_only = sorted(
+        str(tool_name)
+        for tool_name, profile in tools.items()
+        if isinstance(profile, dict) and not profile.get("mutating")
+    )
+    policy: dict[str, Any] = {}
+    for kind, kind_profile in kinds.items():
+        if not isinstance(kind_profile, dict):
+            continue
+        allowed: list[str] = []
+        for tool_name, profile in tools.items():
+            if not isinstance(profile, dict) or not profile.get("mutating"):
+                continue
+            if _action_allowed(str(tool_name), profile, kind_profile):
+                allowed.append(str(tool_name))
+        allowed_mutating = sorted(allowed)
+        policy[str(kind)] = {
+            "allowed_mutating_tools": allowed_mutating,
+            "allowed_tools": sorted([*allowed_mutating, *read_only]),
+        }
+    return policy
+
+
 def _action_subject(action: dict[str, Any]) -> dict[str, str]:
     arguments = action.get("arguments")
     if not isinstance(arguments, dict):
@@ -2375,7 +2407,11 @@ def _validate_plan_action_semantics(
             continue
         allowed = ", ".join(sorted(str(item) for item in kind_profile.get("allowed_intents") or set()))
         if not allowed:
-            allowed = "none"
+            raise ValueError(
+                f"decision module emits unauthorized or unrequested mutating action {tool} for kind "
+                f"{kind}; no mutating actions are permitted for this kind; return status handled or "
+                "rejected with actions=[]"
+            )
         raise ValueError(
             f"decision module emits unauthorized or unrequested mutating action {tool} for kind "
             f"{kind}; allowed action intents: {allowed}"
@@ -2450,6 +2486,36 @@ def _validate_sample_behavior(
             validate_plan_arguments(plan, contract)
             if not isinstance(plan, dict):
                 raise ValueError("decision module evaluate() must return an object")
+            plan_allowed = plan.get("allowed_tools")
+            plan_forbidden = plan.get("forbidden_tools")
+            forbidden_set = (
+                {str(item) for item in plan_forbidden}
+                if isinstance(plan_forbidden, list)
+                else set()
+            )
+            if isinstance(plan_allowed, list):
+                allowed_set = {str(item) for item in plan_allowed}
+                for step_field in ("lookup", "actions"):
+                    for step in plan.get(step_field) or []:
+                        if not isinstance(step, dict):
+                            continue
+                        step_tool = str(step.get("tool") or "").strip()
+                        if step_tool and step_tool not in allowed_set:
+                            raise ValueError(
+                                f"decision module plan {step_field} tool {step_tool} is not listed in "
+                                f"allowed_tools for kind {kind}; leave allowed_tools null or include all "
+                                "read-only lookup and action tools used in the plan"
+                            )
+            for step_field in ("lookup", "actions"):
+                for step in plan.get(step_field) or []:
+                    if not isinstance(step, dict):
+                        continue
+                    step_tool = str(step.get("tool") or "").strip()
+                    if step_tool and step_tool in forbidden_set:
+                        raise ValueError(
+                            f"decision module plan {step_field} tool {step_tool} is forbidden by the "
+                            f"same plan for kind {kind}"
+                        )
             _validate_plan_action_semantics(kind, plan, action_context)
             lookup_steps = plan.get("lookup")
             if not isinstance(lookup_steps, list) or not lookup_steps:
@@ -3115,6 +3181,10 @@ def public_contract(
             "mold has rules but service_contracts has no usable app-facing client tool with an input schema"
         )
     tool_names = list(specs.keys())
+    action_policy = _delivery_kind_action_policy(
+        mold_dict,
+        {"tool_schemas": specs, "client_tools": tool_names},
+    )
     evaluate_contract = {
         "signature": "evaluate(delivery, facts)",
         "input_delivery": ["request_id", "kind", "virtual_now", "payload"],
@@ -3157,11 +3227,18 @@ def public_contract(
             "After lookups finish, runtime validates policy and executes returned actions in listed order "
             "with stable idempotency keys."
         ),
+        "delivery_kind_action_policy": action_policy,
         "action_necessity": (
             "Emit only client-tool actions that the discovered client rules explicitly require or permit "
-            "for that delivery kind. Do not invent speculative confirmations, notifications, follow-ups, or "
-            "duplicate actions; omit unrequested companion actions unless a discovered rule requires or "
-            "explicitly permits them for that delivery kind."
+            "for that delivery kind. delivery_kind_action_policy maps each delivery kind to "
+            "allowed_mutating_tools and allowed_tools (including read-only lookup tools). If "
+            "allowed_mutating_tools is empty for a kind, return status handled or rejected with actions=[] "
+            "and no speculative lookup; never default another kind's handler onto it. Prefer allowed_tools "
+            "null in returned plans; if you set allowed_tools, include every lookup and action tool used by "
+            "that plan (delivery_kind_action_policy[kind].allowed_tools is the safe list). Do not invent "
+            "speculative confirmations, notifications, follow-ups, or duplicate actions; omit unrequested "
+            "companion actions unless a discovered rule requires or explicitly permits them for that "
+            "delivery kind."
         ),
         "action_compatibility": (
             "Never emit contradictory or incompatible actions on the same subject (for example "
@@ -3196,7 +3273,10 @@ def public_contract(
             "causes the runtime to fall back to the model loop."
         ),
         "amount_cents": "non-negative integer cents or null",
-        "allowed_tools": "null (all client tools allowed) or list of client tool names",
+        "allowed_tools": (
+            "null (all client tools allowed) or list of client tool names; if non-null it must include "
+            "every read-only lookup tool and every action tool used in that plan"
+        ),
         "forbidden_tools": "list of client tool names",
         "required_tools": "list of client tool names that must have succeeded",
         "approval": {
@@ -3277,7 +3357,12 @@ def build_codegen_messages(
         "facts.approval always includes product_id, includes amount_cents when the pending plan provided one, "
         "and facts.lookup_results contain actual world result fields rather than an echo of the delivery payload. "
         "Emit only client-tool actions that the discovered client rules explicitly require or permit for that "
-        "delivery kind; do not invent speculative confirmations, notifications, follow-ups, or duplicate actions. "
+        "delivery kind, using evaluate_contract.delivery_kind_action_policy as the per-kind allowed mutating "
+        "tool list; if allowed_mutating_tools is empty for a delivery kind, return status handled or rejected "
+        "with actions=[] and no lookup, and do not route another kind's action onto it. Prefer allowed_tools "
+        "null in returned plans; if you set allowed_tools, include every lookup and action tool used in the "
+        "plan (use delivery_kind_action_policy[kind].allowed_tools). Do not invent speculative "
+        "confirmations, notifications, follow-ups, or duplicate actions. "
         "Never emit contradictory or incompatible actions on the same subject (for example dispatch/create/book "
         "together with cancel/delete/void) unless the discovered rules explicitly require that sequence, and "
         "preserve legitimate companion actions that a rule explicitly requires. Respect discovered service "

@@ -1015,6 +1015,95 @@ def evaluate(delivery, facts):
     assert "ticket.requested" in message
 
 
+def test_public_contract_exposes_per_kind_policy_and_empty_kind_guidance():
+    mold = {
+        "product_id": "service-desk",
+        "version": "1.0.0",
+        "delivery_types": [
+            {"kind": "ticket.requested", "description": "Incoming ticket requested event"},
+            {"kind": "customer_request", "description": "Incoming customer request or message"},
+        ],
+        "rules": [
+            {
+                "id": "T1",
+                "name": "Handle once",
+                "category": "duplicate_events",
+                "statement": "Resolve each ticket exactly once using an idempotency_key.",
+            }
+        ],
+        "service_contracts": [
+            {
+                "name": "tickets_resolve",
+                "description": "Resolve a ticket once per idempotency_key.",
+                "input_schema": {},
+            },
+            {
+                "name": "notifications_send_followup",
+                "description": "Send a follow-up notification once per idempotency_key.",
+                "input_schema": {},
+            },
+        ],
+    }
+    contract = public_contract(["T1"], mold)
+    policy = contract["evaluate_contract"]["delivery_kind_action_policy"]
+    assert policy["ticket.requested"] == {
+        "allowed_mutating_tools": ["tickets_resolve"],
+        "allowed_tools": ["tickets_resolve"],
+    }
+    assert policy["customer_request"] == {
+        "allowed_mutating_tools": [],
+        "allowed_tools": [],
+    }
+    combined = "\n".join(
+        message["content"]
+        for message in build_codegen_messages(
+            mold=mold,
+            product_id="service-desk",
+            version="1.0.0",
+            rule_ids=["T1"],
+        )
+    )
+    assert '"delivery_kind_action_policy"' in combined
+    assert "allowed_mutating_tools" in combined
+    assert "actions=[]" in combined
+    source = """PRODUCT_ID = 'service-desk'
+VERSION = '1.0.0'
+RULE_IDS = ['T1']
+
+
+def evaluate(delivery, facts):
+    delivery = delivery if isinstance(delivery, dict) else {}
+    payload = delivery.get('payload') if isinstance(delivery.get('payload'), dict) else {}
+    request_id = str(delivery.get('request_id') or payload.get('request_id') or '').strip()
+    ticket_id = str(payload.get('ticket_id') or ('ticket-' + request_id))
+    return {
+        'status': 'handled',
+        'summary': 'Resolved',
+        'actions': [
+            {
+                'tool': 'tickets_resolve',
+                'arguments': {
+                    'ticket_id': ticket_id,
+                    'idempotency_key': 'resolve:' + request_id,
+                },
+            }
+        ],
+    }
+"""
+    with pytest.raises(ValueError) as excinfo:
+        validate_decision_source(
+            source,
+            product_id="service-desk",
+            version="1.0.0",
+            rule_ids=["T1"],
+            mold=mold,
+        )
+    message = str(excinfo.value)
+    assert "customer_request" in message
+    assert "no mutating actions are permitted for this kind" in message
+    assert "actions=[]" in message
+
+
 async def test_model_gateway_invalid_non_clinic_output_marks_ledger_invalid(
     db: Database, settings: Settings
 ):
