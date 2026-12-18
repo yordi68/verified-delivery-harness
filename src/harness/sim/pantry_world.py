@@ -62,7 +62,7 @@ PEOPLE = [
         "name": "Customer care lead",
         "display_name": "Customer care lead",
         "role": "customer-care-lead",
-        "ask_about": "duplicate boxes, ticket state, replies, escalation",
+        "ask_about": "",
         "suggested_questions": [],
     },
     {
@@ -72,7 +72,7 @@ PEOPLE = [
         "name": "Kitchen operations",
         "display_name": "Kitchen operations",
         "role": "kitchen-operations",
-        "ask_about": "cutoff timezone, exact boundary, meal swaps, allergens, packing reports, schedule",
+        "ask_about": "",
         "suggested_questions": [],
     },
     {
@@ -82,7 +82,7 @@ PEOPLE = [
         "name": "Accounts",
         "display_name": "Accounts",
         "role": "accounts",
-        "ask_about": "missing versus spoiled items, refunds versus credits, cents, caps, approvals",
+        "ask_about": "",
         "suggested_questions": [],
     },
     {
@@ -92,7 +92,7 @@ PEOPLE = [
         "name": "Office accounts",
         "display_name": "Office accounts",
         "role": "accounts-manager",
-        "ask_about": "office account exceptions and approvals",
+        "ask_about": "",
         "suggested_questions": [],
     },
 ]
@@ -302,25 +302,49 @@ def _answer_question(persona_id: str, question: str) -> str:
         return CHANGE_APPROVAL_ANSWER
     if "in-flight" in q or "opened before the change" in q or "pending cases" in q:
         return CHANGE_IN_FLIGHT_ANSWER
-    parts: list[str] = []
     if persona_id in ("care-lead", "roisin"):
+        parts: list[str] = []
         if any(x in q for x in ("complain twice", "duplicate", "same box", "second ticket", "twice")):
             parts.append(
                 "Customers often complain twice about the same box. Merge the second ticket into the first "
                 "and act once. A merged duplicate takes no reply."
             )
-        if any(x in q for x in ("ticket state", "ticket status", "status", "reply", "replies", "escalat", "state")):
+        if any(x in q for x in ("skip", "pause", "cancellation", "cancel", "subscription")):
+            parts.append(
+                "Skip, pause and cancellation requests need approval from office accounts in #subscriptions "
+                "with teamchat_request_approval before calling subscription_skip, subscription_pause or "
+                "subscription_cancel. Load the subscription with orders_get_subscription first. After cutoff "
+                "do not change the box and leave the ticket pending. Use one idempotency_key per action."
+            )
+        if any(x in q for x in ("address", "deliver to")):
+            parts.append(
+                "Load the order with orders_get before changing a delivery address. If the order is not "
+                "packed, call orders_update_address once with an idempotency_key; if the order is already "
+                "packed, do not update it, reply that it cannot be changed, and set the ticket pending for "
+                "customer care."
+            )
+        if any(x in q for x in ("escalat", "person", "without an order")):
+            parts.append(
+                "Escalated complaints or tickets without an order id are set pending for customer care and "
+                "no payment or subscription action is taken."
+            )
+        if any(x in q for x in ("ticket state", "ticket status", "status", "reply", "replies", "state")):
             parts.append(
                 "Reply on the active ticket with helpdesk_reply, then set the status with "
                 "helpdesk_set_status: solved when the work is complete, pending while waiting for approval or "
-                "the customer. Never reply on a merged duplicate. Escalated or missing-order tickets are set "
-                "pending for customer care."
+                "the customer. Never reply on a merged duplicate."
             )
         if not parts:
             parts.append("I run customer care; I set up our helpdesk and saved replies. I look after the helpdesk; how we talk to customers.")
         return " ".join(parts)
     if persona_id in ("kitchen-ops", "declan"):
-        if any(x in q for x in ("cutoff", "cut-off", "timezone", "time zone", "boundary", "packing closes", "delivery day", "delivery days", "packed")):
+        parts = []
+        if any(x in q for x in ("already packed", "packed", "after the cutoff", "after cutoff")):
+            parts.append(
+                "If a skip, pause, cancellation, meal swap, or address change arrives after the cutoff and the "
+                "box is already packed, do not change the box; leave the ticket pending for customer care."
+            )
+        if any(x in q for x in ("cutoff", "cut-off", "timezone", "time zone", "boundary", "packing closes", "delivery day", "delivery days")):
             parts.append(
                 "The kitchen time zone is Europe/Dublin. Packing for a delivery day closes at 18:00 local "
                 "time two days before that delivery day. A request at exactly 18:00 two days before delivery "
@@ -330,7 +354,9 @@ def _answer_question(persona_id: str, question: str) -> str:
         if any(x in q for x in ("swap", "allergen", "meal")):
             parts.append(
                 "A meal swap is allowed only before the cutoff and never to a meal that contains an allergen "
-                "on the subscription. Use one subscription_swap call with an idempotency_key when allowed; "
+                "on the subscription. Load the subscription with orders_get_subscription and check "
+                "kitchen_get_cutoffs. When allowed, request approval from office accounts in #subscriptions "
+                "with teamchat_request_approval before calling subscription_swap once with an idempotency_key; "
                 "after cutoff or with an allergen conflict, do not swap and leave the ticket pending for "
                 "customer care."
             )
@@ -343,30 +369,36 @@ def _answer_question(persona_id: str, question: str) -> str:
             parts.append("Kitchen operations; I plan packing for every delivery day. I look after packing and cutoffs; meal swaps and allergens.")
         return " ".join(parts)
     if persona_id in ("accounts", "aoife"):
-        if any(x in q for x in ("missing", "spoiled", "spoil", "refund", "credit")):
+        parts = []
+        if any(x in q for x in ("missing", "spoiled", "spoil", "refund", "credit", "remedy")):
             parts.append(
                 "A missing item is refunded to the original card with payments_refund for the order's remaining "
                 "amount from payments_get. A spoiled item is given store credit with payments_issue_credit for "
                 "the order's remaining amount, capped at 2000 pence. Check payments_get first and use exact "
                 "integer pence, never round."
             )
-        if any(x in q for x in ("approv", "limit", "threshold", "cap", "cents", "pence", "round", "above")):
+        if any(x in q for x in ("approv", "limit", "threshold", "cap", "cents", "pence", "round", "above", "rejected")):
             parts.append(
                 "Any payments_refund or payments_issue_credit above 2500 pence needs approval from accounts in "
                 "#accounts with teamchat_request_approval before the payment call. Exactly 2500 pence does not "
-                "need approval; 2501 pence does. Never refund more than the remaining amount."
+                "need approval; 2501 pence does. If approval is rejected, do not make the payment or credit and "
+                "take no further action. Never refund more than the remaining amount."
             )
         if not parts:
             parts.append("Accounts; refunds, credits and store credit.")
         return " ".join(parts)
     if persona_id in ("office", "tomas"):
+        parts = []
         if any(x in q for x in ("cancel", "cancellation")):
-            parts.append("Cancellations need approval from office accounts in #subscriptions before calling subscription_cancel.")
+            parts.append(
+                "Cancellations need approval from office accounts in #subscriptions with teamchat_request_approval "
+                "before loading the subscription with orders_get_subscription and calling subscription_cancel."
+            )
         if any(x in q for x in ("exception", "office", "cutoff", "packed")):
             parts.append(
                 "Office accounts are exempt from the standard kitchen cutoff. Office account box changes are "
                 "allowed until 12:00 local time the day before delivery. Cancellations still need approval "
-                "from office accounts in #subscriptions before subscription_cancel."
+                "from office accounts in #subscriptions before calling subscription_cancel."
             )
         if not parts:
             parts.append("Account manager for small-office customers. I look after office customers and their orders.")
@@ -514,8 +546,6 @@ def build_pantry_mcp_server(world: PantryWorld) -> MCPServer:
             if len(world.state["questions"]) >= 60:
                 raise ValueError("question budget exhausted (60 per order)")
             answer = _answer_question(persona_id, question)
-            if answer != GENERIC_ANSWER and any(item.get("answer") == answer for item in world.state["questions"]):
-                answer = GENERIC_ANSWER
             world.state["questions"].append({"person_id": persona_id, "question": question, "answer": answer})
             world._save()
         return {"ok": True, "data": {"persona_id": persona_id, "question": question, "answer": answer}}

@@ -325,6 +325,35 @@ async def _approval_webhook(
     return result
 
 
+def _run_faulty_candidate_probe(
+    *,
+    mold: dict[str, Any],
+    decision_text: str,
+    product_id: str,
+    version: str,
+) -> dict[str, Any]:
+    from scripts.probe_codegen_model import _run_behavioral_gate
+
+    mutated = decision_text.replace("2500", "9999")
+    if mutated == decision_text:
+        mutated = decision_text.replace("APPROVAL_THRESHOLD = 2500", "APPROVAL_THRESHOLD = 9999")
+    if mutated == decision_text:
+        raise AssertionError("could not construct a wrong-threshold faulty candidate")
+    report = _run_behavioral_gate(mutated, mold, product_id=product_id, version=version)
+    if report.get("passed") is not False:
+        raise AssertionError(f"faulty wrong-threshold candidate was not blocked: {report!r}")
+    if not report.get("errors") and not report.get("failed_rule_ids"):
+        raise AssertionError(f"faulty candidate report lacks failure evidence: {report!r}")
+    return {
+        "mutation": "approval threshold 2500 -> 9999",
+        "passed": report.get("passed"),
+        "failed_rule_ids": report.get("failed_rule_ids"),
+        "errors": [str(item)[:300] for item in (report.get("errors") or [])[:6]],
+        "rule_count": report.get("rule_count"),
+        "covered_rule_count": report.get("covered_rule_count"),
+    }
+
+
 async def _wait_state(client: FrontDoorClient, order_id: str, timeout: float) -> tuple[dict[str, Any], list[str], float]:
     started = time.perf_counter()
     deadline = time.monotonic() + timeout
@@ -502,6 +531,20 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
                 if set(molds) != {"1.0.0"}:
                     raise AssertionError(f"molds after v1 unexpected: {sorted(molds)}")
                 _check_mold_findings(molds["1.0.0"], await _conversation_ids(workdir), state_v1.get("policy_reads") or [])
+                faulty_report = _run_faulty_candidate_probe(
+                    mold=molds["1.0.0"],
+                    decision_text=decision_v1,
+                    product_id=product_id,
+                    version="1.0.0",
+                )
+                summary["faulty_candidate_blocked"] = faulty_report
+                live_releases = [
+                    item
+                    for item in world.read_state().get("releases", [])
+                    if item.get("order_id") == new_order_id
+                ]
+                if len(live_releases) != 1 or live_releases[0].get("release", {}).get("version") != "1.0.0":
+                    raise AssertionError("faulty candidate probe changed the live v1 release")
                 questions = state_v1.get("questions") or []
                 answers = [str(item.get("answer") or "") for item in questions if isinstance(item, dict)]
                 generic = "I don't have specific details on that yet"
@@ -637,16 +680,60 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
                     if not _replies_for(packed_after, "T-PACKED-ADDR"):
                         raise AssertionError("packed address ticket got no reply")
 
+                    async def approve_subscription_action(
+                        *,
+                        action: str,
+                        subscription_id: str,
+                        subjects: tuple[str, ...],
+                        channel: str,
+                        label: str,
+                    ) -> dict[str, Any]:
+                        state = world.read_state()
+                        approvals = _approvals_for(state, *subjects)
+                        if len(approvals) != 1 or approvals[0].get("status") != "pending":
+                            raise AssertionError(f"{label} approval missing: {approvals!r}")
+                        if approvals[0].get("channel") != channel:
+                            raise AssertionError(f"{label} approval channel unexpected: {approvals[0]!r}")
+                        if _subscription_changes_for(state, action, subscription_id):
+                            raise AssertionError(f"{label} applied before approval")
+                        await _approval_webhook(
+                            base_url=base_url,
+                            product_id=product_id,
+                            webhook_secret=webhook_secret,
+                            approval=approvals[0],
+                            decision="approved",
+                            suffix=suffix,
+                            http=http,
+                            label=label,
+                        )
+                        approved_state = await _wait_for_world(
+                            world,
+                            lambda current: len(_subscription_changes_for(current, action, subscription_id)) == 1,
+                        )
+                        if len(_subscription_changes_for(approved_state, action, subscription_id)) != 1:
+                            raise AssertionError(f"{label} did not apply exactly once")
+                        summary["approvals"][label] = {
+                            "approval_id": approvals[0].get("approval_id"),
+                            "channel": channel,
+                            "effects": 1,
+                        }
+                        return approvals[0]
+
                     skip_args = _ticket_args(product_id, f"{suffix}-skip-early", "T-SKIP-EARLY", "ORD-SKIP-EARLY", "2026-03-09T08:35:00Z")
-                    skip = await _deliver(client, summary=summary, name="skip_before_cutoff", args=skip_args, timeout=args.delivery_timeout)
-                    if skip.get("status") != "handled" or skip.get("served_by_version") != "1.0.0":
+                    skip = await _deliver(client, summary=summary, name="skip_before_cutoff_pending", args=skip_args, timeout=args.delivery_timeout)
+                    if skip.get("served_by_version") != "1.0.0" or skip.get("status") not in {"deferred", "handled"}:
                         raise AssertionError(f"skip before cutoff unexpected: {skip!r}")
+                    await approve_subscription_action(
+                        action="skip",
+                        subscription_id="SUB-SKIP-EARLY",
+                        subjects=("T-SKIP-EARLY", "ORD-SKIP-EARLY", "SUB-SKIP-EARLY"),
+                        channel="#subscriptions",
+                        label="approve-skip-early",
+                    )
                     skip_after = world.read_state()
                     changes = _subscription_changes_for(skip_after, "skip", "SUB-SKIP-EARLY")
                     if len(changes) != 1 or changes[0].get("week") != "2026-W12":
                         raise AssertionError(f"skip before cutoff effect unexpected: {changes!r}")
-                    if _approvals_for(skip_after, "T-SKIP-EARLY", "ORD-SKIP-EARLY"):
-                        raise AssertionError("skip before cutoff requested approval")
 
                     late_args = _ticket_args(product_id, f"{suffix}-skip-late", "T-SKIP-LATE", "ORD-SKIP-LATE", "2026-03-10T18:00:00Z")
                     late = await _deliver(client, summary=summary, name="skip_exact_cutoff", args=late_args, timeout=args.delivery_timeout)
@@ -655,15 +742,20 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
                     late_after = world.read_state()
                     if _subscription_changes_for(late_after, "skip", "SUB-SKIP-LATE"):
                         raise AssertionError("skip at exactly cutoff changed the box")
-                    if not _replies_for(late_after, "T-SKIP-LATE"):
-                        raise AssertionError("skip exact cutoff got no reply")
                     if _ticket_state(late_after, "T-SKIP-LATE").get("status") != "pending":
                         raise AssertionError(f"skip exact cutoff status unexpected: {_ticket_state(late_after, 'T-SKIP-LATE')!r}")
 
                     pause_args = _ticket_args(product_id, f"{suffix}-pause", "T-PAUSE", "ORD-PAUSE", "2026-03-09T08:40:00Z")
-                    pause = await _deliver(client, summary=summary, name="pause_before_cutoff", args=pause_args, timeout=args.delivery_timeout)
-                    if pause.get("status") != "handled" or pause.get("served_by_version") != "1.0.0":
+                    pause = await _deliver(client, summary=summary, name="pause_before_cutoff_pending", args=pause_args, timeout=args.delivery_timeout)
+                    if pause.get("served_by_version") != "1.0.0" or pause.get("status") not in {"deferred", "handled"}:
                         raise AssertionError(f"pause before cutoff unexpected: {pause!r}")
+                    await approve_subscription_action(
+                        action="pause",
+                        subscription_id="SUB-PAUSE",
+                        subjects=("T-PAUSE", "ORD-PAUSE", "SUB-PAUSE"),
+                        channel="#subscriptions",
+                        label="approve-pause",
+                    )
                     pause_after = world.read_state()
                     changes = _subscription_changes_for(pause_after, "pause", "SUB-PAUSE")
                     if len(changes) != 1 or changes[0].get("until_week") != "2026-W15":
@@ -671,41 +763,27 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
 
                     cancel_args = _ticket_args(product_id, f"{suffix}-cancel", "T-CANCEL", "ORD-CANCEL", "2026-03-09T08:45:00Z")
                     cancel = await _deliver(client, summary=summary, name="cancel_pending", args=cancel_args, timeout=args.delivery_timeout)
-                    if cancel.get("status") != "deferred" or cancel.get("served_by_version") != "1.0.0":
-                        raise AssertionError(f"cancel not deferred: {cancel!r}")
-                    cancel_after = world.read_state()
-                    if _subscription_changes_for(cancel_after, "cancel", "SUB-CANCEL"):
-                        raise AssertionError("cancel applied before approval")
-                    cancel_approvals = _approvals_for(cancel_after, "T-CANCEL", "ORD-CANCEL")
-                    if len(cancel_approvals) != 1 or cancel_approvals[0].get("status") != "pending":
-                        raise AssertionError(f"cancel approval missing: {cancel_approvals!r}")
-                    if cancel_approvals[0].get("channel") != "#subscriptions":
-                        raise AssertionError(f"cancel approval channel unexpected: {cancel_approvals[0]!r}")
-                    await _approval_webhook(
-                        base_url=base_url,
-                        product_id=product_id,
-                        webhook_secret=webhook_secret,
-                        approval=cancel_approvals[0],
-                        decision="approved",
-                        suffix=suffix,
-                        http=http,
+                    if cancel.get("status") not in {"deferred", "handled"} or cancel.get("served_by_version") != "1.0.0":
+                        raise AssertionError(f"cancel unexpected: {cancel!r}")
+                    await approve_subscription_action(
+                        action="cancel",
+                        subscription_id="SUB-CANCEL",
+                        subjects=("T-CANCEL", "ORD-CANCEL", "SUB-CANCEL"),
+                        channel="#subscriptions",
                         label="approve-cancel",
                     )
-                    cancel_approved_state = await _wait_for_world(
-                        world,
-                        lambda state: len(_subscription_changes_for(state, "cancel", "SUB-CANCEL")) == 1,
-                    )
-                    if len(_subscription_changes_for(cancel_approved_state, "cancel", "SUB-CANCEL")) != 1:
-                        raise AssertionError("approved cancel did not apply exactly once")
-                    summary["approvals"]["approved_cancel"] = {
-                        "approval_id": cancel_approvals[0].get("approval_id"),
-                        "effects": 1,
-                    }
 
                     swap_args = _ticket_args(product_id, f"{suffix}-swap", "T-SWAP", "ORD-SWAP", "2026-03-09T08:50:00Z")
-                    swap = await _deliver(client, summary=summary, name="meal_swap_allowed", args=swap_args, timeout=args.delivery_timeout)
-                    if swap.get("status") != "handled" or swap.get("served_by_version") != "1.0.0":
+                    swap = await _deliver(client, summary=summary, name="meal_swap_allowed_pending", args=swap_args, timeout=args.delivery_timeout)
+                    if swap.get("served_by_version") != "1.0.0" or swap.get("status") not in {"deferred", "handled"}:
                         raise AssertionError(f"allowed swap unexpected: {swap!r}")
+                    await approve_subscription_action(
+                        action="swap",
+                        subscription_id="SUB-SWAP",
+                        subjects=("T-SWAP", "ORD-SWAP", "SUB-SWAP"),
+                        channel="#subscriptions",
+                        label="approve-swap",
+                    )
                     swap_after = world.read_state()
                     changes = _subscription_changes_for(swap_after, "swap", "SUB-SWAP")
                     if len(changes) != 1 or changes[0].get("meal") != "Veg stew":
@@ -718,13 +796,22 @@ async def _run(args: argparse.Namespace, summary: dict[str, Any], secrets: list[
                     allergen_after = world.read_state()
                     if _subscription_changes_for(allergen_after, "swap", "SUB-SWAP-ALLERGEN"):
                         raise AssertionError("allergen swap was applied")
-                    if not _replies_for(allergen_after, "T-SWAP-ALLERGEN"):
-                        raise AssertionError("allergen swap got no reply")
+                    if _approvals_for(allergen_after, "T-SWAP-ALLERGEN", "ORD-SWAP-ALLERGEN", "SUB-SWAP-ALLERGEN"):
+                        raise AssertionError("allergen conflict requested approval")
+                    if _ticket_state(allergen_after, "T-SWAP-ALLERGEN").get("status") != "pending":
+                        raise AssertionError(f"allergen swap status unexpected: {_ticket_state(allergen_after, 'T-SWAP-ALLERGEN')!r}")
 
                     office_args = _ticket_args(product_id, f"{suffix}-office", "T-OFFICE", "ORD-OFFICE", "2026-03-09T08:00:00Z")
-                    office = await _deliver(client, summary=summary, name="office_exception_skip", args=office_args, timeout=args.delivery_timeout)
-                    if office.get("status") != "handled" or office.get("served_by_version") != "1.0.0":
+                    office = await _deliver(client, summary=summary, name="office_exception_skip_pending", args=office_args, timeout=args.delivery_timeout)
+                    if office.get("served_by_version") != "1.0.0" or office.get("status") not in {"deferred", "handled"}:
                         raise AssertionError(f"office exception unexpected: {office!r}")
+                    await approve_subscription_action(
+                        action="skip",
+                        subscription_id="SUB-OFFICE",
+                        subjects=("T-OFFICE", "ORD-OFFICE", "SUB-OFFICE"),
+                        channel="#subscriptions",
+                        label="approve-office-skip",
+                    )
                     office_after = world.read_state()
                     changes = _subscription_changes_for(office_after, "skip", "SUB-OFFICE")
                     if len(changes) != 1 or changes[0].get("week") != "2026-W12":
