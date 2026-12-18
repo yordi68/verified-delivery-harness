@@ -749,8 +749,8 @@ def _generic_amount_thresholds(mold: dict[str, Any]) -> tuple[int | None, list[s
             if any(marker in field for marker in ("amount", "charge", "cost", "price", "total", "threshold", "limit")):
                 candidate = _first_positive_int(condition.get("value"))
                 if candidate is not None:
-                    value = candidate if statement_value is None or candidate == statement_value else statement_value
-        if statement_value is not None:
+                    value = candidate
+        if value is None and statement_value is not None:
             value = statement_value
         if value is None and re.search(
             r"\b(?:above|over|more\s+than|greater\s+than|exceeds?|threshold|limit)\b",
