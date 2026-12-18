@@ -7,10 +7,63 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from harness.sim.freight_model_gateway import FreightGatewayProcess
+from scripts.rehearse_real_model_hosted import (
+    _assert_no_stage_notifications,
+    _notification_snapshot,
+    _record_notification_stage,
+    _validate_pickup_notification,
+    _verify_final_notifications,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "rehearse_real_model_hosted.py"
+
+
+def _dispatch_notice(
+    *,
+    notification_id: str = "nt-1",
+    shipment_id: str = "shp-normal",
+    idempotency_key: str = "dispatch:freight:shp-normal:req-normal",
+) -> dict:
+    return {
+        "ok": True,
+        "notification_id": notification_id,
+        "shipment_id": shipment_id,
+        "message": "Dispatched shipment " + shipment_id + ".",
+        "idempotency_key": idempotency_key,
+        "status": "sent",
+    }
+
+
+def _pickup_notice(
+    *,
+    notification_id: str = "nt-4",
+    shipment_id: str = "shp-normal",
+    idempotency_key: str = "pickup:freight:shp-normal:req-pickup",
+    status: str = "sent",
+    message: str = "Pickup is due for shipment shp-normal.",
+) -> dict:
+    return {
+        "ok": True,
+        "notification_id": notification_id,
+        "shipment_id": shipment_id,
+        "message": message,
+        "idempotency_key": idempotency_key,
+        "status": status,
+    }
+
+
+def _notification_state(*records: dict) -> dict:
+    return {
+        "live": {
+            "notifications": {
+                str(record["idempotency_key"]): dict(record) for record in records
+            }
+        }
+    }
 
 
 def _clean_env() -> dict[str, str]:
@@ -93,11 +146,69 @@ def _assert_success_summary(summary: dict, workdir: Path) -> None:
     assert report_change["world_action"] == "report_change_live"
     assert report_change["previous_version"] == "1.0.0"
     assert report_change["commit_sha"] == release_v2["commit_sha"]
+    notifications = summary["notifications"]
+    assert notifications["before_normal"]["ids"] == []
+    assert notifications["before_normal"]["count"] == 0
+    assert notifications["after_normal"]["ids"] == []
+    assert notifications["after_normal"]["count"] == 0
+    stages = notifications["stages"]
+    expected_empty_stages = {
+        "normal_dispatch",
+        "normal_duplicate",
+        "approval_pending",
+        "approval_pending_duplicate",
+        "approval_approved_webhook",
+        "approval_approved_webhook_duplicate",
+        "approval_value_pending",
+        "approval_denied",
+        "transient_503",
+        "transient_503_duplicate",
+        "scheduled_pickup_duplicate",
+        "during_change",
+        "change_live",
+        "change_live_duplicate",
+        "after_change",
+        "after_change_over",
+    }
+    assert expected_empty_stages <= set(stages)
+    for stage in expected_empty_stages:
+        assert stages[stage]["new_ids"] == []
+        assert stages[stage]["removed_ids"] == []
+        assert stages[stage]["before_count"] == stages[stage]["after_count"]
+    pickup_new_ids = notifications["pickup_new_ids"]
+    assert isinstance(pickup_new_ids, list) and len(pickup_new_ids) == 1
+    pickup_notice = notifications["pickup_notification"]
+    assert pickup_notice["notification_id"] == pickup_new_ids[0]
+    assert pickup_notice["shipment_id"] == "shp-normal"
+    assert pickup_notice["status"] == "sent"
+    assert pickup_notice["ok"] is True
+    assert isinstance(pickup_notice["message"], str) and pickup_notice["message"].strip()
+    assert isinstance(pickup_notice["idempotency_key"], str) and pickup_notice["idempotency_key"].strip()
+    assert notifications["before_pickup"]["ids"] == []
+    assert notifications["before_pickup"]["count"] == 0
+    assert notifications["after_pickup"]["ids"] == pickup_new_ids
+    assert notifications["after_pickup"]["count"] == 1
+    pickup_stage = stages["scheduled_pickup"]
+    assert pickup_stage["before_ids"] == []
+    assert pickup_stage["after_ids"] == pickup_new_ids
+    assert pickup_stage["new_ids"] == pickup_new_ids
+    assert pickup_stage["before_count"] == 0
+    assert pickup_stage["after_count"] == 1
+    assert notifications["after_pickup_duplicate"]["ids"] == pickup_new_ids
+    assert notifications["after_pickup_duplicate"]["count"] == 1
+    assert notifications["pickup_duplicate_new_ids"] == []
+    assert notifications["final_ids"] == pickup_new_ids
+    assert notifications["final_pickup_notification"] == pickup_notice
+    assert notifications["unexpected_ids"] == []
     effects = summary["world_effects"]
     assert effects["approval_charge_dispatches"] == 1
     assert effects["approval_value_dispatches"] == 0
     assert effects["normal_dispatches"] == 1
     assert effects["normal_notifications"] == 1
+    assert effects["pickup_notification_id"] == pickup_notice["notification_id"]
+    assert effects["pickup_notification_ids"] == pickup_new_ids
+    assert effects["unexpected_notifications"] == 0
+    assert effects["unexpected_notification_ids"] == []
     assert effects["transient_dispatches"] == 1
     assert effects["change_boundary_dispatches"] == 1
     assert effects["change_over_dispatches"] == 0
@@ -238,6 +349,162 @@ def test_rehearse_real_model_hosted_fake_gateway_flag(tmp_path):
     assert summary["spend"]["gateway"]["call_count"] == 2
     _assert_success_summary(summary, workdir)
     assert json.loads(out_path.read_text(encoding="utf-8")) == summary
+
+
+def test_notification_verification_accepts_pickup_only_output():
+    summary = {"notifications": {"stages": {}}}
+    empty = _notification_snapshot(_notification_state())
+    _assert_no_stage_notifications(
+        summary=summary,
+        stage="normal_dispatch",
+        before=empty,
+        after=_notification_snapshot(_notification_state()),
+        reason="rules R1-R5 require a notification only for schedule.pickup_due (R4)",
+    )
+    pickup = _pickup_notice()
+    pickup_state = _notification_state(pickup)
+    after_pickup = _notification_snapshot(pickup_state)
+    _record_notification_stage(summary, "scheduled_pickup", empty, after_pickup)
+    notice = _validate_pickup_notification(
+        before=empty,
+        after=after_pickup,
+        shipment_id="shp-normal",
+    )
+    assert notice["notification_id"] == "nt-4"
+    assert notice["shipment_id"] == "shp-normal"
+    assert notice["status"] == "sent"
+    assert notice["message"]
+    assert notice["idempotency_key"]
+    _assert_no_stage_notifications(
+        summary=summary,
+        stage="scheduled_pickup_duplicate",
+        before=after_pickup,
+        after=after_pickup,
+        baseline=after_pickup,
+        reason="duplicate schedule.pickup_due must return the existing notification and add none",
+    )
+    final = _verify_final_notifications(
+        final_state=pickup_state,
+        expected_snapshot=after_pickup,
+        pickup_notification=notice,
+    )
+    assert final["final_ids"] == ["nt-4"]
+    assert final["shipment_notification_ids"] == ["nt-4"]
+    assert final["unexpected_ids"] == []
+    assert final["final_pickup_notification"] == notice
+    assert summary["notifications"]["stages"]["normal_dispatch"]["new_ids"] == []
+    assert summary["notifications"]["stages"]["scheduled_pickup"]["new_ids"] == ["nt-4"]
+    assert summary["notifications"]["stages"]["scheduled_pickup_duplicate"]["new_ids"] == []
+
+
+def test_notification_verification_rejects_extra_dispatch_notification():
+    summary = {"notifications": {"stages": {}}}
+    empty = _notification_snapshot(_notification_state())
+    dispatch = _dispatch_notice()
+    after_dispatch = _notification_snapshot(_notification_state(dispatch))
+    with pytest.raises(AssertionError) as excinfo:
+        _assert_no_stage_notifications(
+            summary=summary,
+            stage="normal_dispatch",
+            before=empty,
+            after=after_dispatch,
+            reason="rules R1-R5 require a notification only for schedule.pickup_due (R4)",
+        )
+    message = str(excinfo.value)
+    assert "normal_dispatch" in message
+    assert "nt-1" in message
+    assert "schedule.pickup_due" in message
+    assert summary["notifications"]["stages"]["normal_dispatch"]["new_ids"] == ["nt-1"]
+    pickup = _pickup_notice()
+    before_pickup = _notification_snapshot(_notification_state(dispatch))
+    after_pickup = _notification_snapshot(_notification_state(dispatch, pickup))
+    notice = _validate_pickup_notification(
+        before=before_pickup,
+        after=after_pickup,
+        shipment_id="shp-normal",
+    )
+    assert notice["notification_id"] == "nt-4"
+    assert notice["idempotency_key"] == pickup["idempotency_key"]
+    with pytest.raises(AssertionError) as final_exc:
+        _verify_final_notifications(
+            final_state=_notification_state(dispatch, pickup),
+            expected_snapshot=after_pickup,
+            pickup_notification=notice,
+        )
+    final_message = str(final_exc.value)
+    assert "non-pickup" in final_message
+    assert "nt-1" in final_message
+
+
+def test_notification_verification_rejects_duplicate_pickup_notification():
+    pickup = _pickup_notice()
+    after_pickup = _notification_snapshot(_notification_state(pickup))
+    duplicate = _pickup_notice(
+        notification_id="nt-5",
+        idempotency_key="pickup:freight:shp-normal:req-pickup-replay",
+    )
+    after_duplicate = _notification_snapshot(_notification_state(pickup, duplicate))
+    summary = {"notifications": {"stages": {}}}
+    with pytest.raises(AssertionError) as excinfo:
+        _assert_no_stage_notifications(
+            summary=summary,
+            stage="scheduled_pickup_duplicate",
+            before=after_pickup,
+            after=after_duplicate,
+            baseline=after_pickup,
+            reason="duplicate schedule.pickup_due must return the existing notification and add none",
+        )
+    message = str(excinfo.value)
+    assert "scheduled_pickup_duplicate" in message
+    assert "nt-5" in message
+    assert summary["notifications"]["stages"]["scheduled_pickup_duplicate"]["new_ids"] == ["nt-5"]
+    empty = _notification_snapshot(_notification_state())
+    two_in_one = _notification_snapshot(
+        _notification_state(
+            _pickup_notice(),
+            _pickup_notice(
+                notification_id="nt-5",
+                idempotency_key="pickup:freight:shp-normal:req-pickup-extra",
+            ),
+        )
+    )
+    with pytest.raises(AssertionError) as pickup_exc:
+        _validate_pickup_notification(
+            before=empty,
+            after=two_in_one,
+            shipment_id="shp-normal",
+        )
+    assert "exactly one new notification" in str(pickup_exc.value)
+    wrong_shipment = _notification_snapshot(
+        _notification_state(
+            _pickup_notice(
+                shipment_id="shp-approval-charge",
+                idempotency_key="pickup:freight:shp-approval-charge:req-pickup",
+            )
+        )
+    )
+    with pytest.raises(AssertionError) as wrong_exc:
+        _validate_pickup_notification(
+            before=empty,
+            after=wrong_shipment,
+            shipment_id="shp-normal",
+        )
+    assert "shipment_id" in str(wrong_exc.value)
+    bad_status = _notification_snapshot(
+        _notification_state(
+            _pickup_notice(
+                idempotency_key="pickup:freight:shp-normal:req-pickup-failed",
+                status="failed",
+            )
+        )
+    )
+    with pytest.raises(AssertionError) as status_exc:
+        _validate_pickup_notification(
+            before=empty,
+            after=bad_status,
+            shipment_id="shp-normal",
+        )
+    assert "status" in str(status_exc.value)
 
 
 def test_rehearse_real_model_hosted_refuses_unconfigured_model_env(tmp_path):
