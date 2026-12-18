@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 
+MAX_LOOKUP_ROUNDS = 6
+
+
 class DecisionModuleError(RuntimeError):
     def __init__(self, message: str, *, code: str = "decision_module_invalid") -> None:
         super().__init__(message)
@@ -3035,14 +3038,6 @@ def action_plan_policy_failures(
                     }
                 )
         present = {action["tool"] for action in mutating}
-        main_tool = ""
-        rule_actions = intent_dict.get("rule_actions") or []
-        if rule_actions and isinstance(rule_actions[0], dict):
-            main_tool = str(rule_actions[0].get("primary_tool") or "").strip()
-            if not main_tool:
-                first_tools = rule_actions[0].get("tools") or []
-                if first_tools:
-                    main_tool = str(first_tools[0])
         for link in intent_dict.get("required_links") or []:
             if not isinstance(link, dict):
                 continue
@@ -3057,13 +3052,6 @@ def action_plan_policy_failures(
             if not link_set:
                 continue
             triggered = bool(present & link_set)
-            if (
-                not triggered
-                and not bool(link.get("conditional"))
-                and main_tool
-                and main_tool in present
-            ):
-                triggered = True
             if not triggered:
                 continue
             missing = sorted(link_set - present)
