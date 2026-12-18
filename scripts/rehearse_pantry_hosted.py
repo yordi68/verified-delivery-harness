@@ -57,9 +57,8 @@ ORDER_STATUS_DEADLINE_MS = 5000.0
 SUBMIT_ORDER_DEADLINE_MS = 10000.0
 DESCRIBE_DEADLINE_MS = 5000.0
 CHANGE_TEXT = (
-    "From now on the approval limit for missing-item refunds and spoiled-item credits drops from "
-    "2500 pence to 1500 pence. Exactly 1500 pence does not need approval; 1501 pence does. "
-    "Everything else stays the same."
+    "From now on the approval limit for missing-item refunds drops from 2500 pence to 1500 pence. "
+    "Exactly 1500 pence does not need approval; 1501 pence does. Everything else stays the same."
 )
 FORBIDDEN_DECISION_TOOLS = (
     "practice_reset",

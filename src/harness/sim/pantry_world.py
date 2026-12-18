@@ -162,7 +162,7 @@ def _seed_orders() -> dict[str, dict[str, Any]]:
         order("ORD-SPOILED", total_cents=5000, paid_cents=5000, remaining_cents=5000, customer="Finley Spoiled"),
         order("ORD-TRANSIENT", total_cents=900, paid_cents=900, remaining_cents=900, customer="Gray Retry"),
         order("ORD-DUP", total_cents=800, paid_cents=800, remaining_cents=800, customer="Harper Duplicate"),
-        order("ORD-ADDR", address="1 Old Road, Cork", packed=False, customer="Indigo Address"),
+        order("ORD-ADDR", address="1 Old Road, Cork", packed=False, customer="Indigo Address", delivered_at="2026-03-12T09:00:00+00:00"),
         order("ORD-PACKED", address="2 Packed Lane, Galway", packed=True, customer="Jordan Packed"),
         order("ORD-SKIP-EARLY", customer="Kitchen Early", subscription_id="SUB-SKIP-EARLY", packed=False),
         order("ORD-SKIP-LATE", customer="Kitchen Late", subscription_id="SUB-SKIP-LATE", packed=False),
@@ -379,10 +379,11 @@ def _answer_question(persona_id: str, question: str) -> str:
             )
         if any(x in q for x in ("approv", "limit", "threshold", "cap", "cents", "pence", "round", "above", "rejected")):
             parts.append(
-                "Any payments_refund or payments_issue_credit above 2500 pence needs approval from accounts in "
-                "#accounts with teamchat_request_approval before the payment call. Exactly 2500 pence does not "
-                "need approval; 2501 pence does. If approval is rejected, do not make the payment or credit and "
-                "take no further action. Never refund more than the remaining amount."
+                "Any payments_refund above 2500 pence needs approval from accounts in #accounts with "
+                "teamchat_request_approval before the payment call. Exactly 2500 pence does not need approval; "
+                "2501 pence does. Store credit capped at 2000 pence never needs approval. If approval is "
+                "rejected, do not make the refund and take no further action. Never refund more than the "
+                "remaining amount."
             )
         if not parts:
             parts.append("Accounts; refunds, credits and store credit.")
