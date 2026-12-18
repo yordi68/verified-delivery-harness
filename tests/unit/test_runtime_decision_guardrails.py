@@ -1264,3 +1264,236 @@ def test_validate_tool_call_allows_rule_derived_fee_and_discount_amounts():
     )
     assert fixed_wrong is not None
     assert fixed_wrong["code"] == "amount_mismatch"
+
+
+def _action_plan_mold(*, require_notification: bool) -> dict[str, Any]:
+    tool_schema = {
+        "type": "object",
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "message": {"type": "string"},
+            "idempotency_key": {"type": "string"},
+        },
+        "required": ["shipment_id", "idempotency_key"],
+    }
+    rules = [{"id": "R1", "statement": "Dispatch each shipment exactly once."}]
+    if require_notification:
+        rules.append(
+            {
+                "id": "R2",
+                "statement": "Send a dispatch notification after each dispatch.",
+            }
+        )
+    return {
+        "product_id": "prod-1",
+        "version": "1.0.0",
+        "rules": rules,
+        "service_contracts": [
+            {"name": name, "input_schema": copy.deepcopy(tool_schema)}
+            for name in ("freight_dispatch", "freight_cancel", "freight_notify")
+        ],
+    }
+
+
+def _action_plan_world() -> FakeWorld:
+    world = FakeWorld()
+    schema = {
+        "shipment_id": {"type": "string"},
+        "amount_cents": {"type": "integer"},
+        "message": {"type": "string"},
+        "idempotency_key": {"type": "string"},
+    }
+    for name in ("freight_dispatch", "freight_cancel", "freight_notify"):
+        world.add_tool(name, copy.deepcopy(schema))
+
+        def handler(args: dict[str, Any], tool_name: str = name) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "tool": tool_name,
+                "shipment_id": args.get("shipment_id"),
+                "idempotency_key": args.get("idempotency_key"),
+            }
+
+        world.handlers[name] = handler
+    return world
+
+
+def _action_plan_source(*tools: str) -> str:
+    actions = []
+    if "freight_dispatch" in tools:
+        actions.append(
+            '{"tool": "freight_dispatch", "arguments": {"shipment_id": shipment_id, '
+            '"amount_cents": amount, "idempotency_key": "dispatch:" + request_id}}'
+        )
+    if "freight_cancel" in tools:
+        actions.append(
+            '{"tool": "freight_cancel", "arguments": {"shipment_id": shipment_id, '
+            '"amount_cents": amount, "idempotency_key": "cancel:" + request_id}}'
+        )
+    if "freight_notify" in tools:
+        actions.append(
+            '{"tool": "freight_notify", "arguments": {"shipment_id": shipment_id, '
+            '"message": "Dispatched " + shipment_id, "idempotency_key": "notify:" + request_id}}'
+        )
+    joined = ",\n            ".join(actions)
+    return f"""
+def evaluate(delivery, facts):
+    payload = delivery.get("payload") if isinstance(delivery.get("payload"), dict) else {{}}
+    request_id = str(delivery.get("request_id") or "")
+    shipment_id = str(payload.get("shipment_id") or "")
+    amount = int(payload.get("amount_cents") or 0)
+    return {{
+        "status": "handled",
+        "summary": "Action plan.",
+        "requires_approval": False,
+        "amount_cents": amount,
+        "actions": [
+            {joined}
+        ],
+    }}
+"""
+
+
+def _freight_action_delivery(request_id: str) -> dict[str, Any]:
+    return delivery(
+        request_id,
+        kind="freight.dispatch_requested",
+        payload={"shipment_id": "shp-1", "amount_cents": 1200},
+    )
+
+
+def test_runtime_executes_dispatch_plus_required_notification_once_and_replays(tmp_path):
+    mold = _action_plan_mold(require_notification=True)
+    db = make_db(tmp_path / "db", versions={"1.0.0": mold}, active_version="1.0.0")
+    checkout = write_checkout(
+        tmp_path / "release",
+        product_id="prod-1",
+        version="1.0.0",
+        rule_ids=["R1", "R2"],
+        evaluate_source=_action_plan_source("freight_dispatch", "freight_notify"),
+    )
+    world = _action_plan_world()
+    runtime = make_runtime(db, world, FakeGateway(), checkout=checkout)
+    request = _freight_action_delivery("req-companion-valid")
+    result = runtime.handle_delivery(copy.deepcopy(request))
+    assert result == {"status": "handled", "summary": "Action plan."}
+    assert [name for name, _args in world.calls] == [
+        "freight_dispatch",
+        "freight_notify",
+    ]
+    assert [name for name, _args in world.successful] == [
+        "freight_dispatch",
+        "freight_notify",
+    ]
+    assert world.calls[0][1]["shipment_id"] == "shp-1"
+    assert world.calls[0][1]["amount_cents"] == 1200
+    assert world.calls[1][1]["shipment_id"] == "shp-1"
+    assert len(query(db, "SELECT * FROM effects WHERE operation = 'generic_action'")) == 2
+    replay = runtime.handle_delivery(copy.deepcopy(request))
+    assert replay == result
+    assert len(world.calls) == 2
+    assert len(world.successful) == 2
+
+
+def test_runtime_rejects_dispatch_plus_cancel_with_zero_effects(tmp_path):
+    mold = _action_plan_mold(require_notification=False)
+    db = make_db(tmp_path / "db", versions={"1.0.0": mold}, active_version="1.0.0")
+    checkout = write_checkout(
+        tmp_path / "release",
+        product_id="prod-1",
+        version="1.0.0",
+        rule_ids=["R1"],
+        evaluate_source=_action_plan_source("freight_dispatch", "freight_cancel"),
+    )
+    world = _action_plan_world()
+    runtime = make_runtime(db, world, FakeGateway(), checkout=checkout)
+    result = runtime.handle_delivery(_freight_action_delivery("req-dispatch-cancel"))
+    assert result["status"] == "rejected"
+    assert "freight_cancel" in result["summary"]
+    assert "Contradictory/incompatible" in result["summary"] or "not permitted" in result["summary"]
+    assert world.calls == []
+    assert world.successful == []
+    assert query(db, "SELECT * FROM effects WHERE operation = 'generic_action'") == []
+
+
+def test_runtime_rejects_unrequested_notification_companion_with_zero_effects(tmp_path):
+    mold = _action_plan_mold(require_notification=False)
+    db = make_db(tmp_path / "db", versions={"1.0.0": mold}, active_version="1.0.0")
+    checkout = write_checkout(
+        tmp_path / "release",
+        product_id="prod-1",
+        version="1.0.0",
+        rule_ids=["R1"],
+        evaluate_source=_action_plan_source("freight_dispatch", "freight_notify"),
+    )
+    world = _action_plan_world()
+    runtime = make_runtime(db, world, FakeGateway(), checkout=checkout)
+    result = runtime.handle_delivery(_freight_action_delivery("req-unrequested-notify"))
+    assert result["status"] == "rejected"
+    assert "freight_notify" in result["summary"]
+    assert "not permitted" in result["summary"]
+    assert world.calls == []
+    assert world.successful == []
+    assert query(db, "SELECT * FROM effects WHERE operation = 'generic_action'") == []
+
+
+def test_runtime_rejects_missing_required_companion_and_duplicate_actions_with_zero_effects(tmp_path):
+    mold = _action_plan_mold(require_notification=True)
+    db = make_db(tmp_path / "db", versions={"1.0.0": mold}, active_version="1.0.0")
+    missing_checkout = write_checkout(
+        tmp_path / "release-missing",
+        product_id="prod-1",
+        version="1.0.0",
+        rule_ids=["R1", "R2"],
+        evaluate_source=_action_plan_source("freight_dispatch"),
+    )
+    world = _action_plan_world()
+    runtime = make_runtime(db, world, FakeGateway(), checkout=missing_checkout)
+    missing = runtime.handle_delivery(_freight_action_delivery("req-missing-companion"))
+    assert missing["status"] == "rejected"
+    assert "missing required side effect" in missing["summary"]
+    assert "freight_notify" in missing["summary"]
+    assert world.calls == []
+    assert world.successful == []
+
+    duplicate_source = """
+def evaluate(delivery, facts):
+    payload = delivery.get("payload") if isinstance(delivery.get("payload"), dict) else {}
+    request_id = str(delivery.get("request_id") or "")
+    shipment_id = str(payload.get("shipment_id") or "")
+    amount = int(payload.get("amount_cents") or 0)
+    action = {
+        "tool": "freight_dispatch",
+        "arguments": {
+            "shipment_id": shipment_id,
+            "amount_cents": amount,
+            "idempotency_key": "dispatch:" + request_id,
+        },
+    }
+    return {
+        "status": "handled",
+        "summary": "Duplicate dispatch.",
+        "requires_approval": False,
+        "amount_cents": amount,
+        "actions": [action, action],
+    }
+"""
+    duplicate_checkout = write_checkout(
+        tmp_path / "release-duplicate",
+        product_id="prod-1",
+        version="1.0.0",
+        rule_ids=["R1", "R2"],
+        evaluate_source=duplicate_source,
+    )
+    duplicate_world = _action_plan_world()
+    duplicate_runtime = make_runtime(
+        db, duplicate_world, FakeGateway(), checkout=duplicate_checkout
+    )
+    duplicate = duplicate_runtime.handle_delivery(
+        _freight_action_delivery("req-duplicate-action")
+    )
+    assert duplicate["status"] == "rejected"
+    assert "Duplicate action tool freight_dispatch" in duplicate["summary"]
+    assert duplicate_world.calls == []
+    assert duplicate_world.successful == []

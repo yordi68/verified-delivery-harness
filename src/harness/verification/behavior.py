@@ -15,7 +15,9 @@ from harness.verification.artifacts import materialized_commit
 
 try:
     from harness.runtime.decision_policy import (
+        action_plan_policy_failures as _action_plan_policy_failures,
         allowed_amount_cents as _allowed_amount_cents,
+        derive_action_intent_policy as _derive_action_intent_policy,
         is_approval_request_tool,
         is_read_only_tool,
     )
@@ -26,6 +28,30 @@ except Exception:
         except (TypeError, ValueError):
             return set()
         return {base} if base >= 0 else set()
+
+    def _derive_action_intent_policy(
+        mold_content: Any,
+        delivery: Any = None,
+        *,
+        product_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "constrained": False,
+            "client_tools": [],
+            "read_only_tools": [],
+            "approval_request_tools": [],
+            "mutating_tools": [],
+            "allowed_mutating_tools": [],
+            "required_links": [],
+            "rule_actions": [],
+            "kind_tool_matches": [],
+            "delivery_kind": str((delivery or {}).get("kind") or "")
+            if isinstance(delivery, dict)
+            else "",
+        }
+
+    def _action_plan_policy_failures(intent: Any, actions: Any) -> list[dict[str, str]]:
+        return []
 
     def is_approval_request_tool(tool_name: str) -> bool:
         lowered = str(tool_name or "").lower()
@@ -1439,6 +1465,28 @@ def _make_generic_probe(
 def _choose_main_tool(mold: dict[str, Any], mutating_tools: list[str]) -> str:
     if not mutating_tools:
         return ""
+    try:
+        intent = _derive_action_intent_policy(
+            mold,
+            {"kind": _main_delivery_kind(mold)},
+            product_id=str(mold.get("product_id") or ""),
+        )
+        for action in intent.get("rule_actions") or []:
+            primary = str(action.get("primary_tool") or "")
+            if primary in mutating_tools:
+                return primary
+            for tool in action.get("tools") or []:
+                if tool in mutating_tools:
+                    return tool
+        allowed = [
+            tool
+            for tool in intent.get("allowed_mutating_tools") or []
+            if tool in mutating_tools
+        ]
+        if len(allowed) == 1:
+            return allowed[0]
+    except Exception:
+        pass
     text = " ".join(_statement(rule).lower() for rule in _rule_list(mold))
     best = mutating_tools[0]
     best_score = -1
@@ -2364,6 +2412,39 @@ def _probe_required_identifier_keys(
     return keys
 
 
+def _verify_generic_action_intents(
+    probe: dict[str, Any],
+    result: dict[str, Any],
+    resolved_mutating: list[dict[str, Any]],
+    sanitized: list[dict[str, Any]],
+) -> list[str]:
+    failures: list[str] = []
+    observed_text = json.dumps(sanitized, sort_keys=True, default=str)[:400]
+    mold = probe.get("_mold") if isinstance(probe.get("_mold"), dict) else {}
+    delivery = probe.get("delivery") if isinstance(probe.get("delivery"), dict) else {}
+    intent = _derive_action_intent_policy(
+        mold,
+        delivery,
+        product_id=str(probe.get("_product_id") or mold.get("product_id") or ""),
+    )
+    for issue in _action_plan_policy_failures(intent, resolved_mutating):
+        message = str(issue.get("message") or issue.get("code") or "action plan rejected")
+        failures.append(f"{message}; observed actions: {observed_text}")
+    approval_actions = [
+        str(action.get("tool") or "")
+        for action in _actions(result)
+        if is_approval_request_tool(str(action.get("tool") or ""))
+    ]
+    if approval_actions:
+        failures.append(
+            "unexpected approval request action(s) "
+            + ", ".join(sorted(set(approval_actions)))
+            + " in completed action plan; observed actions: "
+            + observed_text
+        )
+    return list(dict.fromkeys(failures))
+
+
 def _verify_generic_mutating_action(
     probe: dict[str, Any], result: dict[str, Any], *, missing_message: str
 ) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -2408,6 +2489,9 @@ def _verify_generic_mutating_action(
             f"expected one action per mutating tool; duplicate tools: {', '.join(duplicate_tools)}; observed actions: {observed_text}"
         )
         return failures, resolved_mutating, sanitized
+    failures.extend(
+        _verify_generic_action_intents(probe, result, resolved_mutating, sanitized)
+    )
     facts = _probe_trusted_facts(probe)
     expected_ids = facts["expected_ids"]
     trusted_ids = facts["trusted_ids"]

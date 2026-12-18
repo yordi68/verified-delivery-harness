@@ -450,6 +450,55 @@ def test_v11_freight_mutations_fail_generic_behavior(tmp_path):
             assert any("'other'" in message for message in result["errors"])
 
 
+def test_v14_dispatch_plus_cancel_fails_behavior_with_candidate_sha_and_clear_error(tmp_path):
+    schema = {
+        "type": "object",
+        "required": ["shipment_id", "amount_cents", "idempotency_key"],
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    mold = freight_mold(
+        service_contracts=[
+            {"name": "freight_dispatch", "input_schema": schema},
+            {"name": "freight_cancel", "input_schema": schema},
+        ]
+    )
+    source = freight_decision_source()
+    mutated = (
+        source.rstrip().removesuffix("return base")
+        + """base['actions'].append({'tool':'freight_cancel','arguments':{'shipment_id':shipment_id,'amount_cents':amount,'idempotency_key':'cancel:'+request_id}})
+    return base
+"""
+    )
+    result, sha = _evaluate(tmp_path / "v14-dispatch-cancel", mold, mutated)
+    assert result["passed"] is False
+    assert result["candidate_sha"] == sha
+    assert result["failed_rule_ids"]
+    assert any("freight_cancel" in message for message in result["errors"])
+    assert any("Contradictory/incompatible" in message for message in result["errors"])
+    assert any("not permitted" in message for message in result["errors"])
+    assert all(check["candidate_sha"] == sha for check in result["rule_checks"])
+    from harness.runtime.decision_policy import build_policy, validate_tool_call
+
+    delivery = {
+        "request_id": "test-1",
+        "kind": "freight.dispatch_requested",
+        "payload": {"shipment_id": "s-123", "amount_cents": 1200},
+    }
+    namespace: dict = {}
+    exec(mutated, namespace)
+    plan = namespace["evaluate"](delivery, {})
+    policy = build_policy(mold_content=mold, plan=plan, delivery=delivery)
+    action = plan["actions"][1]
+    blocked = validate_tool_call(policy, action["tool"], action["arguments"])
+    assert blocked is not None
+    assert blocked["code"] == "unauthorized_action"
+    assert "freight_cancel" in blocked["message"]
+
+
 def test_generic_probes_allow_valid_companion_action_and_reject_bad_companion(tmp_path):
     dispatch_schema = {
         "type": "object",
@@ -469,14 +518,19 @@ def test_generic_probes_allow_valid_companion_action_and_reject_bad_companion(tm
             "idempotency_key": {"type": "string"},
         },
     }
-    mold = freight_mold(
-        service_contracts=[
-            {"name": "freight_dispatch", "input_schema": dispatch_schema},
-            {"name": "freight_cancel", "input_schema": dispatch_schema},
-            {"name": "freight_notify", "input_schema": notify_schema},
-        ]
+    contracts = [
+        {"name": "freight_dispatch", "input_schema": dispatch_schema},
+        {"name": "freight_cancel", "input_schema": dispatch_schema},
+        {"name": "freight_notify", "input_schema": notify_schema},
+    ]
+    mold = freight_mold(service_contracts=contracts)
+    mold["rules"].append(
+        {
+            "id": "R3",
+            "statement": "Send a dispatch notification to the customer after each dispatch.",
+        }
     )
-    source = freight_decision_source()
+    source = freight_decision_source(rule_ids=("R1", "R2", "R3"))
     companion_action = (
         '        {\n'
         '            "tool": "freight_notify",\n'
@@ -498,6 +552,14 @@ def test_generic_probes_allow_valid_companion_action_and_reject_bad_companion(tm
     assert correct["failed_rule_ids"] == []
     assert correct["errors"] == []
 
+    dispatch_only, dispatch_only_sha = _evaluate(
+        tmp_path / "companion-missing", mold, source
+    )
+    assert dispatch_only["passed"] is False
+    assert dispatch_only["candidate_sha"] == dispatch_only_sha
+    assert any("missing required side effect" in message for message in dispatch_only["errors"])
+    assert any("freight_notify" in message for message in dispatch_only["errors"])
+
     wrong_shipment = companion_source.replace(
         '"shipment_id": shipment_id,\n                "message": "Dispatched "',
         '"shipment_id": "other",\n                "message": "Dispatched "',
@@ -508,6 +570,17 @@ def test_generic_probes_allow_valid_companion_action_and_reject_bad_companion(tm
     assert bad["candidate_sha"] == bad_sha
     assert any("does not match requested identifier" in message for message in bad["errors"])
     assert any("'other'" in message for message in bad["errors"])
+
+    unrequested_mold = freight_mold(service_contracts=contracts)
+    unrequested_source = freight_decision_source()
+    unrequested_companion = unrequested_source.replace(marker, marker + companion_action, 1)
+    unrequested, unrequested_sha = _evaluate(
+        tmp_path / "companion-unrequested", unrequested_mold, unrequested_companion
+    )
+    assert unrequested["passed"] is False
+    assert unrequested["candidate_sha"] == unrequested_sha
+    assert any("freight_notify" in message for message in unrequested["errors"])
+    assert any("not permitted" in message for message in unrequested["errors"])
 
 
 def test_generic_probes_align_runtime_approval_facts_and_lookup_catalog():

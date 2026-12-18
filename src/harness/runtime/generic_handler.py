@@ -36,6 +36,7 @@ from harness.runtime.decision_policy import (
     release_bound_version,
     release_info,
     trusted_identifiers,
+    validate_action_plan,
     validate_tool_call,
 )
 from harness.runtime.model_gateway import GatewayError, ModelGateway
@@ -3137,6 +3138,28 @@ class GenericRuntime:
             }
         requires_approval = bool(policy.get("requires_approval"))
         approved_context = approval_decision.startswith("approv")
+        defer_approval = bool(requires_approval and not approved_context)
+        preview_actions = [
+            {
+                "tool": action["tool"],
+                "arguments": _resolve_action_arguments(action["arguments"], steps),
+            }
+            for action in actions
+        ]
+        plan_block = validate_action_plan(
+            policy,
+            preview_actions,
+            defer_approval=defer_approval,
+        )
+        if plan_block is not None:
+            http_status = "deferred" if plan_block.get("code") == "approval_required" else "rejected"
+            return {
+                "kind": "finish",
+                "response": {
+                    "status": http_status,
+                    "summary": plan_block["message"],
+                },
+            }
         if requires_approval and not approved_context:
             approval_actions = [
                 action for action in actions if is_approval_request_tool(action["tool"])
@@ -3242,18 +3265,6 @@ class GenericRuntime:
             executable_actions = [
                 action for action in actions if not is_approval_request_tool(action["tool"])
             ]
-        for action in executable_actions:
-            resolved_preview = _resolve_action_arguments(action["arguments"], steps)
-            blocked = validate_tool_call(policy, action["tool"], resolved_preview)
-            if blocked is not None and blocked.get("code") != "subject_mismatch":
-                http_status = "deferred" if blocked.get("code") == "approval_required" else "rejected"
-                return {
-                    "kind": "finish",
-                    "response": {
-                        "status": http_status,
-                        "summary": blocked["message"],
-                    },
-                }
         successful_tools: set[str] = {
             str(step.get("tool"))
             for step in steps

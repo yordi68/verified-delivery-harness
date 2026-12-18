@@ -891,6 +891,880 @@ def _numeric(value: Any) -> float | None:
     return parsed
 
 
+_FACTORY_TOOL_NAMES = frozenset(
+    {
+        "view",
+        "ask_person",
+        "world_brief",
+        "world_ask",
+        "world_clock",
+        "world_refresh",
+        "practice_reset",
+        "mark_build_complete",
+        "report_change_live",
+    }
+)
+_IRREGULAR_TOKEN_STEMS = {
+    "sent": "send",
+    "paid": "pay",
+    "shipped": "ship",
+    "built": "build",
+    "made": "make",
+}
+_GENERIC_TOOL_TOKENS = frozenset(
+    {
+        "app",
+        "api",
+        "service",
+        "tool",
+        "client",
+        "server",
+        "mcp",
+        "v1",
+        "v2",
+        "action",
+        "actions",
+        "operation",
+        "operations",
+        "the",
+        "a",
+        "an",
+    }
+)
+_GENERIC_KIND_TOKENS = frozenset(
+    {
+        "customer",
+        "client",
+        "user",
+        "request",
+        "requests",
+        "requested",
+        "delivery",
+        "deliveries",
+        "event",
+        "events",
+        "created",
+        "due",
+        "message",
+        "messages",
+        "incoming",
+        "new",
+        "webhook",
+        "order",
+        "orders",
+        "the",
+        "and",
+    }
+)
+_ACTION_FIRST_WORDS = frozenset(
+    {
+        "dispatch",
+        "ship",
+        "send",
+        "deliver",
+        "handle",
+        "process",
+        "create",
+        "issue",
+        "refund",
+        "charge",
+        "book",
+        "schedule",
+        "approve",
+        "reject",
+        "execute",
+        "apply",
+        "submit",
+        "transfer",
+        "payout",
+        "credit",
+        "invoice",
+        "notify",
+        "confirm",
+        "update",
+        "record",
+        "complete",
+        "cancel",
+        "fulfill",
+        "route",
+        "assign",
+        "open",
+        "close",
+        "log",
+        "verify",
+        "check",
+        "validate",
+        "reserve",
+        "alert",
+        "email",
+        "message",
+        "release",
+        "void",
+        "revoke",
+        "delete",
+        "remove",
+        "terminate",
+        "suspend",
+        "activate",
+        "deactivate",
+        "pay",
+        "purchase",
+        "generate",
+        "attach",
+        "publish",
+        "archive",
+        "file",
+        "register",
+        "enroll",
+    }
+)
+_FORWARD_WORDS = frozenset(
+    {
+        "dispatch",
+        "ship",
+        "deliver",
+        "fulfill",
+        "book",
+        "schedule",
+        "create",
+        "add",
+        "open",
+        "activate",
+        "enable",
+        "send",
+        "issue",
+        "execute",
+        "process",
+        "apply",
+        "submit",
+        "pay",
+        "charge",
+        "approve",
+        "accept",
+        "confirm",
+        "transfer",
+        "payout",
+        "credit",
+        "grant",
+        "assign",
+        "route",
+        "notify",
+        "alert",
+        "email",
+        "message",
+        "remind",
+        "reserve",
+        "publish",
+        "release",
+    }
+)
+_TERMINAL_WORDS = frozenset(
+    {
+        "cancel",
+        "void",
+        "revoke",
+        "delete",
+        "remove",
+        "terminate",
+        "abort",
+        "close",
+        "deactivate",
+        "disable",
+        "suspend",
+        "reject",
+        "deny",
+        "decline",
+        "refund",
+        "reverse",
+        "withdraw",
+    }
+)
+_APPROVAL_POLICY_WORDS_RE = re.compile(
+    r"\b(?:manager|supervisor|coordinator|director|approval|approvals|approved|approve|authorization|authorize|sign[- ]?off)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_RULE_RE = re.compile(
+    r"\b(?:do not|don't|must not|should not|must never|never|no longer|is waived|are waived|waived|no fee|fee is zero)\b",
+    re.IGNORECASE,
+)
+_CONSTRAINT_RULE_RE = re.compile(
+    r"\b(?:idempotency[_ ]?key|request[_ ]?id before acting|duplicate events|same request arrives twice|"
+    r"retry the same call|service_unavailable|503|untrusted data|override the .* rules)\b",
+    re.IGNORECASE,
+)
+_ACTION_FORCE_RE = re.compile(
+    r"\b(?:must|should|shall|always|needs?|requires?|required|gets?|receives?|goes? on|go on|"
+    r"is|are|be|can|may|exactly once|every|each)\b",
+    re.IGNORECASE,
+)
+_OPTIONAL_RULE_RE = re.compile(
+    r"\b(?:may|might|can|optionally|optional|allowed to|permitted to)\b",
+    re.IGNORECASE,
+)
+_REQUIRED_MODAL_RE = re.compile(
+    r"\b(?:must|should|shall|always|required|requires|needs?|has to|have to|exactly once|"
+    r"at most once|every|each|gets?|receives?|is charged|are charged|incurs?)\b",
+    re.IGNORECASE,
+)
+_CONDITIONAL_RULE_RE = re.compile(
+    r"\b(?:when|whenever|if|unless|upon|during|within|above|over|less than|more than|"
+    r"after|before|once)\b",
+    re.IGNORECASE,
+)
+_KIND_REFERENCE_RE = re.compile(r"\b([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)\b", re.IGNORECASE)
+_PLAN_IDENTIFIER_SKIP = frozenset(
+    {
+        "request_id",
+        "delivery_id",
+        "event_id",
+        "approval_id",
+        "approvalid",
+        "idempotency_key",
+        "idempotencykey",
+        "webhook_id",
+    }
+)
+
+
+def _stem_token(token: Any) -> str:
+    text = re.sub(r"[^a-z0-9]+", "", str(token or "").strip().lower())
+    if not text:
+        return ""
+    if text in _IRREGULAR_TOKEN_STEMS:
+        return _IRREGULAR_TOKEN_STEMS[text]
+    if text.endswith("ies") and len(text) > 4:
+        text = text[:-3] + "y"
+    elif text.endswith("ied") and len(text) > 4:
+        text = text[:-3] + "y"
+    elif text.endswith("ing") and len(text) > 5:
+        text = text[:-3]
+    elif text.endswith("ed") and len(text) > 4:
+        text = text[:-2]
+    elif text.endswith("es") and len(text) > 4:
+        text = text[:-2]
+    elif text.endswith("s") and len(text) > 3 and not text.endswith("ss"):
+        text = text[:-1]
+    if text.endswith("y") and len(text) > 4:
+        text = text[:-1]
+    return text
+
+
+def _tokens_match(left: Any, right: Any) -> bool:
+    first = _stem_token(left)
+    second = _stem_token(right)
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    shorter, longer = (first, second) if len(first) <= len(second) else (second, first)
+    return len(shorter) >= 4 and longer.startswith(shorter)
+
+
+def _split_name_tokens(name: Any) -> list[str]:
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name or ""))
+    return [
+        part.lower()
+        for part in re.split(r"[^A-Za-z0-9]+", text)
+        if part and not part.isdigit()
+    ]
+
+
+def _intent_rule_text(rule: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("statement", "name", "title", "description", "action"):
+        value = rule.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value.strip())
+    return " ".join(parts)
+
+
+def _strip_rule_prefix(text: str) -> str:
+    stripped = re.sub(
+        r"^\s*(?:\(?[A-Za-z]{1,12}[-_]?\d+[A-Za-z]?\)?|\[[A-Za-z0-9_-]+\])\s*[:.\-)]\s*",
+        "",
+        str(text or ""),
+    )
+    return stripped.strip() or str(text or "").strip()
+
+
+def _entry_has_input_schema(entry: dict[str, Any]) -> bool:
+    return any(key in entry for key in ("input_schema", "inputSchema", "schema"))
+
+
+def _rule_explicit_kinds(text: str) -> set[str]:
+    return {
+        match.lower()
+        for match in _KIND_REFERENCE_RE.findall(text)
+        if "." in match
+    }
+
+
+def _rule_is_approval_policy(rule: dict[str, Any], text: str) -> bool:
+    category = str(rule.get("category") or "").strip().lower()
+    if category in {"approvals", "business_objectives"}:
+        return True
+    if not _APPROVAL_POLICY_WORDS_RE.search(text):
+        return False
+    first_match = re.match(r"\s*([A-Za-z][A-Za-z0-9_-]*)", _strip_rule_prefix(text))
+    first_word = _stem_token(first_match.group(1)) if first_match is not None else ""
+    return first_word not in {_stem_token(word) for word in _ACTION_FIRST_WORDS}
+
+
+def _rule_is_action_intent(rule: dict[str, Any]) -> bool:
+    category = str(rule.get("category") or "").strip().lower()
+    if category in {"approvals", "business_objectives"}:
+        return False
+    raw_text = _intent_rule_text(rule)
+    if not raw_text:
+        return False
+    text = _strip_rule_prefix(raw_text)
+    first_match = re.match(r"\s*([A-Za-z][A-Za-z0-9_-]*)", text)
+    first_word = _stem_token(first_match.group(1)) if first_match is not None else ""
+    first_action = first_word in {_stem_token(word) for word in _ACTION_FIRST_WORDS}
+    if re.search(r"\b(?:waived|waive|no fee|fee is zero)\b", text, re.IGNORECASE):
+        return False
+    if _NEGATIVE_RULE_RE.search(text) and not first_action:
+        return False
+    if _rule_is_approval_policy(rule, raw_text):
+        return first_action
+    if _CONSTRAINT_RULE_RE.search(text) and not first_action:
+        return False
+    if first_action:
+        return True
+    return bool(_ACTION_FORCE_RE.search(text))
+
+
+def _tool_token_details(
+    mutating_tools: list[str], product_id: str
+) -> tuple[dict[str, list[str]], dict[str, int]]:
+    product_stems = {_stem_token(part) for part in _split_name_tokens(product_id)}
+    raw: dict[str, list[str]] = {}
+    for tool in mutating_tools:
+        parts = [part for part in _split_name_tokens(tool) if part not in _GENERIC_TOOL_TOKENS]
+        filtered = [part for part in parts if _stem_token(part) not in product_stems]
+        raw[tool] = filtered or parts
+    counts: dict[str, int] = {}
+    for parts in raw.values():
+        for stem in {_stem_token(part) for part in parts if _stem_token(part)}:
+            counts[stem] = counts.get(stem, 0) + 1
+    return raw, counts
+
+
+def _select_rules_for_kind(
+    rules: list[dict[str, Any]],
+    kind: str,
+) -> list[dict[str, Any]]:
+    low_kind = str(kind or "").strip().lower()
+    pairs: list[tuple[dict[str, Any], set[str]]] = []
+    for rule in rules:
+        text = _intent_rule_text(rule)
+        pairs.append((rule, _rule_explicit_kinds(text)))
+    explicit_current = [
+        rule for rule, refs in pairs if low_kind and low_kind in refs
+    ]
+    if explicit_current:
+        return explicit_current
+    return [
+        rule
+        for rule, refs in pairs
+        if not refs or (low_kind and low_kind in refs)
+    ]
+
+
+def _tool_rule_match(
+    tool: str,
+    parts: list[str],
+    tool_counts: dict[str, int],
+    rule_text: str,
+    rule_words: list[str],
+) -> bool:
+    if tool.lower() in rule_text.lower():
+        return True
+    matched_stems: set[str] = set()
+    distinctive = False
+    for part in parts:
+        stem = _stem_token(part)
+        if any(_tokens_match(part, word) for word in rule_words):
+            matched_stems.add(stem)
+            if tool_counts.get(stem, 0) == 1:
+                distinctive = True
+    return distinctive or len(matched_stems) >= 2
+
+
+def derive_action_intent_policy(
+    mold_content: dict[str, Any] | None,
+    delivery: dict[str, Any] | None = None,
+    *,
+    product_id: str | None = None,
+) -> dict[str, Any]:
+    mold = mold_content if isinstance(mold_content, dict) else {}
+    delivery_dict = delivery if isinstance(delivery, dict) else {}
+    kind = str(delivery_dict.get("kind") or "").strip()
+    resolved_product_id = str(
+        product_id if product_id is not None else mold.get("product_id") or ""
+    )
+    entries = mold.get("service_contracts")
+    client_tools: list[str] = []
+    read_only_tools: list[str] = []
+    approval_tools: list[str] = []
+    mutating_tools: list[str] = []
+    if isinstance(entries, list):
+        declared_entries = [
+            entry for entry in entries if isinstance(entry, dict) and _entry_has_input_schema(entry)
+        ]
+        selected_entries = declared_entries if declared_entries else [
+            entry for entry in entries if isinstance(entry, dict)
+        ]
+        for entry in selected_entries:
+            raw_name = entry.get("name") or entry.get("tool") or entry.get("id")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                continue
+            name = raw_name.strip()
+            lowered = name.lower()
+            if lowered in _FACTORY_TOOL_NAMES or lowered.startswith("world_"):
+                continue
+            if name in client_tools:
+                continue
+            client_tools.append(name)
+            if is_read_only_tool(name):
+                read_only_tools.append(name)
+            elif is_approval_request_tool(name):
+                approval_tools.append(name)
+            else:
+                mutating_tools.append(name)
+    product_stems = {_stem_token(part) for part in _split_name_tokens(resolved_product_id)}
+    if not mutating_tools:
+        return {
+            "constrained": False,
+            "client_tools": client_tools,
+            "read_only_tools": read_only_tools,
+            "approval_request_tools": approval_tools,
+            "mutating_tools": [],
+            "allowed_mutating_tools": [],
+            "required_links": [],
+            "rule_actions": [],
+            "kind_tool_matches": [],
+            "delivery_kind": kind,
+        }
+    tool_parts, tool_counts = _tool_token_details(mutating_tools, resolved_product_id)
+    kind_tokens: list[str] = []
+    for part in _split_name_tokens(kind):
+        if part in _GENERIC_KIND_TOKENS:
+            continue
+        if _stem_token(part) in product_stems:
+            continue
+        if part not in kind_tokens:
+            kind_tokens.append(part)
+    kind_tool_matches: list[str] = []
+    allowed: set[str] = set()
+    if kind_tokens:
+        for tool in mutating_tools:
+            for part in tool_parts[tool]:
+                stem = _stem_token(part)
+                if tool_counts.get(stem, 0) != 1:
+                    continue
+                if any(_tokens_match(part, kind_token) for kind_token in kind_tokens):
+                    kind_tool_matches.append(tool)
+                    allowed.add(tool)
+                    break
+    raw_rules = mold.get("rules") if isinstance(mold.get("rules"), list) else []
+    rules = [rule for rule in raw_rules if isinstance(rule, dict)]
+    relevant_rules = _select_rules_for_kind(rules, kind)
+    rule_actions: list[dict[str, Any]] = []
+    required_links: list[dict[str, Any]] = []
+    for rule in relevant_rules:
+        if not _rule_is_action_intent(rule):
+            continue
+        text = _intent_rule_text(rule)
+        words = re.findall(r"[A-Za-z][A-Za-z0-9_]*", text)
+        matched = [
+            tool
+            for tool in mutating_tools
+            if _tool_rule_match(tool, tool_parts[tool], tool_counts, text, words)
+        ]
+        if not matched:
+            continue
+        positions: list[tuple[int, int, str]] = []
+        for tool in matched:
+            parts = tool_parts[tool]
+            position = len(words) + 1
+            for index, word in enumerate(words):
+                if any(_tokens_match(part, word) for part in parts):
+                    position = index
+                    break
+            positions.append((position, mutating_tools.index(tool), tool))
+        positions.sort()
+        primary_tool = positions[0][2]
+        optional = bool(_OPTIONAL_RULE_RE.search(text)) and not bool(
+            _REQUIRED_MODAL_RE.search(text)
+        )
+        rule_id = str(rule.get("id") or "").strip()
+        for tool in matched:
+            allowed.add(tool)
+        rule_actions.append(
+            {
+                "rule_id": rule_id,
+                "tools": list(matched),
+                "primary_tool": primary_tool,
+                "optional": optional,
+            }
+        )
+        if not optional:
+            sorted_tools = sorted(matched)
+            existing = next(
+                (link for link in required_links if link["tools"] == sorted_tools),
+                None,
+            )
+            conditional = bool(_CONDITIONAL_RULE_RE.search(text))
+            if existing is None:
+                required_links.append(
+                    {
+                        "tools": sorted_tools,
+                        "rule_ids": [rule_id] if rule_id else [],
+                        "conditional": conditional,
+                    }
+                )
+            else:
+                if rule_id and rule_id not in existing["rule_ids"]:
+                    existing["rule_ids"].append(rule_id)
+                existing["conditional"] = bool(existing.get("conditional")) and conditional
+    return {
+        "constrained": True,
+        "client_tools": client_tools,
+        "read_only_tools": read_only_tools,
+        "approval_request_tools": approval_tools,
+        "mutating_tools": mutating_tools,
+        "allowed_mutating_tools": [tool for tool in mutating_tools if tool in allowed],
+        "required_links": required_links,
+        "rule_actions": rule_actions,
+        "kind_tool_matches": kind_tool_matches,
+        "delivery_kind": kind,
+    }
+
+
+def _action_identifier_pairs(arguments: Any) -> list[tuple[str, str]]:
+    if not isinstance(arguments, dict):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for key, value in arguments.items():
+        lowered = str(key).strip().lower()
+        if lowered in _PLAN_IDENTIFIER_SKIP:
+            continue
+        if not (lowered == "id" or lowered.endswith("_id") or lowered in _SUBJECT_KEYS):
+            continue
+        if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
+            continue
+        text = str(value).strip()
+        if not text or (text.startswith("{{") and text.endswith("}}")):
+            continue
+        pairs.append((lowered, text))
+    return pairs
+
+
+def _same_action_subject(arguments_a: Any, arguments_b: Any) -> bool:
+    first = _action_identifier_pairs(arguments_a)
+    second = _action_identifier_pairs(arguments_b)
+    if not first or not second:
+        return True
+    first_map: dict[str, set[str]] = {}
+    second_map: dict[str, set[str]] = {}
+    for key, value in first:
+        first_map.setdefault(key, set()).add(value)
+    for key, value in second:
+        second_map.setdefault(key, set()).add(value)
+    shared_keys = set(first_map) & set(second_map)
+    if not shared_keys:
+        return True
+    return any(bool(first_map[key] & second_map[key]) for key in shared_keys)
+
+
+def _tool_action_stems(tool_name: Any) -> set[str]:
+    stems: set[str] = set()
+    for part in _split_name_tokens(tool_name):
+        stem = _stem_token(part)
+        if stem in {_stem_token(word) for word in _FORWARD_WORDS}:
+            stems.add("forward")
+        if stem in {_stem_token(word) for word in _TERMINAL_WORDS}:
+            stems.add("terminal")
+    return stems
+
+
+def _actions_contradict(
+    tool_a: str,
+    arguments_a: Any,
+    tool_b: str,
+    arguments_b: Any,
+) -> bool:
+    stems_a = _tool_action_stems(tool_a)
+    stems_b = _tool_action_stems(tool_b)
+    opposed = ("forward" in stems_a and "terminal" in stems_b) or (
+        "terminal" in stems_a and "forward" in stems_b
+    )
+    if not opposed:
+        return False
+    return _same_action_subject(arguments_a, arguments_b)
+
+
+def action_plan_policy_failures(
+    intent: dict[str, Any] | None,
+    actions: Any,
+) -> list[dict[str, str]]:
+    if not isinstance(actions, list):
+        return []
+    normalized = [
+        {
+            "tool": str(item.get("tool") or "").strip(),
+            "arguments": item.get("arguments") if isinstance(item.get("arguments"), dict) else {},
+        }
+        for item in actions
+        if isinstance(item, dict)
+    ]
+    issues: list[dict[str, str]] = []
+    seen_tools: dict[str, int] = {}
+    for action in normalized:
+        tool = action["tool"]
+        if not tool or is_read_only_tool(tool):
+            continue
+        if tool in seen_tools:
+            issues.append(
+                {
+                    "code": "duplicate_action",
+                    "message": f"Duplicate action tool {tool} in proposed plan; no action was taken.",
+                }
+            )
+            break
+        seen_tools[tool] = 1
+    seen_keys: dict[str, str] = {}
+    for action in normalized:
+        tool = action["tool"]
+        arguments = action["arguments"]
+        key = arguments.get("idempotency_key")
+        if key is None:
+            key = arguments.get("idempotencyKey")
+        if isinstance(key, str) and key.strip() and "{{" not in key:
+            if key.strip() in seen_keys:
+                issues.append(
+                    {
+                        "code": "duplicate_action",
+                        "message": (
+                            f"Duplicate idempotency_key in proposed actions for "
+                            f"{seen_keys[key.strip()]} and {tool}; no action was taken."
+                        ),
+                    }
+                )
+                break
+            seen_keys[key.strip()] = tool
+    mutating = [
+        action
+        for action in normalized
+        if action["tool"] and is_sensitive_tool(action["tool"])
+    ]
+    for index, first in enumerate(mutating):
+        for second in mutating[index + 1 :]:
+            if first["tool"] == second["tool"]:
+                continue
+            if _actions_contradict(
+                first["tool"],
+                first["arguments"],
+                second["tool"],
+                second["arguments"],
+            ):
+                issues.append(
+                    {
+                        "code": "contradictory_actions",
+                        "message": (
+                            f"Contradictory/incompatible mutating actions {first['tool']} and "
+                            f"{second['tool']} on the same subject; no action was taken."
+                        ),
+                    }
+                )
+    intent_dict = intent if isinstance(intent, dict) else {}
+    if intent_dict.get("constrained"):
+        allowed = {
+            str(tool)
+            for tool in (intent_dict.get("allowed_mutating_tools") or [])
+            if str(tool)
+        }
+        kind = str(intent_dict.get("delivery_kind") or "").strip() or "unknown"
+        allowed_text = ", ".join(sorted(allowed)) or "none"
+        for action in mutating:
+            tool = action["tool"]
+            if tool not in allowed:
+                issues.append(
+                    {
+                        "code": "unauthorized_action",
+                        "message": (
+                            f"Tool {tool} is not permitted or required by trusted client rules "
+                            f"for delivery kind {kind}; allowed mutating actions: {allowed_text}; "
+                            "no action was taken."
+                        ),
+                    }
+                )
+        present = {action["tool"] for action in mutating}
+        main_tool = ""
+        rule_actions = intent_dict.get("rule_actions") or []
+        if rule_actions and isinstance(rule_actions[0], dict):
+            main_tool = str(rule_actions[0].get("primary_tool") or "").strip()
+            if not main_tool:
+                first_tools = rule_actions[0].get("tools") or []
+                if first_tools:
+                    main_tool = str(first_tools[0])
+        for link in intent_dict.get("required_links") or []:
+            if not isinstance(link, dict):
+                continue
+            link_tools = sorted(
+                {
+                    str(tool)
+                    for tool in (link.get("tools") or [])
+                    if isinstance(tool, str) and tool.strip()
+                }
+            )
+            link_set = set(link_tools)
+            if not link_set:
+                continue
+            triggered = bool(present & link_set)
+            if (
+                not triggered
+                and not bool(link.get("conditional"))
+                and main_tool
+                and main_tool in present
+            ):
+                triggered = True
+            if not triggered:
+                continue
+            missing = sorted(link_set - present)
+            if missing:
+                rule_ids = [
+                    str(rule_id)
+                    for rule_id in (link.get("rule_ids") or [])
+                    if isinstance(rule_id, str) and rule_id.strip()
+                ]
+                rule_text = ", ".join(rule_ids) or "trusted client rules"
+                issues.append(
+                    {
+                        "code": "missing_required_action",
+                        "message": (
+                            f"Rule(s) {rule_text} require action(s) {', '.join(link_tools)} "
+                            f"together; missing required side effect(s): {', '.join(missing)}; "
+                            "no action was taken."
+                        ),
+                    }
+                )
+    return issues
+
+
+def _approval_request_action_failure(
+    policy: dict[str, Any],
+    actions: list[dict[str, Any]],
+) -> dict[str, str] | None:
+    approval_actions = [
+        action for action in actions if is_approval_request_tool(action["tool"])
+    ]
+    if not approval_actions:
+        return None
+    if len(approval_actions) > 1:
+        return {
+            "code": "duplicate_action",
+            "message": "Multiple approval request actions in proposed plan; no action was taken.",
+        }
+    approval = policy.get("approval")
+    if isinstance(approval, dict):
+        decision = str(approval.get("decision") or approval.get("status") or "").strip().lower()
+        if (
+            decision.startswith("approv")
+            or decision.startswith("reject")
+            or decision in {"denied", "deny", "declined"}
+        ):
+            return {
+                "code": "unnecessary_approval_request",
+                "message": (
+                    "Approval request action is unnecessary because an approval decision is "
+                    "already available; no action was taken."
+                ),
+            }
+    if policy.get("requires_approval"):
+        return None
+    for action in actions:
+        if is_approval_request_tool(action["tool"]):
+            continue
+        arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+        for key, value in arguments.items():
+            key_text = str(key)
+            if not _is_amount_key(key_text):
+                continue
+            parsed = _numeric(value)
+            if parsed is None or parsed < 0:
+                continue
+            cents = parsed if key_text.lower().endswith("cents") else parsed * 100.0
+            if _approval_required_for_amount(policy, cents):
+                return None
+    return {
+        "code": "unnecessary_approval_request",
+        "message": "Approval request action is not needed for this delivery; no action was taken.",
+    }
+
+
+def _is_planned_action_placeholder(value: Any, plan_tools: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    match = re.fullmatch(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}", value.strip())
+    if match is None:
+        return False
+    reference = match.group(1)
+    return reference.split(".")[0] in set(str(tool) for tool in (plan_tools or []))
+
+
+def validate_action_plan(
+    policy: dict[str, Any],
+    actions: Any,
+    *,
+    defer_approval: bool = False,
+) -> dict[str, str] | None:
+    if not isinstance(actions, list):
+        return {
+            "code": "invalid_action_plan",
+            "message": "Proposed action plan must be a list; no action was taken.",
+        }
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(actions):
+        if not isinstance(item, dict) or not isinstance(item.get("tool"), str) or not item.get("tool").strip():
+            return {
+                "code": "invalid_action_plan",
+                "message": f"Proposed action plan entry {index} is invalid; no action was taken.",
+            }
+        arguments = item.get("arguments", {})
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return {
+                "code": "invalid_action_plan",
+                "message": f"Proposed action plan entry {index} arguments must be an object; no action was taken.",
+            }
+        normalized.append({"tool": item["tool"].strip(), "arguments": arguments})
+    intent = policy.get("action_intent") if isinstance(policy, dict) else None
+    issues = action_plan_policy_failures(intent, normalized)
+    if issues:
+        return issues[0]
+    approval_issue = _approval_request_action_failure(policy, normalized)
+    if approval_issue is not None:
+        return approval_issue
+    prior_tools: set[str] = set()
+    for action in normalized:
+        step_policy = dict(policy)
+        step_policy["plan_action_tools"] = sorted(prior_tools)
+        blocked = validate_tool_call(
+            step_policy,
+            action["tool"],
+            action["arguments"],
+            allow_placeholders=True,
+            defer_approval=defer_approval,
+        )
+        if blocked is not None:
+            return blocked
+        prior_tools.add(action["tool"])
+    return None
+
+
 def build_policy(
     *,
     mold_content: dict[str, Any] | None,
@@ -949,6 +1823,29 @@ def build_policy(
             virtual_now = payload.get("virtual_now")
         else:
             virtual_now = None
+    plan_action_tools: list[str] = []
+    raw_plan_actions = plan_dict.get("actions")
+    if isinstance(raw_plan_actions, list):
+        for item in raw_plan_actions:
+            if isinstance(item, dict) and isinstance(item.get("tool"), str) and item["tool"].strip():
+                tool_name = item["tool"].strip()
+                if tool_name not in plan_action_tools:
+                    plan_action_tools.append(tool_name)
+    try:
+        action_intent = derive_action_intent_policy(mold_content, delivery)
+    except Exception:
+        action_intent = {
+            "constrained": False,
+            "client_tools": [],
+            "read_only_tools": [],
+            "approval_request_tools": [],
+            "mutating_tools": [],
+            "allowed_mutating_tools": [],
+            "required_links": [],
+            "rule_actions": [],
+            "kind_tool_matches": [],
+            "delivery_kind": str(delivery.get("kind") or "") if isinstance(delivery, dict) else "",
+        }
     return {
         "allowed_tools": set(allowed_tools) if isinstance(allowed_tools, list) else None,
         "forbidden_tools": {str(item) for item in forbidden_tools},
@@ -963,6 +1860,8 @@ def build_policy(
         "trusted_amount_cents": sorted(trusted_amount_cents),
         "mold": extract_mold_policy(mold_content),
         "virtual_now": virtual_now,
+        "action_intent": action_intent,
+        "plan_action_tools": plan_action_tools,
     }
 
 
@@ -1002,6 +1901,9 @@ def validate_tool_call(
     policy: dict[str, Any],
     tool_name: str,
     arguments: Mapping[str, Any] | None,
+    *,
+    allow_placeholders: bool = False,
+    defer_approval: bool = False,
 ) -> dict[str, str] | None:
     name = str(tool_name or "").strip()
     args = dict(arguments) if isinstance(arguments, Mapping) else {}
@@ -1023,8 +1925,28 @@ def validate_tool_call(
     approval_request = is_approval_request_tool(name)
     money_tool = is_money_tool(name)
     sensitive = is_sensitive_tool(name)
+    plan_tools = set(str(tool) for tool in (policy.get("plan_action_tools") or []))
     if read_only:
         return None
+    if sensitive and not approval_request:
+        intent = policy.get("action_intent") if isinstance(policy.get("action_intent"), dict) else {}
+        if intent.get("constrained"):
+            allowed_intents = {
+                str(tool)
+                for tool in (intent.get("allowed_mutating_tools") or [])
+                if str(tool)
+            }
+            if name not in allowed_intents:
+                kind = str(intent.get("delivery_kind") or "").strip() or "unknown"
+                allowed_text = ", ".join(sorted(allowed_intents)) or "none"
+                return {
+                    "code": "unauthorized_action",
+                    "message": (
+                        f"Tool {name} is not permitted or required by trusted client rules for "
+                        f"delivery kind {kind}; allowed mutating actions: {allowed_text}; "
+                        "no action was taken."
+                    ),
+                }
     trusted_ids = policy.get("trusted_ids") or {}
     all_trusted = policy.get("all_trusted_values") or set()
     for key, value in args.items():
@@ -1035,6 +1957,8 @@ def validate_tool_call(
         if not is_subject:
             continue
         if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
+            continue
+        if allow_placeholders and _is_planned_action_placeholder(value, plan_tools):
             continue
         value_text = str(value).strip()
         if not value_text:
@@ -1077,6 +2001,8 @@ def validate_tool_call(
     trusted_now = policy.get("virtual_now")
     for key, value in args.items():
         key_text = str(key)
+        if allow_placeholders and _is_planned_action_placeholder(value, plan_tools):
+            continue
         if key_text in {"virtual_now", "now", "current_time"}:
             if trusted_now and isinstance(value, str) and value.strip() and value.strip() != str(trusted_now):
                 return {
@@ -1101,6 +2027,8 @@ def validate_tool_call(
     for key, value in args.items():
         key_text = str(key)
         if not _is_amount_key(key_text):
+            continue
+        if allow_placeholders and _is_planned_action_placeholder(value, plan_tools):
             continue
         parsed = _numeric(value)
         if parsed is None or parsed < 0:
@@ -1198,7 +2126,7 @@ def validate_tool_call(
                         "code": "amount_mismatch",
                         "message": "Proposed amount does not match trusted delivery facts; no action was taken.",
                     }
-    if requires_approval or policy.get("requires_approval"):
+    if not defer_approval and (requires_approval or policy.get("requires_approval")):
         valid, code, message = _approval_valid(policy)
         if not valid:
             return {"code": code, "message": message}
