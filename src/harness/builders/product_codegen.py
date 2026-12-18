@@ -3491,9 +3491,9 @@ def public_contract(
             + ticket_search_guidance
             + " from lookup_tools with the trusted order id, customer id, or query before acting on the "
             "ticket. Read the returned id list from either a JSON array or an object envelope containing "
-            "ticket_ids, ids, tickets, or results arrays. If search returns another existing record id "
+            "ticket_ids, ids, tickets, or results arrays. If search returns another returned record id "
             "different from the active ticket id (for example an earlier ticket for the same order or "
-            "customer), treat the active ticket as a duplicate and use that other record id as the target "
+            "customer), treat the active ticket as a duplicate and use that another returned record id as the target "
             "argument (for example "
             + merge_into_guidance
             + " via "
