@@ -2121,14 +2121,25 @@ def _rule_entries_for_action_policy(
     return entries
 
 
-def _derive_action_validation_context(
+def _combined_policy_kind_tools(policy: dict[str, Any]) -> list[str]:
+    combined: list[str] = []
+    for key in ("allowed_mutating_tools", "allowed_approval_request_tools"):
+        for tool in policy.get(key) or []:
+            if isinstance(tool, str) and tool not in combined:
+                combined.append(tool)
+    for tool in policy.get("kind_tool_matches") or []:
+        if isinstance(tool, str) and tool not in combined:
+            combined.append(tool)
+    return combined
+
+
+def _context_from_intent_policy(
     mold: dict[str, Any],
     contract: dict[str, Any],
 ) -> dict[str, Any]:
+    from harness.runtime.decision_policy import derive_action_intent_policy
+
     schemas = _contract_schema_map(contract or {})
-    tool_profiles = {
-        str(name): _tool_action_profile(str(name), spec) for name, spec in schemas.items()
-    }
     kind_entries: list[dict[str, str]] = []
     seen: set[str] = set()
     for entry in mold.get("delivery_types") or []:
@@ -2141,72 +2152,65 @@ def _derive_action_validation_context(
         if kind in seen:
             continue
         seen.add(kind)
-        kind_entries.append(
-            {
-                "kind": kind,
-                "description": str(entry.get("description") or ""),
-            }
-        )
+        kind_entries.append({"kind": kind, "description": str(entry.get("description") or "")})
     if not kind_entries:
         kind_entries.append({"kind": "customer_request", "description": ""})
-    kind_names = [entry["kind"] for entry in kind_entries]
-    rule_entries = _rule_entries_for_action_policy(mold, kind_names)
-    kind_tokens: dict[str, set[str]] = {}
-    for entry in kind_entries:
-        tokens: set[str] = set()
-        for token in _word_tokens(entry["kind"] + " " + entry["description"]):
-            normalized = _topic_token(token)
-            if normalized and normalized not in _TOPIC_STOPWORDS:
-                tokens.add(normalized)
-        kind_tokens[entry["kind"]] = tokens
-    rule_scores: list[dict[str, int]] = []
-    for rule_info in rule_entries:
-        scores: dict[str, int] = {}
-        for kind in kind_names:
-            if rule_info["explicit_kinds"]:
-                scores[kind] = 1 if kind in rule_info["explicit_kinds"] else -1
-                continue
-            score = 0
-            for token, weight in rule_info["topic_weights"].items():
-                if token in kind_tokens[kind]:
-                    score += weight
-            scores[kind] = score
-        rule_scores.append(scores)
+    product_id = str(mold.get("product_id") or "")
+    tool_profiles: dict[str, dict[str, Any]] = {}
     kinds: dict[str, dict[str, Any]] = {}
     for entry in kind_entries:
         kind = entry["kind"]
-        allowed_intents: set[str] = set()
-        for token in _word_tokens(kind + " " + entry["description"]):
-            if token in _KIND_DIRECT_SKIP_TOKENS:
+        policy = derive_action_intent_policy(
+            mold,
+            {"kind": kind},
+            product_id=product_id,
+            contract={"tool_schemas": schemas},
+        )
+        for name, profile in (policy.get("profiles") or {}).items():
+            if not isinstance(profile, dict):
                 continue
-            allowed_intents.update(_ACTION_TOKEN_INTENTS.get(token, ()))
-        applicable_rules: list[dict[str, Any]] = []
-        for index, rule_info in enumerate(rule_entries):
-            scores = rule_scores[index]
-            if rule_info["explicit_kinds"]:
-                applies = kind in rule_info["explicit_kinds"]
-            elif rule_info.get("external_scoped"):
-                applies = False
-            else:
-                max_score = max(scores.values()) if scores else 0
-                applies = max_score <= 0 or scores.get(kind, 0) == max_score
-            if not applies:
+            classification = profile.get("classification")
+            mutating = classification != "read_only"
+            intents = set(profile.get("canonical") or set())
+            if classification == "approval_request":
+                intents.add("approval")
+            if name not in tool_profiles:
+                tool_profiles[name] = {
+                    "name": name,
+                    "mutating": mutating,
+                    "intents": frozenset(intents),
+                    "description": str(profile.get("description") or ""),
+                }
+        allowed_tools = set(_combined_policy_kind_tools(policy))
+        rules_for_kind: list[dict[str, Any]] = []
+        for intent in policy.get("intents") or []:
+            if not isinstance(intent, dict):
                 continue
-            allowed_intents.update(rule_info["intents"])
-            applicable_rules.append(rule_info)
-        explicit_tools: set[str] = set()
-        for rule_info in applicable_rules:
-            lower = rule_info["text"].lower()
-            for tool_name in tool_profiles:
-                if tool_name.lower() in lower:
-                    explicit_tools.add(tool_name)
+            intent_tools = set(intent.get("tools") or []) | set(intent.get("approval_tools") or [])
+            rules_for_kind.append(
+                {
+                    "id": intent.get("rule_id"),
+                    "intents": frozenset(intent_tools),
+                    "text": str(intent.get("statement") or ""),
+                }
+            )
         kinds[kind] = {
             "kind": kind,
-            "allowed_intents": allowed_intents,
-            "rules": applicable_rules,
-            "explicit_tools": explicit_tools,
+            "allowed_intents": set(),
+            "allowed_tools": allowed_tools,
+            "approval_tools": set(policy.get("allowed_approval_request_tools") or []),
+            "rules": rules_for_kind,
+            "explicit_tools": allowed_tools,
+            "policy": policy,
         }
     return {"tools": tool_profiles, "kinds": kinds}
+
+
+def _derive_action_validation_context(
+    mold: dict[str, Any],
+    contract: dict[str, Any],
+) -> dict[str, Any]:
+    return _context_from_intent_policy(mold, contract)
 
 
 def _delivery_kind_action_policy(
@@ -2215,7 +2219,7 @@ def _delivery_kind_action_policy(
 ) -> dict[str, Any]:
     if not isinstance(mold, dict) or not mold:
         return {}
-    context = _derive_action_validation_context(mold, contract)
+    context = _context_from_intent_policy(mold, contract)
     tools = context.get("tools") if isinstance(context.get("tools"), dict) else {}
     kinds = context.get("kinds") if isinstance(context.get("kinds"), dict) else {}
     read_only = sorted(
@@ -2227,18 +2231,41 @@ def _delivery_kind_action_policy(
     for kind, kind_profile in kinds.items():
         if not isinstance(kind_profile, dict):
             continue
-        allowed: list[str] = []
-        for tool_name, profile in tools.items():
-            if not isinstance(profile, dict) or not profile.get("mutating"):
-                continue
-            if _action_allowed(str(tool_name), profile, kind_profile):
-                allowed.append(str(tool_name))
-        allowed_mutating = sorted(allowed)
+        allowed_mutating = sorted(
+            {
+                str(tool_name)
+                for tool_name in kind_profile.get("allowed_tools") or []
+                if tool_name in tools and tools[tool_name].get("mutating")
+            }
+            | {
+                str(tool_name)
+                for tool_name in kind_profile.get("approval_tools") or []
+                if tool_name in tools
+            }
+        )
         policy[str(kind)] = {
             "allowed_mutating_tools": allowed_mutating,
             "allowed_tools": sorted([*allowed_mutating, *read_only]),
         }
     return policy
+
+
+def _action_allowed(
+    tool_name: str,
+    profile: dict[str, Any],
+    kind_profile: dict[str, Any],
+) -> bool:
+    if not profile.get("mutating"):
+        return True
+    allowed_tools = kind_profile.get("allowed_tools")
+    if isinstance(allowed_tools, (set, list, tuple)):
+        return tool_name in allowed_tools
+    if tool_name in (kind_profile.get("explicit_tools") or set()):
+        return True
+    intents = profile.get("intents") or frozenset()
+    if not intents:
+        return False
+    return bool(intents & (kind_profile.get("allowed_intents") or set()))
 
 
 def _action_subject(action: dict[str, Any]) -> dict[str, str]:
@@ -2327,21 +2354,6 @@ def _explicit_sequence_allowed(
         if lower_tool_a in text and lower_tool_b in text:
             return True
     return False
-
-
-def _action_allowed(
-    tool_name: str,
-    profile: dict[str, Any],
-    kind_profile: dict[str, Any],
-) -> bool:
-    if not profile.get("mutating"):
-        return True
-    if tool_name in (kind_profile.get("explicit_tools") or set()):
-        return True
-    intents = profile.get("intents") or frozenset()
-    if not intents:
-        return False
-    return bool(intents & (kind_profile.get("allowed_intents") or set()))
 
 
 def _validate_plan_action_semantics(
@@ -2476,7 +2488,7 @@ def _validate_sample_behavior(
             "approval": copy.deepcopy(approval_fact),
             "virtual_now": virtual_now,
         }
-        for round_index in range(3):
+        for round_index in range(4):
             try:
                 plan = evaluate_fn(copy.deepcopy(delivery), copy.deepcopy(facts))
             except Exception as exc:
@@ -2520,7 +2532,7 @@ def _validate_sample_behavior(
             lookup_steps = plan.get("lookup")
             if not isinstance(lookup_steps, list) or not lookup_steps:
                 return plan, payload
-            if round_index >= 2:
+            if round_index >= 3:
                 raise ValueError(f"decision module exceeded lookup rounds for kind {kind}")
             for step in lookup_steps:
                 if not isinstance(step, dict):
