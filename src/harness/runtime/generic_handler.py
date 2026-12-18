@@ -26,6 +26,7 @@ from harness.runtime.generic_planner import (
     prepare_tool_arguments,
 )
 from harness.runtime.decision_policy import (
+    MAX_LOOKUP_ROUNDS,
     DecisionModuleError,
     build_policy,
     decision_module_settings,
@@ -2978,7 +2979,7 @@ class GenericRuntime:
         lookup_results: dict[str, Any] = {}
         lookup_steps: list[dict[str, Any]] = []
         plan: dict[str, Any] | None = None
-        for round_index in range(4):
+        for round_index in range(MAX_LOOKUP_ROUNDS):
             if state.is_run_stopped(run_id):
                 return {
                     "kind": "finish",
@@ -3008,7 +3009,7 @@ class GenericRuntime:
                 }
             if not plan.get("lookup"):
                 break
-            if round_index >= 3:
+            if round_index >= MAX_LOOKUP_ROUNDS - 1:
                 return {
                     "kind": "finish",
                     "response": {

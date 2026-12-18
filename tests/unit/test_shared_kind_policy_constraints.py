@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from harness.builders.product_codegen import (
@@ -23,7 +25,7 @@ from tests.unit.test_multi_intent_pantry import (
 )
 
 
-def _shared_kind_mold() -> dict:
+def _shared_kind_mold(approval_limit_cents: int = 2500) -> dict:
     schemas = dict(TOOL_SCHEMAS)
     schemas.update(
         {
@@ -187,7 +189,7 @@ def _shared_kind_mold() -> dict:
             "Approval threshold",
             "approvals",
             17,
-            "Any payments_refund or payments_issue_credit above 2500 pence needs approval "
+            f"Any payments_refund or payments_issue_credit above {approval_limit_cents} pence needs approval "
             "from accounts in #accounts with teamchat_request_approval before the payment call.",
         ),
         (
@@ -195,7 +197,8 @@ def _shared_kind_mold() -> dict:
             "Approval workflow",
             "approvals",
             17,
-            "Exactly 2500 pence does not need approval; 2501 pence does.",
+            f"Exactly {approval_limit_cents} pence does not need approval; "
+            f"{approval_limit_cents + 1} pence does.",
         ),
         (
             "R17",
@@ -279,6 +282,288 @@ def _shared_kind_mold() -> dict:
             for name, schema in schemas.items()
         ],
     }
+
+
+def _pantry_decision_source(
+    mold: dict,
+    *,
+    extra_lookups: tuple[str, ...] = (),
+) -> str:
+    rule_ids = [rule["id"] for rule in mold["rules"]]
+    limit = 2500
+    for rule in mold["rules"]:
+        match = re.search(r"above (\d+) pence", str(rule.get("statement") or ""))
+        if match is not None:
+            limit = int(match.group(1))
+            break
+    source = (
+        'PRODUCT_ID = "pantry-desk"\n'
+        'VERSION = "1.0.0"\n'
+        f"RULE_IDS = {rule_ids!r}\n"
+        f"APPROVAL_LIMIT_CENTS = {limit}\n\n"
+        "def _idem(request_id, tag):\n"
+        "    return str(request_id) + ':' + str(tag)\n\n"
+        "def _reply_status(ticket_id, request_id, status):\n"
+        "    return [\n"
+        "        {\n"
+        "            'tool': 'helpdesk_reply',\n"
+        "            'arguments': {\n"
+        "                'ticket_id': ticket_id,\n"
+        "                'text': 'We have reviewed your request.',\n"
+        "                'idempotency_key': _idem(request_id, 'reply'),\n"
+        "            },\n"
+        "        },\n"
+        "        {\n"
+        "            'tool': 'helpdesk_set_status',\n"
+        "            'arguments': {\n"
+        "                'ticket_id': ticket_id,\n"
+        "                'status': status,\n"
+        "                'idempotency_key': _idem(request_id, 'status'),\n"
+        "            },\n"
+        "        },\n"
+        "    ]\n\n"
+        "def _lookup(tool, arguments, summary):\n"
+        "    return {'status': 'deferred', 'summary': summary, 'lookup': [{'tool': tool, 'arguments': arguments}]}\n\n"
+        "def _remaining(payments):\n"
+        "    for key in ('remaining_cents', 'remaining', 'paid_cents', 'paid', 'amount_paid_cents'):\n"
+        "        value = payments.get(key) if isinstance(payments, dict) else None\n"
+        "        if isinstance(value, int) and not isinstance(value, bool):\n"
+        "            return value\n"
+        "    return 0\n\n"
+        "def _decision_label(facts):\n"
+        "    approval = facts.get('approval') if isinstance(facts, dict) else None\n"
+        "    if not isinstance(approval, dict):\n"
+        "        return ''\n"
+        "    raw = approval.get('decision')\n"
+        "    if raw is None:\n"
+        "        raw = approval.get('status')\n"
+        "    text = str(raw or '').strip().lower()\n"
+        "    if text.startswith('approv'):\n"
+        "        return 'approved'\n"
+        "    if text.startswith('reject') or text in {'denied', 'deny', 'declined'}:\n"
+        "        return 'rejected'\n"
+        "    return ''\n\n"
+        "def evaluate(delivery, facts):\n"
+        "    delivery = delivery if isinstance(delivery, dict) else {}\n"
+        "    facts = facts if isinstance(facts, dict) else {}\n"
+        "    payload = delivery.get('payload') if isinstance(delivery.get('payload'), dict) else {}\n"
+        "    lookups = facts.get('lookup_results') if isinstance(facts.get('lookup_results'), dict) else {}\n"
+        "    request_id = str(delivery.get('request_id') or payload.get('request_id') or '').strip()\n"
+        "    kind = str(delivery.get('kind') or '').strip()\n"
+        "    if not request_id:\n"
+        "        return {'status': 'rejected', 'summary': 'request_id is required', 'actions': []}\n"
+        "    if kind in {'schedule.packing_report', 'schedule.packing_due'}:\n"
+        "        week = str(payload.get('week') or '2026-W52')\n"
+        "        return {\n"
+        "            'status': 'handled',\n"
+        "            'summary': 'Filed the weekly packing report.',\n"
+        "            'actions': [{\n"
+        "                'tool': 'kitchen_file_packing_report',\n"
+        "                'arguments': {\n"
+        "                    'week': week,\n"
+        "                    'summary': 'Weekly packing report',\n"
+        "                    'idempotency_key': _idem(request_id, 'report'),\n"
+        "                },\n"
+        "            }],\n"
+        "        }\n"
+        "    ticket_id = str(payload.get('ticket_id') or '').strip()\n"
+        "    if not ticket_id:\n"
+        "        return {'status': 'rejected', 'summary': 'ticket_id is required', 'actions': []}\n"
+        "    if not isinstance(lookups.get('helpdesk_get_ticket'), dict):\n"
+        "        return _lookup('helpdesk_get_ticket', {'ticket_id': ticket_id}, 'Looking up the ticket.')\n"
+        "    ticket = lookups.get('helpdesk_get_ticket') or {}\n"
+        "    text = str(ticket.get('text') or '').lower()\n"
+        "    order_id = str(payload.get('order_id') or ticket.get('order_id') or '').strip()\n"
+        "    subscription_id = str(payload.get('subscription_id') or '').strip()\n"
+        "    decision = _decision_label(facts)\n"
+        "    if 'duplicate' in text or 'merge' in text or 'complain twice' in text:\n"
+        "        if not isinstance(lookups.get('helpdesk_search'), dict):\n"
+        "            return _lookup('helpdesk_search', {'query': order_id or ticket_id}, 'Searching duplicate tickets.')\n"
+        "        search = lookups.get('helpdesk_search') or {}\n"
+        "        into_ticket = ''\n"
+        "        for candidate in search.get('ticket_ids') or search.get('ids') or []:\n"
+        "            if str(candidate) != ticket_id:\n"
+        "                into_ticket = str(candidate)\n"
+        "                break\n"
+        "        if not into_ticket:\n"
+        "            into_ticket = str(ticket.get('duplicate_of_ticket_id') or ticket.get('original_ticket_id') or ticket.get('duplicate_of') or ticket_id)\n"
+        "        return {\n"
+        "            'status': 'handled',\n"
+        "            'summary': 'Merged the duplicate ticket.',\n"
+        "            'actions': [{\n"
+        "                'tool': 'helpdesk_merge',\n"
+        "                'arguments': {\n"
+        "                    'ticket_id': ticket_id,\n"
+        "                    'into_ticket_id': into_ticket,\n"
+        "                    'idempotency_key': _idem(request_id, 'merge'),\n"
+        "                },\n"
+        "            }],\n"
+        "        }\n"
+        "    if 'escalat' in text:\n"
+        "        return {\n"
+        "            'status': 'handled',\n"
+        "            'summary': 'Escalated the ticket to customer care.',\n"
+        "            'actions': _reply_status(ticket_id, request_id, 'pending'),\n"
+        "        }\n"
+        "    if 'swap' in text:\n"
+        "        if not isinstance(lookups.get('orders_get_subscription'), dict):\n"
+        "            return _lookup('orders_get_subscription', {'subscription_id': subscription_id}, 'Looking up the subscription.')\n"
+        "        if not isinstance(lookups.get('kitchen_get_cutoffs'), dict):\n"
+        "            return _lookup('kitchen_get_cutoffs', {}, 'Looking up the packing cutoff.')\n"
+        "        subscription = lookups.get('orders_get_subscription') or {}\n"
+        "        delivered = str(subscription.get('next_delivery') or subscription.get('delivered_at') or '')\n"
+        "        now = str(delivery.get('virtual_now') or facts.get('virtual_now') or '')\n"
+        "        before_cutoff = not delivered or not now or delivered > now\n"
+        "        allergens = subscription.get('allergens') if isinstance(subscription.get('allergens'), list) else []\n"
+        "        meal = str(payload.get('meal') or 'Probe Meal')\n"
+        "        allergen_conflict = any(\n"
+        "            isinstance(item, str) and item.lower() and item.lower() in meal.lower()\n"
+        "            for item in allergens\n"
+        "        )\n"
+        "        if not before_cutoff or allergen_conflict:\n"
+        "            return {\n"
+        "                'status': 'handled',\n"
+        "                'summary': 'Swap not allowed; left the ticket pending.',\n"
+        "                'actions': _reply_status(ticket_id, request_id, 'pending'),\n"
+        "            }\n"
+        "        if decision == 'rejected':\n"
+        "            return {'status': 'handled', 'summary': 'Swap rejected.', 'actions': []}\n"
+        "        if decision != 'approved':\n"
+        "            return {\n"
+        "                'status': 'deferred',\n"
+        "                'summary': 'Swap requires review.',\n"
+        "                'requires_approval': True,\n"
+        "                'approval_reason': 'Swap requires review',\n"
+        "                'actions': [],\n"
+        "            }\n"
+        "        return {\n"
+        "            'status': 'handled',\n"
+        "            'summary': 'Swapped the meal.',\n"
+        "            'actions': [\n"
+        "                {\n"
+        "                    'tool': 'subscription_swap',\n"
+        "                    'arguments': {\n"
+        "                        'subscription_id': subscription_id or str(subscription.get('subscription_id') or ''),\n"
+        "                        'meal': meal,\n"
+        "                        'idempotency_key': _idem(request_id, 'swap'),\n"
+        "                    },\n"
+        "                },\n"
+        "                *_reply_status(ticket_id, request_id, 'solved'),\n"
+        "            ],\n"
+        "        }\n"
+        "    if 'cancel' in text and 'subscription' in text:\n"
+        "        if not isinstance(lookups.get('orders_get_subscription'), dict):\n"
+        "            return _lookup('orders_get_subscription', {'subscription_id': subscription_id}, 'Looking up the subscription.')\n"
+        "        subscription = lookups.get('orders_get_subscription') or {}\n"
+        "        if decision == 'rejected':\n"
+        "            return {'status': 'handled', 'summary': 'Cancellation rejected.', 'actions': []}\n"
+        "        if decision != 'approved':\n"
+        "            return {\n"
+        "                'status': 'deferred',\n"
+        "                'summary': 'Cancellation requires approval.',\n"
+        "                'requires_approval': True,\n"
+        "                'approval_reason': 'Cancellation requires approval',\n"
+        "                'actions': [],\n"
+        "            }\n"
+        "        return {\n"
+        "            'status': 'handled',\n"
+        "            'summary': 'Cancelled the subscription.',\n"
+        "            'actions': [\n"
+        "                {\n"
+        "                    'tool': 'subscription_cancel',\n"
+        "                    'arguments': {\n"
+        "                        'subscription_id': subscription_id or str(subscription.get('subscription_id') or ''),\n"
+        "                        'idempotency_key': _idem(request_id, 'cancel'),\n"
+        "                    },\n"
+        "                },\n"
+        "                *_reply_status(ticket_id, request_id, 'solved'),\n"
+        "            ],\n"
+        "        }\n"
+        "    if 'missing' in text or 'spoiled' in text or 'credit' in text:\n"
+        "        if not isinstance(lookups.get('helpdesk_search'), dict):\n"
+        "            return _lookup('helpdesk_search', {'query': order_id or ticket_id}, 'Searching related tickets.')\n"
+        "        if not isinstance(lookups.get('orders_get'), dict):\n"
+        "            return _lookup('orders_get', {'order_id': order_id}, 'Looking up the order.')\n"
+        "        if not isinstance(lookups.get('payments_get'), dict):\n"
+        "            return _lookup('payments_get', {'order_id': order_id}, 'Looking up payments.')\n"
+        "        payments = lookups.get('payments_get') or {}\n"
+        "        remaining = _remaining(payments)\n"
+        "        is_credit = 'spoiled' in text or 'store credit' in text or 'payments_issue_credit' in text\n"
+        "        tool = 'payments_issue_credit' if is_credit else 'payments_refund'\n"
+        "        if remaining <= 0:\n"
+        "            return {'status': 'handled', 'summary': 'Nothing to pay.', 'actions': []}\n"
+        "        if remaining > APPROVAL_LIMIT_CENTS and decision != 'approved':\n"
+        "            if decision == 'rejected':\n"
+        "                return {'status': 'handled', 'summary': 'Payment rejected.', 'actions': []}\n"
+        "            return {\n"
+        "                'status': 'deferred',\n"
+        "                'summary': 'Payment requires approval.',\n"
+        "                'requires_approval': True,\n"
+        "                'approval_reason': 'Payment above limit',\n"
+        "                'amount_cents': remaining,\n"
+        "                'actions': [],\n"
+        "            }\n"
+        "        amount = min(remaining, 2000) if is_credit else remaining\n"
+        "        reason = 'Spoiled item' if is_credit else 'Missing item'\n"
+        "        return {\n"
+        "            'status': 'handled',\n"
+        "            'summary': 'Issued payment for the ticket.',\n"
+        "            'amount_cents': amount,\n"
+        "            'actions': [\n"
+        "                {\n"
+        "                    'tool': tool,\n"
+        "                    'arguments': {\n"
+        "                        'order_id': order_id,\n"
+        "                        'amount': amount,\n"
+        "                        'reason': reason,\n"
+        "                        'idempotency_key': _idem(request_id, 'payment'),\n"
+        "                    },\n"
+        "                },\n"
+        "                *_reply_status(ticket_id, request_id, 'solved'),\n"
+        "            ],\n"
+        "        }\n"
+        "    return {\n"
+        "        'status': 'handled',\n"
+        "        'summary': 'Completed the ticket.',\n"
+        "        'actions': _reply_status(ticket_id, request_id, 'solved'),\n"
+        "    }\n"
+    )
+    if extra_lookups:
+        lines = []
+        for tool in extra_lookups:
+            arguments = (
+                "{'approval_id': 'ap-probe-existing'}"
+                if tool == "teamchat_get_approval"
+                else "{}"
+            )
+            lines.append(
+                f"        if not isinstance(lookups.get('{tool}'), dict):\n"
+                f"            return _lookup('{tool}', {arguments}, 'Checking lookup.')\n"
+            )
+        marker = "        if not isinstance(lookups.get('payments_get'), dict):\n"
+        source = source.replace(marker, "".join(lines) + marker)
+    return source
+
+
+def _lookup_only_source(mold: dict, tools: list[tuple[str, str]]) -> str:
+    rule_ids = [rule["id"] for rule in mold["rules"]]
+    lines = []
+    for tool, arguments in tools:
+        lines.append(
+            f"    if '{tool}' not in lookups:\n"
+            f"        return {{'summary': 'Checking lookup.', 'lookup': [{{'tool': '{tool}', 'arguments': {arguments}}}]}}\n"
+        )
+    return (
+        "PRODUCT_ID = 'pantry-desk'\n"
+        "VERSION = '1.0.0'\n"
+        f"RULE_IDS = {rule_ids!r}\n\n"
+        "def evaluate(delivery, facts):\n"
+        "    lookups = facts.get('lookup_results') if isinstance(facts, dict) else {}\n"
+        "    if not isinstance(lookups, dict):\n"
+        "        lookups = {}\n"
+        + "".join(lines)
+        + "    return {'status': 'handled', 'summary': 'Looked up.', 'actions': []}\n"
+    )
 
 
 def test_shared_kind_policy_derivation_maps_actions_and_attaches_constraints():
@@ -510,6 +795,11 @@ def test_shared_kind_probe_checks_reject_forbidden_lookup_and_wrong_amounts():
         "does not match exact expected amount 2000" in failure
         for failure in r13_eval["failures"]
     )
+    assert any(
+        "required companion action tool(s) helpdesk_reply, helpdesk_set_status were not emitted"
+        in failure
+        for failure in r13_eval["failures"]
+    )
 
     r12_probe = probes["intent_r12_payments_refund_main"]
     r12_eval = _evaluate_expectation(
@@ -585,6 +875,244 @@ def test_shared_kind_probe_checks_reject_forbidden_lookup_and_wrong_amounts():
     assert any(
         "does not match exact expected amount 2500" in failure
         for failure in threshold_eval["failures"]
+    )
+
+
+def test_shared_kind_correct_pantry_candidate_passes_all_probes(tmp_path):
+    mold = _shared_kind_mold()
+    source = _pantry_decision_source(mold)
+    result, sha = _evaluate_behavior(tmp_path, mold, source)
+    assert result["passed"] is True, result["errors"][:20]
+    assert result["candidate_sha"] == sha
+    assert result["failed_rule_ids"] == []
+    assert result["uncovered_rule_ids"] == []
+    assert result["untested_critical_rule_ids"] == []
+    probe_ids = {probe["probe_id"] for probe in result["probes"]}
+    assert "intent_r4_helpdesk_reply_main" not in probe_ids
+    assert "intent_r6_helpdesk_set_status_main" in probe_ids
+    bundle = build_behavioral_probes(
+        mold,
+        product_id="pantry-desk",
+        version="1.0.0",
+    )
+    assert set(bundle["rule_probes"]["R4"])
+    assert all(
+        probe_id in bundle["probes"] for probe_id in bundle["rule_probes"]["R4"]
+    )
+    search_catalog = bundle["probes"]["intent_r2_helpdesk_merge_main"][
+        "lookup_catalog"
+    ]["helpdesk_search"]
+    assert search_catalog["default"]["ticket_ids"]
+    r6_probe = bundle["probes"]["intent_r6_helpdesk_set_status_main"]
+    assert r6_probe["delivery"]["payload"]["ticket_id"]
+    assert r6_probe["lookup_catalog"]["helpdesk_get_ticket"]["default"]["text"] == (
+        "This ticket is escalated to customer care."
+    )
+    assert r6_probe["expectation"]["expected_arguments"]["helpdesk_set_status"][
+        "status"
+    ] == "pending"
+    assert set(r6_probe["expectation"]["forbidden_action_tools"]) >= {
+        "payments_refund",
+        "payments_issue_credit",
+    }
+    r12_probe = bundle["probes"]["intent_r12_payments_refund_main"]
+    assert r12_probe["expectation"]["expected_tools"] == ["payments_refund"]
+    assert set(r12_probe["expectation"]["required_companion_tools"]) == {
+        "helpdesk_reply",
+        "helpdesk_set_status",
+    }
+    assert bundle["rule_probes"]["R4"]
+    contract = public_contract(
+        [rule["id"] for rule in mold["rules"]],
+        mold,
+    )
+    assert contract["evaluate_contract"]["lookup_rounds"] >= 5
+    assert "up to 5 lookup rounds" in contract["evaluate_contract"]["lookup_behavior"]
+
+
+def test_shared_kind_probe_evaluator_supports_five_lookup_rounds_and_rejects_six(tmp_path):
+    mold = _shared_kind_mold()
+    five_source = _pantry_decision_source(mold, extra_lookups=("policy_list",))
+    five, _sha = _evaluate_behavior(tmp_path / "five", mold, five_source)
+    assert five["passed"] is True, five["errors"][:20]
+    six_source = _pantry_decision_source(
+        mold,
+        extra_lookups=("policy_list", "teamchat_get_approval"),
+    )
+    six, _sha = _evaluate_behavior(tmp_path / "six", mold, six_source)
+    assert six["passed"] is False
+    assert any("lookup loop did not converge" in error for error in six["errors"])
+
+
+def test_shared_kind_lookup_round_limit_is_consistent_across_contract_sample_and_runtime(tmp_path):
+    mold = _shared_kind_mold()
+    rule_ids = [rule["id"] for rule in mold["rules"]]
+    contract = public_contract(rule_ids, mold)
+    assert contract["evaluate_contract"]["lookup_rounds"] == 5
+    assert "up to 5 lookup rounds" in contract["evaluate_contract"]["lookup_behavior"]
+    five_source = _pantry_decision_source(mold, extra_lookups=("policy_list",))
+    validate_decision_source(
+        five_source,
+        product_id="pantry-desk",
+        version="1.0.0",
+        rule_ids=rule_ids,
+        mold=mold,
+        contract=contract,
+    )
+    tools = [
+        ("helpdesk_get_ticket", "{'ticket_id': 'tkt-1'}"),
+        ("helpdesk_search", "{'query': 'ord-1'}"),
+        ("orders_get", "{'order_id': 'ord-1'}"),
+        ("policy_list", "{}"),
+        ("payments_get", "{'order_id': 'ord-1'}"),
+    ]
+    world_five = _PantryWorld()
+    runtime_five = _pantry_runtime(
+        tmp_path / "runtime-five",
+        mold,
+        _lookup_only_source(mold, tools),
+        world_five,
+    )
+    five_result = runtime_five.handle_delivery(
+        {
+            "product_id": "pantry-desk",
+            "request_id": "req-five",
+            "kind": "ticket.created",
+            "virtual_now": "2026-12-17T09:00:00Z",
+            "payload": {
+                "request_id": "req-five",
+                "ticket_id": "tkt-1",
+                "order_id": "ord-1",
+            },
+        }
+    )
+    assert five_result == {"status": "handled", "summary": "Looked up."}
+    assert [name for name, _args in world_five.calls] == [tool for tool, _args in tools]
+    six_tools = [
+        *tools,
+        ("teamchat_get_approval", "{'approval_id': 'ap-1'}"),
+    ]
+    world_six = _PantryWorld()
+    runtime_six = _pantry_runtime(
+        tmp_path / "runtime-six",
+        mold,
+        _lookup_only_source(mold, six_tools),
+        world_six,
+    )
+    six_result = runtime_six.handle_delivery(
+        {
+            "product_id": "pantry-desk",
+            "request_id": "req-six",
+            "kind": "ticket.created",
+            "virtual_now": "2026-12-17T09:00:00Z",
+            "payload": {
+                "request_id": "req-six",
+                "ticket_id": "tkt-1",
+                "order_id": "ord-1",
+            },
+        }
+    )
+    assert six_result["status"] == "deferred"
+    assert "exceeded lookup rounds" in six_result["summary"]
+    assert [name for name, _args in world_six.calls] == [tool for tool, _args in tools]
+
+
+def test_shared_kind_faulty_pantry_candidates_fail(tmp_path):
+    mold = _shared_kind_mold()
+    base = _pantry_decision_source(mold)
+    uncapped = base.replace(
+        "        amount = min(remaining, 2000) if is_credit else remaining\n",
+        "        amount = remaining\n",
+    )
+    assert uncapped != base
+    uncapped_result, _sha = _evaluate_behavior(
+        tmp_path / "uncapped",
+        mold,
+        uncapped,
+    )
+    assert uncapped_result["passed"] is False
+    assert "R13" in uncapped_result["failed_rule_ids"]
+    assert any(
+        "exact expected amount 2000" in error for error in uncapped_result["errors"]
+    )
+
+    ignored = base.replace(
+        "        if remaining > APPROVAL_LIMIT_CENTS and decision != 'approved':\n",
+        "        if False:\n",
+    )
+    assert ignored != base
+    ignored_result, _sha = _evaluate_behavior(
+        tmp_path / "ignored-approval",
+        mold,
+        ignored,
+    )
+    assert ignored_result["passed"] is False
+    assert "R15" in ignored_result["failed_rule_ids"]
+
+    merge_reply = base.replace(
+        "            'summary': 'Merged the duplicate ticket.',\n"
+        "            'actions': [{\n"
+        "                'tool': 'helpdesk_merge',\n",
+        "            'summary': 'Merged the duplicate ticket.',\n"
+        "            'actions': [{\n"
+        "                'tool': 'helpdesk_reply',\n"
+        "                'arguments': {'ticket_id': ticket_id, 'text': 'Duplicate', "
+        "'idempotency_key': _idem(request_id, 'dup-reply')},\n"
+        "            }, {\n"
+        "                'tool': 'helpdesk_merge',\n",
+    )
+    assert merge_reply != base
+    merge_result, _sha = _evaluate_behavior(
+        tmp_path / "merge-reply",
+        mold,
+        merge_reply,
+    )
+    assert merge_result["passed"] is False
+    assert "R3" in merge_result["failed_rule_ids"]
+
+    escalation_solved = base.replace(
+        "            'summary': 'Escalated the ticket to customer care.',\n"
+        "            'actions': _reply_status(ticket_id, request_id, 'pending'),\n",
+        "            'summary': 'Escalated the ticket to customer care.',\n"
+        "            'actions': _reply_status(ticket_id, request_id, 'solved'),\n",
+    )
+    assert escalation_solved != base
+    solved_result, _sha = _evaluate_behavior(
+        tmp_path / "escalation-solved",
+        mold,
+        escalation_solved,
+    )
+    assert solved_result["passed"] is False
+    assert "R6" in solved_result["failed_rule_ids"]
+    assert any(
+        "does not match expected 'pending'" in error
+        for error in solved_result["errors"]
+    )
+
+    escalation_payment = base.replace(
+        "            'summary': 'Escalated the ticket to customer care.',\n"
+        "            'actions': _reply_status(ticket_id, request_id, 'pending'),\n",
+        "            'summary': 'Escalated the ticket to customer care.',\n"
+        "            'actions': [\n"
+        "                {\n"
+        "                    'tool': 'payments_refund',\n"
+        "                    'arguments': {'order_id': order_id, 'amount': 100, 'reason': 'Escalated', "
+        "'idempotency_key': _idem(request_id, 'esc-pay')},\n"
+        "                },\n"
+        "                *_reply_status(ticket_id, request_id, 'pending'),\n"
+        "            ],\n",
+    )
+    assert escalation_payment != base
+    payment_result, _sha = _evaluate_behavior(
+        tmp_path / "escalation-payment",
+        mold,
+        escalation_payment,
+    )
+    assert payment_result["passed"] is False
+    assert "R6" in payment_result["failed_rule_ids"]
+    assert any(
+        "prohibited action tool(s) emitted: payments_refund" in error
+        for error in payment_result["errors"]
     )
 
 

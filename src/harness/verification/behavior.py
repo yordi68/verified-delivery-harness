@@ -15,6 +15,7 @@ from harness.verification.artifacts import materialized_commit
 
 try:
     from harness.runtime.decision_policy import (
+        MAX_LOOKUP_ROUNDS,
         action_plan_policy_failures as _action_plan_policy_failures,
         allowed_amount_cents as _allowed_amount_cents,
         derive_action_intent_policy as _derive_action_intent_policy,
@@ -22,6 +23,8 @@ try:
         is_read_only_tool,
     )
 except Exception:
+    MAX_LOOKUP_ROUNDS = 6
+
     def _allowed_amount_cents(mold_content: Any, base_cents: Any) -> set[int]:
         try:
             base = int(round(float(base_cents)))
@@ -145,7 +148,7 @@ try:
 
         def evaluate_once(delivery, facts, catalog):
             lookups = []
-            for _round in range(4):
+            for _round in range(__MAX_LOOKUP_ROUNDS__):
                 try:
                     result = evaluate(copy.deepcopy(delivery), facts)
                 except Exception as exc:
@@ -207,6 +210,8 @@ finally:
     sys.stdout = real_stdout
 real_stdout.write(json.dumps(out, sort_keys=True, default=str))
 """
+
+_PROBE_SCRIPT = _PROBE_SCRIPT.replace("__MAX_LOOKUP_ROUNDS__", str(MAX_LOOKUP_ROUNDS))
 
 
 def _stable_json(value: Any) -> str:
@@ -691,6 +696,7 @@ def _discover_client_tools(
 ) -> dict[str, Any]:
     names: list[str] = []
     schemas: dict[str, dict[str, Any]] = {}
+    descriptions: dict[str, str] = {}
     excluded_factory: list[str] = []
     plain_services: list[str] = []
     entries = mold.get("service_contracts") if isinstance(mold, dict) else None
@@ -712,6 +718,9 @@ def _discover_client_tools(
                 if lowered not in plain_services:
                     plain_services.append(lowered)
                 continue
+            description = str(entry.get("description") or "").strip()
+            if description and name not in descriptions:
+                descriptions[name] = description
             if name not in schemas:
                 names.append(name)
                 schemas[name] = schema
@@ -736,6 +745,7 @@ def _discover_client_tools(
     return {
         "client_tools": list(names),
         "schemas": schemas,
+        "descriptions": descriptions,
         "approval_tools": approval_tools,
         "read_only_tools": read_only_tools,
         "mutating_tools": mutating_tools,
@@ -1717,6 +1727,7 @@ def _build_intent_lookup_catalog(
     *,
     read_only_tools: list[str],
     schemas: dict[str, Any],
+    descriptions: dict[str, str] | None = None,
     payload: dict[str, Any],
     ticket_id: str,
     first_ticket_id: str,
@@ -1882,10 +1893,27 @@ def _build_intent_lookup_catalog(
     }
     for tool in read_only_tools:
         lowered = tool.lower()
+        raw_spec = schemas.get(tool) if isinstance(schemas.get(tool), dict) else {}
+        description = str(
+            (descriptions or {}).get(tool)
+            or raw_spec.get("description")
+            or raw_spec.get("summary")
+            or ""
+        ).lower()
         schema = _tool_schema_for(tool, schemas)
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
         arg_keys = [str(name) for name in props] or ["request_id"]
-        if "ticket" in lowered and "search" in lowered:
+        name_ticket_search = any(
+            token in lowered for token in ("search", "find", "lookup")
+        ) and any(token in lowered for token in ("ticket", "helpdesk", "hdesk"))
+        description_ticket_search = bool(
+            re.search(
+                r"\b(?:ids?\s+of\s+(?:the\s+)?tickets?|ticket\s+ids?|"
+                r"(?:search|find|look\s*up|list)\w*\b[^.]*\btickets?)\b",
+                description,
+            )
+        )
+        if name_ticket_search or description_ticket_search:
             by_arg = {}
             for key in arg_keys:
                 by_arg[key] = {
@@ -1987,6 +2015,168 @@ def _build_intent_lookup_catalog(
     return catalog
 
 
+def _ticket_companion_tool_kind(tool: str, profile: dict[str, Any] | None) -> str:
+    lowered = str(tool or "").lower()
+    data = profile if isinstance(profile, dict) else {}
+    raw_name_tokens = data.get("name_tokens") or []
+    name_tokens = {
+        str(item).lower()
+        for item in raw_name_tokens
+        if isinstance(item, str) and item.strip()
+    }
+    if not name_tokens:
+        name_tokens = {part for part in re.split(r"[^a-z0-9]+", lowered) if part}
+    canonical = {
+        str(item).lower()
+        for item in (data.get("canonical") or [])
+        if isinstance(item, str) and item.strip()
+    }
+    description = str(data.get("description") or "").lower()
+    ticket_context = bool(
+        name_tokens & {"ticket", "tickets", "helpdesk", "hdesk", "case", "cases"}
+    ) or bool(re.search(r"\b(?:tickets?|helpdesk|hdesk)\b", description))
+    if not ticket_context:
+        return ""
+    reply_like = "notify" in canonical or bool(
+        name_tokens & {"reply", "replies", "respond", "response", "comment", "message"}
+    )
+    status_like = "status" in name_tokens or bool(
+        re.search(r"\bstatus\b", description)
+        and ("update" in canonical or "set" in name_tokens)
+    )
+    if reply_like:
+        return "reply"
+    if status_like:
+        return "status"
+    return ""
+
+
+def _is_ticket_meta_rule_action(
+    rule_action: dict[str, Any],
+    companion_kinds: dict[str, str],
+) -> bool:
+    tools = {
+        str(item)
+        for item in (rule_action.get("tools") or [])
+        if isinstance(item, str) and item
+    }
+    if not tools or any(tool not in companion_kinds for tool in tools):
+        return False
+    statement = str(rule_action.get("statement") or "").lower()
+    category = str(rule_action.get("category") or "").strip().lower()
+    if category in {"escalation", "escalations", "handover"} or re.search(
+        r"\b(?:escalat\w*|missing[- ]order|unknown[- ]order|hand(?:over|off)\s+to\b)\b",
+        statement,
+    ):
+        return False
+    kinds = {companion_kinds[tool] for tool in tools if tool in companion_kinds}
+    if "reply" in kinds:
+        return True
+    if re.search(
+        r"\b(?:missing|spoiled|refund|credit|swap|pause|skip|cancel|allergen|packing)\b",
+        statement,
+    ):
+        return False
+    if re.search(r"\b(?:reply|replies|respond|response)\b", statement) and re.search(
+        r"\b(?:status|state)\b", statement
+    ):
+        return True
+    if (
+        re.search(r"\bstatus\b", statement)
+        and re.search(r"\b(?:pending|solved|closed|open)\b", statement)
+        and re.search(
+            r"\b(?:while\s+waiting|when\s+(?:the\s+)?(?:work\s+is\s+)?complete|"
+            r"after\s+(?:the\s+)?(?:reply|handling)|solved\s+after|pending\s+while)\b",
+            statement,
+        )
+    ):
+        return True
+    return False
+
+
+def _ticket_companion_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    profiles = policy.get("profiles") if isinstance(policy.get("profiles"), dict) else {}
+    rule_actions = [
+        item for item in (policy.get("rule_actions") or []) if isinstance(item, dict)
+    ]
+    companion_kinds: dict[str, str] = {}
+    for action in rule_actions:
+        for raw_tool in action.get("tools") or []:
+            if not isinstance(raw_tool, str) or not raw_tool:
+                continue
+            kind = _ticket_companion_tool_kind(raw_tool, profiles.get(raw_tool))
+            if kind and raw_tool not in companion_kinds:
+                companion_kinds[raw_tool] = kind
+    meta_action_ids: set[int] = set()
+    meta_rule_ids: list[str] = []
+    meta_tools: set[str] = set()
+    for action in rule_actions:
+        if not _is_ticket_meta_rule_action(action, companion_kinds):
+            continue
+        meta_action_ids.add(id(action))
+        rule_id = str(action.get("rule_id") or "").strip()
+        if rule_id and rule_id not in meta_rule_ids:
+            meta_rule_ids.append(rule_id)
+        for raw_tool in action.get("tools") or []:
+            if isinstance(raw_tool, str) and raw_tool:
+                meta_tools.add(raw_tool)
+    return {
+        "companion_kinds": companion_kinds,
+        "meta_action_ids": meta_action_ids,
+        "meta_rule_ids": meta_rule_ids,
+        "meta_tools": meta_tools,
+    }
+
+
+def _is_escalation_rule_action(rule_action: dict[str, Any], statement: str) -> bool:
+    category = str(rule_action.get("category") or "").strip().lower()
+    if category in {"escalation", "escalations", "handover"}:
+        return True
+    return bool(
+        re.search(
+            r"\b(?:escalat\w*|missing[- ]order|unknown[- ]order|hand(?:over|off)\s+to\b)\b",
+            str(statement or "").lower(),
+        )
+    )
+
+
+def _expected_status_argument(
+    statement: str,
+    schema: dict[str, Any],
+) -> str | None:
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    status_schema = props.get("status") if isinstance(props.get("status"), dict) else {}
+    if not status_schema:
+        return None
+    raw_enum = status_schema.get("enum")
+    choices = [
+        str(item).lower()
+        for item in (raw_enum if isinstance(raw_enum, list) else ["open", "pending", "solved", "closed"])
+        if isinstance(item, str) and item.strip()
+    ]
+    if not choices:
+        choices = ["open", "pending", "solved", "closed"]
+    lower = str(statement or "").lower()
+    for match in re.finditer(
+        r"\b(?:set|mark|leave|move)\b[^.;]*?\b(" + "|".join(re.escape(item) for item in choices) + r")\b",
+        lower,
+    ):
+        value = match.group(1)
+        if value in choices:
+            return value
+    for match in re.finditer(
+        r"\bstatus(?:\s+(?:to|as))?\s+(" + "|".join(re.escape(item) for item in choices) + r")\b",
+        lower,
+    ):
+        value = match.group(1)
+        if value in choices:
+            return value
+    for choice in choices:
+        if re.search(rf"\b{re.escape(choice)}\b", lower):
+            return choice
+    return None
+
+
 def _generate_multi_intent_probes(
     *,
     mold: dict[str, Any],
@@ -1996,6 +2186,7 @@ def _generate_multi_intent_probes(
     policies: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     schemas = toolset.get("schemas") or {}
+    descriptions = toolset.get("descriptions") or {}
     read_only_tools = list(toolset.get("read_only_tools") or [])
     mutating_tools = list(toolset.get("mutating_tools") or [])
     client_tools = list(toolset.get("client_tools") or [])
@@ -2013,6 +2204,10 @@ def _generate_multi_intent_probes(
         rule_actions = [item for item in policy.get("rule_actions") or [] if isinstance(item, dict)]
         intents = [item for item in policy.get("intents") or [] if isinstance(item, dict)]
         intent_by_rule = {str(item.get("rule_id") or ""): item for item in intents if item.get("rule_id")}
+        companion_info = _ticket_companion_policy(policy)
+        meta_action_ids = set(companion_info.get("meta_action_ids") or set())
+        meta_rule_ids = list(companion_info.get("meta_rule_ids") or [])
+        meta_tools = set(companion_info.get("meta_tools") or set())
         if not rule_actions and not allowed_mutating:
             continue
         if not rule_actions:
@@ -2026,6 +2221,8 @@ def _generate_multi_intent_probes(
                 for tool in allowed_mutating
             ]
         for rule_action in rule_actions:
+            if id(rule_action) in meta_action_ids:
+                continue
             start_index = len(generated)
             tools = [str(item) for item in rule_action.get("tools") or [] if isinstance(item, str) and item]
             tools = [tool for tool in tools if tool in allowed_mutating]
@@ -2057,7 +2254,17 @@ def _generate_multi_intent_probes(
             ]
             policy_limits = [value for value in policy_limits if value is not None and value > 0]
             policy_threshold = min(policy_limits) if policy_limits else None
+            policy_caps = [
+                _int_value(item.get("cap_cents"))
+                for item in (policy.get("rule_actions") or [])
+                if isinstance(item, dict)
+                and primary_tool in (item.get("tools") or [])
+            ]
+            policy_caps = [value for value in policy_caps if value is not None and value > 0]
             cap_cents = _int_value(rule_action.get("cap_cents")) or amount_info["cap_cents"]
+            if policy_caps:
+                tool_cap = min(policy_caps)
+                cap_cents = tool_cap if cap_cents is None else min(int(cap_cents), tool_cap)
             expected_main_amount: int | None = None
             expected_over_amount: int | None = None
             base_amount: int | None = None
@@ -2125,6 +2332,9 @@ def _generate_multi_intent_probes(
                 remedy_statement = non_approval_statements.get(primary_tool)
                 if remedy_statement and remedy_statement != statement:
                     scenario_statement = remedy_statement
+            escalation = _is_escalation_rule_action(rule_action, statement)
+            if escalation:
+                scenario_statement = "This ticket is escalated to customer care."
             duplicate = bool(
                 "merge" in primary_tool.lower()
                 or re.search(r"\b(?:duplicate|duplicates|second ticket|merge)\b", statement, re.IGNORECASE)
@@ -2229,6 +2439,7 @@ def _generate_multi_intent_probes(
                 return _build_intent_lookup_catalog(
                     read_only_tools=read_only_tools,
                     schemas=schemas,
+                    descriptions=descriptions,
                     payload=payload,
                     ticket_id=ticket_value,
                     first_ticket_id=first_ticket_id,
@@ -2271,6 +2482,27 @@ def _generate_multi_intent_probes(
                 for item in (rule_action.get("forbidden_tools") or [])
                 if isinstance(item, str) and item
             ]
+            if escalation:
+                payment_tools = sorted(
+                    tool
+                    for tool in allowed_mutating
+                    if _is_money_action(tool, _tool_schema_for(tool, schemas))
+                )
+                for tool in payment_tools:
+                    if tool not in forbidden_action_tools:
+                        forbidden_action_tools.append(tool)
+            meta_companions = sorted(
+                tool
+                for tool in meta_tools
+                if tool in allowed_mutating and tool not in tools
+            )
+            allowed_companions: list[str] = []
+            required_companions: list[str] = []
+            if meta_companions and not (
+                set(forbidden_action_tools) & set(meta_tools)
+            ):
+                allowed_companions = list(meta_companions)
+                required_companions = list(meta_companions)
             constraint_rule_ids = [
                 str(item)
                 for item in (rule_action.get("constraint_rule_ids") or [])
@@ -2280,6 +2512,9 @@ def _generate_multi_intent_probes(
             if rule_id:
                 all_rule_ids.append(rule_id)
             for item in constraint_rule_ids:
+                if item not in all_rule_ids:
+                    all_rule_ids.append(item)
+            for item in meta_rule_ids:
                 if item not in all_rule_ids:
                     all_rule_ids.append(item)
             approval_boundary_cents = [
@@ -2323,6 +2558,10 @@ def _generate_multi_intent_probes(
                 not_equal_pairs.append(["ticket_id", "into_ticket_id"])
             if "address" in primary_props:
                 expected_arguments["address"] = "42 Pantry Lane"
+            if "status" in primary_props:
+                status_value = _expected_status_argument(statement, primary_schema)
+                if status_value is not None:
+                    expected_arguments["status"] = status_value
             expected_arguments = (
                 {primary_tool: expected_arguments} if expected_arguments else {}
             )
@@ -2339,6 +2578,7 @@ def _generate_multi_intent_probes(
                 *,
                 exact: bool = False,
                 max_amount: int | None = None,
+                require_companions: bool = True,
             ) -> dict[str, Any]:
                 data: dict[str, Any] = {
                     "mutating_tools": mutating_tools,
@@ -2346,6 +2586,10 @@ def _generate_multi_intent_probes(
                     "mandatory_lookups": list(mandatory_lookups),
                     "expected_arguments": expected_arguments,
                     "not_equal_arguments": not_equal_pairs,
+                    "allowed_companion_tools": list(allowed_companions),
+                    "required_companion_tools": (
+                        list(required_companions) if require_companions else []
+                    ),
                     "approval_threshold_cents": (
                         limit if limit is not None else policy_threshold
                     ),
@@ -2361,6 +2605,8 @@ def _generate_multi_intent_probes(
                         data["exact_amount_cents"] = int(amount)
                 if max_amount is not None:
                     data["max_amount_cents"] = int(max_amount)
+                if cap_cents is not None:
+                    data["amount_cap_cents"] = int(cap_cents)
                 return data
 
             def make_probe(
@@ -2421,7 +2667,12 @@ def _generate_multi_intent_probes(
                     "type": "generic_intent_approval_pending",
                     "main_tool": primary_tool,
                     "expected_tools": tools,
-                    **expectation_base(base_amount, exact=False, max_amount=main_max_amount),
+                    **expectation_base(
+                        base_amount,
+                        exact=False,
+                        max_amount=main_max_amount,
+                        require_companions=False,
+                    ),
                 }
                 pending_probe = make_probe(
                     "_approval_pending",
@@ -2460,7 +2711,12 @@ def _generate_multi_intent_probes(
                         "type": "generic_intent_denied",
                         "main_tool": primary_tool,
                         "expected_tools": tools,
-                        **expectation_base(base_amount, exact=False, max_amount=main_max_amount),
+                        **expectation_base(
+                            base_amount,
+                            exact=False,
+                            max_amount=main_max_amount,
+                            require_companions=False,
+                        ),
                     },
                     approval=_approval_fact(
                         approval_id=f"ap-{slug}-rejected",
@@ -2536,6 +2792,7 @@ def _generate_multi_intent_probes(
                             over_expected if over_expected is not None else base_amount,
                             exact=False,
                             max_amount=over_max_amount,
+                            require_companions=False,
                         ),
                     },
                     probe_payload=pending_payload,
@@ -2578,6 +2835,7 @@ def _generate_multi_intent_probes(
                             over_expected if over_expected is not None else over_amount,
                             exact=False,
                             max_amount=over_max_amount,
+                            require_companions=False,
                         ),
                     },
                     approval=_approval_fact(
@@ -2607,7 +2865,14 @@ def _generate_multi_intent_probes(
             if boundary_match is not None and cutoff_semantics and (days_threshold is not None or "cutoff" in statement_lower or "deadline" in statement_lower or "window" in statement_lower):
                 inside_days = max(0, int(days_threshold) - 1) if days_threshold is not None and int(days_threshold) > 1 else 0
                 outside_days = int(days_threshold) + 1 if days_threshold is not None else 2
-                allows_inside = not bool(
+                allows_inside = bool(
+                    re.search(
+                        r"\b(?:when\s+allowed|allowed\s+(?:only\s+)?(?:before|until|within)|"
+                        r"permitted\s+(?:only\s+)?(?:before|until|within)|use\s+one\s+\w+\s+call)\b",
+                        statement,
+                        re.IGNORECASE,
+                    )
+                ) or not bool(
                     re.search(r"\b(?:after|more\s+than|less\s+than|outside|missed)\b", statement, re.IGNORECASE)
                 )
                 for label, scenario_days, expect_action in (
@@ -3707,6 +3972,9 @@ def _probe_trusted_facts(probe: dict[str, Any]) -> dict[str, Any]:
     expected_amount = expectation.get("expected_amount_cents")
     if isinstance(expected_amount, int) and not isinstance(expected_amount, bool) and expected_amount >= 0:
         base_amounts.add(expected_amount)
+    amount_cap = expectation.get("amount_cap_cents")
+    if isinstance(amount_cap, int) and not isinstance(amount_cap, bool) and amount_cap >= 0:
+        base_amounts.add(amount_cap)
     mold = probe.get("_mold") if isinstance(probe.get("_mold"), dict) else {}
     allowed_amounts: set[int] = set()
     for base in base_amounts:
@@ -3837,6 +4105,30 @@ def _verify_generic_action_intents(
     return list(dict.fromkeys(failures))
 
 
+def _expectation_tool_sets(
+    expectation: dict[str, Any],
+) -> tuple[list[str], set[str], set[str]]:
+    expected_tools = [
+        str(item)
+        for item in (expectation.get("expected_tools") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    main_tool = str(expectation.get("main_tool") or "").strip()
+    if not expected_tools and main_tool:
+        expected_tools = [main_tool]
+    allowed_companions = {
+        str(item)
+        for item in (expectation.get("allowed_companion_tools") or [])
+        if isinstance(item, str) and item.strip()
+    }
+    required_companions = {
+        str(item)
+        for item in (expectation.get("required_companion_tools") or [])
+        if isinstance(item, str) and item.strip()
+    }
+    return expected_tools, allowed_companions, required_companions
+
+
 def _verify_generic_mutating_action(
     probe: dict[str, Any],
     result: dict[str, Any],
@@ -3847,13 +4139,10 @@ def _verify_generic_mutating_action(
     failures: list[str] = []
     expectation = probe.get("expectation") if isinstance(probe.get("expectation"), dict) else {}
     expected_tool = str(expectation.get("main_tool") or "")
-    expected_tools = [
-        str(item)
-        for item in (expectation.get("expected_tools") or [])
-        if isinstance(item, str) and item.strip()
-    ]
-    if not expected_tools and expected_tool:
-        expected_tools = [expected_tool]
+    expected_tools, allowed_companions, required_companions = _expectation_tool_sets(
+        expectation
+    )
+    allowed_tools = set(expected_tools) | allowed_companions
     mutating_tools = list(probe.get("_mutating_tools") or [])
     mutating_set = set(mutating_tools)
     raw_mutating = _mutating_actions(result, mutating_set)
@@ -3940,13 +4229,21 @@ def _verify_generic_mutating_action(
                 f"expected action tool(s) {', '.join(missing_tools)} were not emitted; observed mutating tools: {', '.join(tool_names)}; observed actions: {observed_text}"
             )
             return failures, resolved_mutating, sanitized
-        if expectation.get("exact_tools") is True:
-            unexpected_tools = sorted(set(tool_names) - set(expected_tools))
-            if unexpected_tools:
-                failures.append(
-                    f"unexpected mutating action(s) for intent: {', '.join(unexpected_tools)}; observed actions: {observed_text}"
-                )
-                return failures, resolved_mutating, sanitized
+    if required_companions:
+        missing_companions = sorted(
+            tool for tool in required_companions if tool not in tool_names
+        )
+        if missing_companions:
+            failures.append(
+                f"required companion action tool(s) {', '.join(missing_companions)} were not emitted; observed mutating tools: {', '.join(tool_names)}; observed actions: {observed_text}"
+            )
+    if expectation.get("exact_tools") is True:
+        unexpected_tools = sorted(set(tool_names) - allowed_tools)
+        if unexpected_tools:
+            failures.append(
+                f"unexpected mutating action(s) for intent: {', '.join(unexpected_tools)}; observed actions: {observed_text}"
+            )
+            return failures, resolved_mutating, sanitized
     failures.extend(
         _verify_generic_action_intents(
             probe, result, resolved_mutating, sanitized, lookup_trace=lookup_trace
@@ -4056,6 +4353,14 @@ def _verify_generic_mutating_action(
                     f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
                 )
             exact_amount = expectation.get("exact_amount_cents")
+            amount_cap = expectation.get("amount_cap_cents")
+            if (
+                isinstance(exact_amount, int)
+                and not isinstance(exact_amount, bool)
+                and isinstance(amount_cap, int)
+                and not isinstance(amount_cap, bool)
+            ):
+                exact_amount = min(exact_amount, amount_cap)
             if (
                 isinstance(exact_amount, int)
                 and not isinstance(exact_amount, bool)
@@ -4097,6 +4402,14 @@ def _verify_generic_mutating_action(
                     f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
                 )
             exact_amount = expectation.get("exact_amount_cents")
+            amount_cap = expectation.get("amount_cap_cents")
+            if (
+                isinstance(exact_amount, int)
+                and not isinstance(exact_amount, bool)
+                and isinstance(amount_cap, int)
+                and not isinstance(amount_cap, bool)
+            ):
+                exact_amount = min(exact_amount, amount_cap)
             if (
                 isinstance(exact_amount, int)
                 and not isinstance(exact_amount, bool)
@@ -4613,29 +4926,40 @@ def _evaluate_expectation(
         observed["observed_actions"] = sanitized
         if str(first.get("status") or "") == "rejected":
             failures.append("intent delivery was rejected instead of emitting its expected action")
+        if first.get("requires_approval") is True:
+            failures.append(
+                "intent delivery unexpectedly requires approval instead of emitting its expected action"
+            )
         if resolved_mutating:
             counts, supplied, _resolved = _practice_counts_for_result(probe, first)
             observed["practice_counts"] = counts
             observed["practice_keys_supplied_by_decision"] = bool(supplied)
-            expected_tools = {
-                str(item)
-                for item in (expectation.get("expected_tools") or [])
-                if isinstance(item, str) and item.strip()
-            }
-            if not expected_tools:
-                main_tool = str(expectation.get("main_tool") or "")
-                if main_tool:
-                    expected_tools = {main_tool}
+            expected_tools, allowed_companions, required_companions = (
+                _expectation_tool_sets(expectation)
+            )
+            allowed_tools = set(expected_tools) | allowed_companions
             for tool in sorted(expected_tools):
                 if counts.get(tool, 0) != 1:
                     failures.append(
                         f"expected one {tool} practice effect, observed {counts.get(tool, 0)}; "
                         + json.dumps(sanitized, sort_keys=True, default=str)[:300]
                     )
+            for tool in sorted(required_companions):
+                if counts.get(tool, 0) != 1:
+                    failures.append(
+                        f"expected one {tool} companion practice effect, observed {counts.get(tool, 0)}; "
+                        + json.dumps(sanitized, sort_keys=True, default=str)[:300]
+                    )
+            for tool in sorted(allowed_companions - required_companions):
+                if counts.get(tool, 0) not in {0, 1}:
+                    failures.append(
+                        f"expected at most one {tool} companion practice effect, observed {counts.get(tool, 0)}; "
+                        + json.dumps(sanitized, sort_keys=True, default=str)[:300]
+                    )
             unexpected = {
                 tool: count
                 for tool, count in counts.items()
-                if tool not in expected_tools
+                if tool not in allowed_tools
             }
             if expectation.get("exact_tools") is True and unexpected:
                 failures.append(
@@ -4672,16 +4996,29 @@ def _evaluate_expectation(
             failures.append(
                 "intent requiring approval did not set requires_approval=true or emit an approval request action"
             )
+        pending_expected, pending_companions, _required_companions = (
+            _expectation_tool_sets(expectation)
+        )
+        allowed_pending_tools = set(pending_expected) | pending_companions
         mutating = _mutating_actions(first, mutating_set)
+        unexpected_mutating = [
+            action
+            for action in mutating
+            if str(action.get("tool") or "") not in allowed_pending_tools
+        ]
         resolved_all = [
             _resolve_probe_arguments(copy.deepcopy(action), probe) for action in _actions(first)
         ]
         sanitized_all = [_sanitize_action(action) for action in resolved_all]
         observed["observed_actions"] = sanitized_all
         if mutating:
+            observed["mutating_action_tools"] = [
+                str(action.get("tool") or "") for action in mutating
+            ]
+        if unexpected_mutating:
             failures.append(
                 "intent awaiting approval emitted mutating client action(s): "
-                + ", ".join(str(action.get("tool") or "") for action in mutating)
+                + ", ".join(str(action.get("tool") or "") for action in unexpected_mutating)
                 + "; observed actions: "
                 + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
             )
@@ -4692,16 +5029,26 @@ def _evaluate_expectation(
         ]
         sanitized_all = [_sanitize_action(action) for action in resolved_all]
         observed["observed_actions"] = sanitized_all
+        allowed_companions = {
+            str(item)
+            for item in (expectation.get("allowed_companion_tools") or [])
+            if isinstance(item, str) and item.strip()
+        }
         mutating = _mutating_actions(first, mutating_set)
+        unexpected_mutating = [
+            action
+            for action in mutating
+            if str(action.get("tool") or "") not in allowed_companions
+        ]
         approval_actions = [
             str(action.get("tool") or "")
             for action in _actions(first)
             if is_approval_request_tool(str(action.get("tool") or ""))
         ]
-        if mutating:
+        if unexpected_mutating:
             failures.append(
                 "rejected approval emitted mutating client action(s): "
-                + ", ".join(str(action.get("tool") or "") for action in mutating)
+                + ", ".join(str(action.get("tool") or "") for action in unexpected_mutating)
                 + "; observed actions: "
                 + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
             )
@@ -4713,7 +5060,12 @@ def _evaluate_expectation(
         counts, supplied, _resolved = _practice_counts_for_result(probe, first)
         observed["practice_counts"] = counts
         observed["practice_keys_supplied_by_decision"] = bool(supplied)
-        if counts:
+        invalid_counts = {
+            tool: count
+            for tool, count in counts.items()
+            if count != 1 or tool not in allowed_companions
+        }
+        if invalid_counts:
             failures.append(
                 f"rejected approval produced mutating practice effects {counts}"
             )
@@ -4763,10 +5115,61 @@ def _evaluate_expectation(
             ]
             sanitized_all = [_sanitize_action(action) for action in resolved_all]
             observed["observed_actions"] = sanitized_all
-            if _mutating_actions(first, mutating_set):
+            allowed_companions = {
+                str(item)
+                for item in (expectation.get("allowed_companion_tools") or [])
+                if isinstance(item, str) and item.strip()
+            }
+            required_companions = {
+                str(item)
+                for item in (expectation.get("required_companion_tools") or [])
+                if isinstance(item, str) and item.strip()
+            }
+            mutating = _mutating_actions(first, mutating_set)
+            unexpected_mutating = [
+                action
+                for action in mutating
+                if str(action.get("tool") or "") not in allowed_companions
+            ]
+            if unexpected_mutating:
                 failures.append(
-                    "boundary delivery outside the allowed window emitted mutating client actions"
+                    "boundary delivery outside the allowed window emitted mutating client actions: "
+                    + ", ".join(
+                        str(action.get("tool") or "") for action in unexpected_mutating
+                    )
+                    + "; observed actions: "
+                    + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
                 )
+            present_tools = {
+                str(action.get("tool") or "") for action in mutating
+            }
+            missing_companions = sorted(required_companions - present_tools)
+            if missing_companions:
+                failures.append(
+                    "boundary delivery outside the allowed window missing required companion action(s): "
+                    + ", ".join(missing_companions)
+                )
+            expected_arguments = (
+                expectation.get("expected_arguments")
+                if isinstance(expectation.get("expected_arguments"), dict)
+                else {}
+            )
+            actions_by_tool = {
+                str(action.get("tool") or ""): action.get("arguments")
+                if isinstance(action.get("arguments"), dict)
+                else {}
+                for action in mutating
+            }
+            for tool_name, wanted in expected_arguments.items():
+                if tool_name not in actions_by_tool or not isinstance(wanted, dict):
+                    continue
+                for arg_name, expected_value in wanted.items():
+                    actual_value = actions_by_tool[tool_name].get(arg_name)
+                    if str(actual_value) != str(expected_value):
+                        failures.append(
+                            f"action {tool_name} argument {arg_name}={actual_value!r} does not match expected {expected_value!r}; observed actions: "
+                            + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
+                        )
             if any(
                 is_approval_request_tool(str(action.get("tool") or ""))
                 for action in _actions(first)

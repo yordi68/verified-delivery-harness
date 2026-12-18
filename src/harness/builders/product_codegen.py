@@ -2478,6 +2478,8 @@ def _validate_sample_behavior(
                 strict_kind = kind
                 break
 
+    from harness.runtime.decision_policy import MAX_LOOKUP_ROUNDS
+
     def run_scenario(
         kind: str,
         amount: int,
@@ -2496,7 +2498,7 @@ def _validate_sample_behavior(
             "approval": copy.deepcopy(approval_fact),
             "virtual_now": virtual_now,
         }
-        for round_index in range(4):
+        for round_index in range(MAX_LOOKUP_ROUNDS):
             try:
                 plan = evaluate_fn(copy.deepcopy(delivery), copy.deepcopy(facts))
             except Exception as exc:
@@ -2540,7 +2542,7 @@ def _validate_sample_behavior(
             lookup_steps = plan.get("lookup")
             if not isinstance(lookup_steps, list) or not lookup_steps:
                 return plan, payload
-            if round_index >= 3:
+            if round_index >= MAX_LOOKUP_ROUNDS - 1:
                 raise ValueError(f"decision module exceeded lookup rounds for kind {kind}")
             for step in lookup_steps:
                 if not isinstance(step, dict):
@@ -3201,7 +3203,7 @@ def public_contract(
             "mold has rules but service_contracts has no usable app-facing client tool with an input schema"
         )
     tool_names = list(specs.keys())
-    from harness.runtime.decision_policy import is_read_only_tool
+    from harness.runtime.decision_policy import MAX_LOOKUP_ROUNDS, is_read_only_tool
 
     read_only_tools = sorted(name for name in tool_names if is_read_only_tool(name))
     action_policy = _delivery_kind_action_policy(
@@ -3235,9 +3237,9 @@ def public_contract(
         },
         "lookup_entry": {"tool": "client tool name string", "arguments": "JSON object"},
         "action_entry": {"tool": "client tool name string", "arguments": "JSON object"},
-        "lookup_rounds": 3,
+        "lookup_rounds": MAX_LOOKUP_ROUNDS - 1,
         "lookup_behavior": (
-            "Runtime calls evaluate up to 3 lookup rounds. Each returned lookup entry is executed in order "
+            f"Runtime calls evaluate up to {MAX_LOOKUP_ROUNDS - 1} lookup rounds. Each returned lookup entry is executed in order "
             "and its actual world result is added to facts.lookup_results and facts.lookup_steps before "
             "re-evaluating. Read rule-relevant values such as shipping_charge_cents or declared_value_cents "
             "from those lookup results rather than assuming the delivery payload echoes them. Lookup may "

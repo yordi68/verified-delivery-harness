@@ -411,7 +411,7 @@ def test_public_contract_derives_client_tools_and_excludes_factory_and_plain_ser
     assert evaluate_contract["input_facts"] == ["lookup_results", "lookup_steps", "approval", "virtual_now"]
     assert evaluate_contract["lookup_entry"] == {"tool": "client tool name string", "arguments": "JSON object"}
     assert evaluate_contract["action_entry"] == {"tool": "client tool name string", "arguments": "JSON object"}
-    assert evaluate_contract["lookup_rounds"] == 3
+    assert evaluate_contract["lookup_rounds"] == 5
     assert "{{tool.field}}" in evaluate_contract["action_arguments"]
     assert "approval" in evaluate_contract
     assert "idempotency" in evaluate_contract
