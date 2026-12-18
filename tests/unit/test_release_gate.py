@@ -19,6 +19,7 @@ from harness.orchestration.orchestrator import Orchestrator
 from harness.storage.database import Database
 from harness.verification.behavior import probe_remote_practice
 from harness.verification.fixtures import (
+    freight_decision_source,
     harbor_decision_source,
     harbor_mold,
     mutated_mold_threshold,
@@ -49,10 +50,10 @@ def _order(**overrides):
     order = {
         "order_id": "order-1",
         "run_id": "run-1",
-        "product_id": "refund-desk",
+        "product_id": "harbor-clinic",
         "kind": "new_product",
-        "client_name": "Halden Trail",
-        "request_text": "Build a refund desk",
+        "client_name": "Harbor Clinic",
+        "request_text": "Build a clinic scheduling desk.",
     }
     order.update(overrides)
     return order
@@ -97,9 +98,9 @@ def _valid_mold(order: dict, version: str, conversation_id: int) -> dict:
         rules=[
             {
                 "id": "R1",
-                "name": "Refund window",
+                "name": "Scheduling window",
                 "category": "inputs",
-                "statement": "Returns within 30 days are eligible for a refund.",
+                "statement": "Routine appointments within the next 30 days can be booked directly.",
                 "structured_facts": {"days": 30},
                 "source": {"conversation_id": conversation_id, "event": "world_ask"},
                 "reason": "Stated in a recorded conversation",
@@ -108,11 +109,10 @@ def _valid_mold(order: dict, version: str, conversation_id: int) -> dict:
                 "id": "R2",
                 "name": "Approval threshold",
                 "category": "approvals",
-                "statement": "Refunds above $250 require manager approval.",
+                "statement": "Appointments more than 30 days ahead require coordinator approval in #scheduling-approvals.",
                 "structured_facts": {
-                    "amounts_cents": [25000],
-                    "approval_limit_cents": 25000,
-                    "inclusive": False,
+                    "days": [30],
+                    "keywords": ["approval", "approvals"],
                 },
                 "source": {"conversation_id": conversation_id, "event": "world_ask"},
                 "reason": "Stated in a recorded conversation",
@@ -132,8 +132,8 @@ async def _seed_valid_mold(db: Database, order: dict, version: str) -> dict:
         run_id=order["run_id"],
         order_id=order["order_id"],
         person_id="client-1",
-        question="What is the refund window?",
-        answer="Returns within 30 days are eligible for a refund.",
+        question="What is the scheduling rule?",
+        answer="Routine appointments within the next 30 days can be booked directly.",
         virtual_now="2026-12-14T08:00:00Z",
     )
     mold = _valid_mold(order, version, cid)
@@ -610,9 +610,9 @@ async def test_orchestrator_test_stage_records_gate_checks(db, settings):
         order_id="order-1",
         run_id="run-1",
         kind="new_product",
-        product_id="refund-desk",
-        client_name="Halden Trail",
-        request_text="Build a refund desk",
+        product_id="harbor-clinic",
+        client_name="Harbor Clinic",
+        request_text="Build a clinic scheduling desk.",
         world=None,
         model_gateway=None,
         virtual_now="2026-12-14T08:00:00Z",
@@ -655,12 +655,12 @@ async def test_orchestrator_test_stage_records_gate_checks(db, settings):
 
 
 async def test_orchestrator_gate_failure_keeps_active_release_and_records_ledger(db, settings):
-    product_id = "refund-desk"
+    product_id = "harbor-clinic"
     await db.create_product(
         product_id=product_id,
         run_id="run-1",
         origin_order_id="order-1",
-        client_name="Halden Trail",
+        client_name="Harbor Clinic",
     )
     order_v1 = _order()
     release_v1 = await _build_candidate(db, settings, order_v1, save_mold=False)
@@ -671,14 +671,14 @@ async def test_orchestrator_gate_failure_keeps_active_release_and_records_ledger
         run_id="run-2",
         kind="change",
         product_id=product_id,
-        client_name="Halden Trail",
-        request_text="Extend the refund window",
+        client_name="Harbor Clinic",
+        request_text="Extend the scheduling window",
         world=None,
         model_gateway=None,
         virtual_now="2026-12-14T12:00:00Z",
     )
     assert created is True
-    order_v2 = _order(order_id="order-2", run_id="run-2", kind="change", request_text="Extend the refund window")
+    order_v2 = _order(order_id="order-2", run_id="run-2", kind="change", request_text="Extend the scheduling window")
     release_v2 = await _build_candidate(
         db,
         settings,
@@ -759,9 +759,9 @@ async def test_orchestrator_build_stage_ledger_records_codegen_issue_and_artifac
         order_id="order-1",
         run_id="run-1",
         kind="new_product",
-        product_id="refund-desk",
-        client_name="Halden Trail",
-        request_text="Build a refund desk",
+        product_id="harbor-clinic",
+        client_name="Harbor Clinic",
+        request_text="Build a clinic scheduling desk.",
         world=None,
         model_gateway=None,
         virtual_now="2026-12-14T08:00:00Z",
@@ -823,14 +823,14 @@ async def test_orchestrator_build_stage_ledger_records_codegen_issue_and_artifac
 async def test_orchestrator_build_stage_ledger_records_template_fallback_source(
     db: Database, settings: Settings
 ):
-    order = _order(order_id="order-fallback", run_id="run-fallback", product_id="fallback-desk")
+    order = _order(order_id="order-fallback", run_id="run-fallback", product_id="harbor-clinic")
     await db.submit_order_atomic(
         order_id="order-fallback",
         run_id="run-fallback",
         kind="new_product",
-        product_id="fallback-desk",
+        product_id="harbor-clinic",
         client_name="Harbor Clinic",
-        request_text="Build a desk",
+        request_text="Build a clinic scheduling desk.",
         world=None,
         model_gateway=None,
         virtual_now="2026-12-14T08:00:00Z",
@@ -941,6 +941,132 @@ async def _write_harbor_candidate(
         run_id=order["run_id"],
         commit_sha=sha,
         repo_url="https://github.com/yordi68/harbor-clinic",
+        notes=f"Release {version} from mold {version}",
+    )
+    return release, repo, sha
+
+
+async def _seed_freight_conversations(db: Database, order: dict) -> None:
+    if await db.list_conversations():
+        return
+    for index in range(15):
+        await db.insert_conversation(
+            run_id=order["run_id"],
+            order_id=order["order_id"],
+            person_id=f"person-{index + 1}",
+            question="What are the rules?",
+            answer="Rules recorded.",
+            virtual_now="2026-12-16T00:00:00Z",
+        )
+
+
+def _freight_release_mold(
+    order: dict, version: str, threshold_dollars: float, *, kind: str = "new_product"
+) -> dict:
+    mold = build_initial_mold(
+        order=order,
+        version=version,
+        brief={
+            "client_name": "Freight Co",
+            "request_text": "Build a freight dispatch desk.",
+        },
+        brief_conversation_id=10,
+        tools=[
+            {
+                "name": "freight_dispatch",
+                "description": "Dispatch a shipment.",
+                "input_schema": {},
+            }
+        ],
+        tools_conversation_id=12,
+        answers=[],
+        rules=[
+            {
+                "id": "R1",
+                "name": "Approval threshold",
+                "category": "approvals",
+                "statement": f"Shipping charges above ${threshold_dollars:g} require manager approval.",
+                "structured_facts": {
+                    "amounts_cents": [int(round(threshold_dollars * 100))],
+                },
+                "source": {"conversation_id": 11, "event": "world_ask"},
+                "reason": "Stated in a recorded conversation",
+            },
+            {
+                "id": "R2",
+                "name": "Dispatch exactly once",
+                "category": "duplicate_events",
+                "statement": "Dispatch a shipment exactly once after approval.",
+                "structured_facts": {"keywords": ["approval"]},
+                "source": {"conversation_id": 14, "event": "world_ask"},
+                "reason": "Stated in a recorded conversation",
+            },
+        ],
+        objectives=[],
+        delivery_types=[],
+        coverage={"categories": {}},
+        defaults=[],
+        warnings=[],
+        now="2026-12-16T00:00:00Z",
+    )
+    if kind == "change":
+        mold["kind"] = "change"
+        mold["order_id"] = order["order_id"]
+        mold["run_id"] = order["run_id"]
+        mold["change_history"] = [
+            {
+                "version": "1.0.0",
+                "kind": "new_product",
+                "order_id": "order-freight-1",
+                "run_id": "run-freight-1",
+                "created_at": "2026-12-16T00:00:00Z",
+                "summary": "Initial discovery for Freight Co",
+                "modified_rule_ids": [],
+                "source": {"event": "world_brief", "conversation_id": 10},
+            },
+            {
+                "version": version,
+                "kind": "change",
+                "order_id": order["order_id"],
+                "run_id": order["run_id"],
+                "created_at": "2026-12-17T00:00:00Z",
+                "summary": "Change approval threshold",
+                "modified_rule_ids": ["R1"],
+                "source": {"event": "change_order_received", "conversation_id": 15},
+            },
+        ]
+    return mold
+
+
+async def _write_freight_candidate(
+    db: Database,
+    settings: Settings,
+    order: dict,
+    *,
+    version: str,
+    mold: dict,
+    decision_source: str,
+    issue_number: int = 1,
+) -> tuple[dict, Path, str]:
+    await _seed_freight_conversations(db, order)
+    await db.save_mold(product_id=order["product_id"], version=version, content=mold)
+    repo = settings.products_dir / order["product_id"]
+    sha = write_candidate_repo(
+        repo,
+        order=order,
+        product_id=order["product_id"],
+        version=version,
+        mold=mold,
+        decision_source=decision_source,
+        issue_number=issue_number,
+    )
+    release = await db.create_candidate_release(
+        product_id=order["product_id"],
+        version=version,
+        order_id=order["order_id"],
+        run_id=order["run_id"],
+        commit_sha=sha,
+        repo_url="https://github.com/yordi68/freight.git",
         notes=f"Release {version} from mold {version}",
     )
     return release, repo, sha
@@ -1465,3 +1591,185 @@ async def test_gate_behavioral_probe_uses_isolated_factory_practice_when_world_a
     ]
     assert tokens and all(token == "factory-token-only" for token in tokens)
     assert all("live-token-never-use" not in str(item) for item in calls)
+
+
+async def test_gate_blocks_stale_freight_change_behavior_and_keeps_v1_live(db, settings):
+    order_v1 = {
+        "order_id": "order-freight-1",
+        "run_id": "run-freight-1",
+        "product_id": "freight",
+        "kind": "new_product",
+        "client_name": "Freight Co",
+        "request_text": "Build a freight dispatch desk.",
+    }
+    order_v2 = {
+        "order_id": "order-freight-2",
+        "run_id": "run-freight-2",
+        "product_id": "freight",
+        "kind": "change",
+        "client_name": "Freight Co",
+        "request_text": "Raise the freight approval threshold.",
+    }
+    mold_v1 = _freight_release_mold(order_v1, "1.0.0", 50)
+    release_v1, _repo, sha_v1 = await _write_freight_candidate(
+        db,
+        settings,
+        order_v1,
+        version="1.0.0",
+        mold=mold_v1,
+        decision_source=freight_decision_source(
+            product_id="freight", version="1.0.0", threshold_cents=5000
+        ),
+        issue_number=1,
+    )
+    first = await evaluate_candidate(settings, db, order_v1, release_v1, health_ok=True)
+    assert first["gate"] == "passed"
+    assert first["passed"] is True
+    await db.activate_release(
+        product_id="freight", release_id=release_v1["id"], version="1.0.0"
+    )
+
+    mold_v2 = _freight_release_mold(order_v2, "2.0.0", 75, kind="change")
+    stale_source = freight_decision_source(
+        product_id="freight", version="2.0.0", threshold_cents=5000
+    )
+    release_v2, _repo2, sha_v2 = await _write_freight_candidate(
+        db,
+        settings,
+        order_v2,
+        version="2.0.0",
+        mold=mold_v2,
+        decision_source=stale_source,
+        issue_number=2,
+    )
+    assert sha_v2 != sha_v1
+
+    with pytest.raises(ReleaseGateError) as excinfo:
+        await evaluate_candidate(settings, db, order_v2, release_v2, health_ok=True)
+    error = excinfo.value
+    assert error.result["gate"] == "failed"
+    assert error.result["passed"] is False
+    assert error.result["failed_checks"] == ["behavioral_checks"]
+    behavior = next(c for c in error.checks if c["name"] == "behavioral_checks")
+    assert behavior["outcome"] == "failed"
+    details = behavior["details"]
+    assert details["candidate_sha"] == sha_v2
+    assert details["passed"] is False
+    assert "R1" in details["failed_rule_ids"]
+    assert details["untested_critical_rule_ids"] == []
+    assert details["meaningful_coverage"] is True
+    assert details["change_detected"] is True
+    assert details["change_coverage"]["detected"] is True
+    assert details["change_probe_ids"]
+    assert any("approval_within" in message for message in details["errors"])
+    report_path = Path(details["report_path"])
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["candidate_sha"] == sha_v2
+    assert report["passed"] is False
+    assert "R1" in report["failed_rule_ids"]
+    assert report["change_detected"] is True
+
+    active = await db.get_active_release("freight")
+    assert active is not None
+    assert active["id"] == release_v1["id"]
+    assert active["version"] == "1.0.0"
+    assert active["status"] == "active"
+    v2_row = await db.get_release(release_v2["id"])
+    assert v2_row is not None
+    assert v2_row["status"] == "candidate"
+    assert v2_row["switched_live_at"] is None
+
+    rows = await _checks_rows(db, order_v2["order_id"])
+    behavior_rows = [
+        row
+        for row in rows
+        if row["check_name"] == "behavioral_checks" and row["outcome"] == "failed"
+    ]
+    assert len(behavior_rows) == 1
+    row_details = json.loads(behavior_rows[0]["details_json"])
+    assert row_details["candidate_sha"] == sha_v2
+    assert row_details["report_path"] == str(report_path)
+    assert row_details["failed_rule_ids"] == details["failed_rule_ids"]
+    r1_rows = [
+        row
+        for row in rows
+        if row["rule_id"] == "R1"
+        and row["check_name"].startswith("behavioral_rule_R1_")
+        and row["outcome"] == "failed"
+    ]
+    assert len(r1_rows) == 1
+    assert json.loads(r1_rows[0]["details_json"])["candidate_sha"] == sha_v2
+
+
+async def test_remote_practice_probe_selects_discovered_freight_mutating_tool(monkeypatch):
+    calls = []
+
+    class FakeWorldClient:
+        def __init__(self, mcp_url, token, timeout_seconds=15.0):
+            calls.append(("init", mcp_url, token))
+            self.token = token
+            self.effects = {}
+
+        async def practice_reset(self):
+            calls.append(("practice_reset", self.token))
+            return {"ok": True}
+
+        async def call_tool(self, name, arguments=None):
+            calls.append(("call_tool", self.token, name))
+            key = (name, (arguments or {}).get("idempotency_key"))
+            if key not in self.effects:
+                self.effects[key] = {"effect_id": len(self.effects) + 1, "tool": name}
+            return dict(self.effects[key])
+
+    import harness.integrations.world as world_module
+
+    monkeypatch.setattr(world_module, "WorldClient", FakeWorldClient)
+    order = {
+        "order_id": "order-freight-1",
+        "run_id": "run-freight-1",
+        "world": {
+            "mcp_url": "http://127.0.0.1:9998/mcp",
+            "factory_token": "factory-freight-token",
+            "app_token": "live-freight-token-must-not-be-used",
+        },
+    }
+    actions = [
+        {
+            "tool": "freight_dispatch",
+            "arguments": {
+                "shipment_id": "shipment-1",
+                "amount_cents": 5000,
+                "idempotency_key": "dispatch:freight:r1",
+            },
+        },
+        {
+            "tool": "clinic_get_request",
+            "arguments": {"request_id": "r1", "idempotency_key": "lookup:r1"},
+        },
+    ]
+    result = await probe_remote_practice(
+        order,
+        product_id="freight",
+        version="1.0.0",
+        candidate_sha="a" * 40,
+        actions=actions,
+        mutating_tools=["freight_dispatch"],
+    )
+    assert result["used"] is True
+    assert result["mode"] == "remote_factory_practice"
+    assert result["role"] == "factory"
+    assert result["live_token_used"] is False
+    assert result["practice_reset_called"] is True
+    assert result["practice_reset_after"] is True
+    assert result["actions_executed"] == 2
+    assert result["duplicate_check"]["passed"] is True
+    assert result["errors"] == []
+    tool_calls = [item for item in calls if item[0] == "call_tool"]
+    assert len(tool_calls) == 2
+    assert all(item[2] == "freight_dispatch" for item in tool_calls)
+    tokens = [item[2] for item in calls if item[0] == "init"] + [
+        item[1] for item in calls if item[0] in {"practice_reset", "call_tool"}
+    ]
+    assert tokens and all(token == "factory-freight-token" for token in tokens)
+    assert all("live-freight-token-must-not-be-used" not in str(item) for item in calls)
