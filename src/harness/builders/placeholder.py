@@ -592,7 +592,7 @@ class PlaceholderBuilder:
     def _call_gateway(gateway: Any, messages: list[dict[str, str]]) -> Any:
         complete = getattr(gateway, "complete")
         try:
-            return complete(messages, max_tokens=4096, temperature=0.0)
+            return complete(messages, max_tokens=8192, temperature=0.0)
         except TypeError:
             return complete(messages)
 

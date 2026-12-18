@@ -231,6 +231,7 @@ def test_probe_codegen_valid_non_clinic_source(tmp_path, monkeypatch, capsys):
         assert request["headers"]["authorization"] == f"Bearer {secret}"
         body = json.loads(request["body"])
         assert body["model"] == "probe-codegen-model"
+        assert body["max_tokens"] == 8192
         system_text = body["messages"][0]["content"]
         assert "freight_dispatch" in system_text
         assert "freight_lookup_shipment" in system_text

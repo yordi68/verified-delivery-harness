@@ -323,7 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = gateway.complete(
             messages,
-            max_tokens=4096,
+            max_tokens=8192,
             temperature=0.0,
             timeout_seconds=args.timeout,
             request_id="codegen-probe",
