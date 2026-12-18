@@ -1152,7 +1152,10 @@ async def _run_rehearsal(
                     deadline_ms=float(args.delivery_timeout) * 1000.0,
                     summary=summary,
                 )
-                if denial.get("status") != "handled" or denial.get("served_by_version") != "1.0.0":
+                if (
+                    denial.get("status") not in {"handled", "rejected"}
+                    or denial.get("served_by_version") != "1.0.0"
+                ):
                     raise AssertionError(f"denial delivery unexpected: {denial!r}")
                 if "rejected" not in str(denial.get("summary") or "").lower():
                     raise AssertionError(f"denial summary did not mention rejection: {denial!r}")

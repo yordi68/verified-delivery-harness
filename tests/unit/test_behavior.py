@@ -450,6 +450,66 @@ def test_v11_freight_mutations_fail_generic_behavior(tmp_path):
             assert any("'other'" in message for message in result["errors"])
 
 
+def test_generic_probes_allow_valid_companion_action_and_reject_bad_companion(tmp_path):
+    dispatch_schema = {
+        "type": "object",
+        "required": ["shipment_id", "amount_cents", "idempotency_key"],
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    notify_schema = {
+        "type": "object",
+        "required": ["shipment_id", "message", "idempotency_key"],
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "message": {"type": "string"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    mold = freight_mold(
+        service_contracts=[
+            {"name": "freight_dispatch", "input_schema": dispatch_schema},
+            {"name": "freight_cancel", "input_schema": dispatch_schema},
+            {"name": "freight_notify", "input_schema": notify_schema},
+        ]
+    )
+    source = freight_decision_source()
+    companion_action = (
+        '        {\n'
+        '            "tool": "freight_notify",\n'
+        '            "arguments": {\n'
+        '                "shipment_id": shipment_id,\n'
+        '                "message": "Dispatched " + shipment_id,\n'
+        '                "idempotency_key": "notify:" + PRODUCT_ID + ":" + request_id,\n'
+        '            },\n'
+        '        },\n'
+    )
+    marker = '    base["actions"] = [\n'
+    assert marker in source
+    companion_source = source.replace(marker, marker + companion_action, 1)
+    correct, correct_sha = _evaluate(
+        tmp_path / "companion-correct", mold, companion_source
+    )
+    assert correct["passed"] is True
+    assert correct["candidate_sha"] == correct_sha
+    assert correct["failed_rule_ids"] == []
+    assert correct["errors"] == []
+
+    wrong_shipment = companion_source.replace(
+        '"shipment_id": shipment_id,\n                "message": "Dispatched "',
+        '"shipment_id": "other",\n                "message": "Dispatched "',
+    )
+    assert wrong_shipment != companion_source
+    bad, bad_sha = _evaluate(tmp_path / "companion-wrong-shipment", mold, wrong_shipment)
+    assert bad["passed"] is False
+    assert bad["candidate_sha"] == bad_sha
+    assert any("does not match requested identifier" in message for message in bad["errors"])
+    assert any("'other'" in message for message in bad["errors"])
+
+
 def test_generic_probes_align_runtime_approval_facts_and_lookup_catalog():
     schema = {
         "type": "object",

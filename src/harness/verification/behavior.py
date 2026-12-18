@@ -2392,78 +2392,100 @@ def _verify_generic_mutating_action(
             f"expected main action tool {expected_tool} was not emitted; observed mutating tools: {', '.join(tool_names) or 'none'}; observed actions: {observed_text}"
         )
         return failures, [], sanitized
-    if len(resolved_mutating) != 1 or tool_names != [expected_tool]:
+    main_actions = [
+        action for action in resolved_mutating if str(action.get("tool") or "") == expected_tool
+    ]
+    if len(main_actions) != 1:
         failures.append(
             f"expected exactly one {expected_tool} mutating action; observed mutating tools: {', '.join(tool_names)}; observed actions: {observed_text}"
         )
         return failures, resolved_mutating, sanitized
-    action = resolved_mutating[0]
-    arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+    duplicate_tools = sorted(
+        {tool for tool in tool_names if tool_names.count(tool) > 1}
+    )
+    if duplicate_tools:
+        failures.append(
+            f"expected one action per mutating tool; duplicate tools: {', '.join(duplicate_tools)}; observed actions: {observed_text}"
+        )
+        return failures, resolved_mutating, sanitized
     facts = _probe_trusted_facts(probe)
     expected_ids = facts["expected_ids"]
     trusted_ids = facts["trusted_ids"]
     all_values = facts["all_values"]
     allowed_amounts = facts["allowed_amounts"]
-    for key in _probe_required_identifier_keys(probe, expected_tool, facts["payload"]):
-        value = arguments.get(key)
-        if value is None or (isinstance(value, str) and not value.strip()):
-            failures.append(
-                f"main action {expected_tool} is missing requested identifier {key}; observed actions: {observed_text}"
-            )
-    for key, value in arguments.items():
-        key_text = str(key)
-        if key_text in _IDENTIFIER_SKIP_KEYS:
-            continue
-        if not (key_text == "id" or key_text.endswith("_id") or key_text in _SUBJECT_IDENTIFIER_KEYS):
-            continue
-        if value is None or isinstance(value, (dict, list, bool)):
-            continue
-        value_text = str(value).strip()
-        if not value_text:
-            failures.append(
-                f"main action {expected_tool} has empty identifier {key_text}; observed actions: {observed_text}"
-            )
-            continue
-        expected_for_key = expected_ids.get(key_text)
-        if expected_for_key:
-            if value_text not in expected_for_key:
+    main_action_amounts: list[tuple[str, int]] = []
+    for action in resolved_mutating:
+        tool_name = str(action.get("tool") or "")
+        is_main = tool_name == expected_tool
+        label = f"main action {tool_name}" if is_main else f"action {tool_name}"
+        arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+        for key in _probe_required_identifier_keys(probe, tool_name, facts["payload"]):
+            value = arguments.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
                 failures.append(
-                    f"action {key_text} value {value_text!r} does not match requested identifier "
-                    f"{', '.join(sorted(expected_for_key))!r}; observed actions: {observed_text}"
+                    f"{label} is missing requested identifier {key}; observed actions: {observed_text}"
                 )
-            continue
-        known = trusted_ids.get(key_text)
-        if known:
-            if value_text not in known:
+        for key, value in arguments.items():
+            key_text = str(key)
+            if key_text in _IDENTIFIER_SKIP_KEYS:
+                continue
+            if not (key_text == "id" or key_text.endswith("_id") or key_text in _SUBJECT_IDENTIFIER_KEYS):
+                continue
+            if value is None or isinstance(value, (dict, list, bool)):
+                continue
+            value_text = str(value).strip()
+            if not value_text:
+                failures.append(
+                    f"{label} has empty identifier {key_text}; observed actions: {observed_text}"
+                )
+                continue
+            expected_for_key = expected_ids.get(key_text)
+            if expected_for_key:
+                if value_text not in expected_for_key:
+                    failures.append(
+                        f"action {key_text} value {value_text!r} does not match requested identifier "
+                        f"{', '.join(sorted(expected_for_key))!r}; observed actions: {observed_text}"
+                    )
+                continue
+            known = trusted_ids.get(key_text)
+            if known:
+                if value_text not in known:
+                    failures.append(
+                        f"action {key_text} value {value_text!r} does not match trusted facts; observed actions: {observed_text}"
+                    )
+            elif all_values and value_text not in all_values:
                 failures.append(
                     f"action {key_text} value {value_text!r} does not match trusted facts; observed actions: {observed_text}"
                 )
-        elif all_values and value_text not in all_values:
+        for key, value in arguments.items():
+            key_text = str(key)
+            if not _is_amount_argument(key_text):
+                continue
+            parsed = _numeric_value(value)
+            if parsed is None or parsed < 0:
+                failures.append(
+                    f"action amount {key_text} is invalid; observed actions: {observed_text}"
+                )
+                continue
+            cents = _amount_cents_from_argument(key_text, value)
+            if cents is None:
+                failures.append(
+                    f"action amount {key_text} is invalid; observed actions: {observed_text}"
+                )
+                continue
+            if is_main:
+                main_action_amounts.append((key_text, cents))
+            if allowed_amounts and cents not in allowed_amounts:
+                failures.append(
+                    f"action amount {key_text}={cents} does not match trusted expected amount "
+                    f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
+                )
+        idempotency = arguments.get("idempotency_key")
+        if idempotency is None:
+            idempotency = arguments.get("idempotencyKey")
+        if not isinstance(idempotency, str) or not idempotency.strip():
             failures.append(
-                f"action {key_text} value {value_text!r} does not match trusted facts; observed actions: {observed_text}"
-            )
-    action_amounts: list[tuple[str, int]] = []
-    for key, value in arguments.items():
-        key_text = str(key)
-        if not _is_amount_argument(key_text):
-            continue
-        parsed = _numeric_value(value)
-        if parsed is None or parsed < 0:
-            failures.append(
-                f"action amount {key_text} is invalid; observed actions: {observed_text}"
-            )
-            continue
-        cents = _amount_cents_from_argument(key_text, value)
-        if cents is None:
-            failures.append(
-                f"action amount {key_text} is invalid; observed actions: {observed_text}"
-            )
-            continue
-        action_amounts.append((key_text, cents))
-        if allowed_amounts and cents not in allowed_amounts:
-            failures.append(
-                f"action amount {key_text}={cents} does not match trusted expected amount "
-                f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
+                f"{label} is missing a stable idempotency_key; observed actions: {observed_text}"
             )
     top_amount = result.get("amount_cents")
     if top_amount is not None:
@@ -2479,19 +2501,12 @@ def _verify_generic_mutating_action(
                     f"result amount_cents={top_cents} does not match trusted expected amount "
                     f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
                 )
-            for key_text, cents in action_amounts:
+            for key_text, cents in main_action_amounts:
                 if cents != top_cents:
                     failures.append(
                         f"result amount_cents={top_cents} is inconsistent with action "
                         f"{key_text}={cents}; observed actions: {observed_text}"
                     )
-    idempotency = arguments.get("idempotency_key")
-    if idempotency is None:
-        idempotency = arguments.get("idempotencyKey")
-    if not isinstance(idempotency, str) or not idempotency.strip():
-        failures.append(
-            f"main action {expected_tool} is missing a stable idempotency_key; observed actions: {observed_text}"
-        )
     return failures, resolved_mutating, sanitized
 
 
@@ -2729,12 +2744,11 @@ def _evaluate_expectation(
             observed["practice_counts"] = counts
             observed["practice_keys_supplied_by_decision"] = bool(supplied)
             expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
-            if expected_tool and (
-                counts.get(expected_tool, 0) != 1
-                or any(tool != expected_tool or count != 1 for tool, count in counts.items())
-            ):
+            non_single = {tool: count for tool, count in counts.items() if count != 1}
+            if expected_tool and (counts.get(expected_tool, 0) != 1 or non_single):
                 failures.append(
-                    f"expected one {expected_tool} practice effect, observed {counts}; observed actions: "
+                    f"expected one {expected_tool} practice effect and one per emitted mutating tool, "
+                    f"observed {counts}; observed actions: "
                     + json.dumps(sanitized, sort_keys=True, default=str)[:300]
                 )
             practice_actions.extend(copy.deepcopy(resolved_mutating))
@@ -2766,12 +2780,11 @@ def _evaluate_expectation(
             observed["practice_counts"] = counts
             observed["practice_keys_supplied_by_decision"] = bool(supplied)
             expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
-            if expected_tool and (
-                counts.get(expected_tool, 0) != 1
-                or any(tool != expected_tool or count != 1 for tool, count in counts.items())
-            ):
+            non_single = {tool: count for tool, count in counts.items() if count != 1}
+            if expected_tool and (counts.get(expected_tool, 0) != 1 or non_single):
                 failures.append(
-                    f"expected one {expected_tool} practice effect, observed {counts}; observed actions: "
+                    f"expected one {expected_tool} practice effect and one per emitted mutating tool, "
+                    f"observed {counts}; observed actions: "
                     + json.dumps(sanitized, sort_keys=True, default=str)[:300]
                 )
             practice_actions.extend(copy.deepcopy(resolved_mutating))
@@ -2818,12 +2831,11 @@ def _evaluate_expectation(
             observed["practice_counts"] = counts
             observed["practice_keys_supplied_by_decision"] = bool(supplied)
             expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
-            if expected_tool and (
-                counts.get(expected_tool, 0) != 1
-                or any(tool != expected_tool or count != 1 for tool, count in counts.items())
-            ):
+            non_single = {tool: count for tool, count in counts.items() if count != 1}
+            if expected_tool and (counts.get(expected_tool, 0) != 1 or non_single):
                 failures.append(
-                    f"expected one {expected_tool} practice effect, observed {counts}; observed actions: "
+                    f"expected one {expected_tool} practice effect and one per emitted mutating tool, "
+                    f"observed {counts}; observed actions: "
                     + json.dumps(sanitized, sort_keys=True, default=str)[:300]
                 )
             practice_actions.extend(copy.deepcopy(resolved_mutating))
@@ -2917,14 +2929,14 @@ def _evaluate_expectation(
                         failures.append(
                             f"expected one {expected_tool} effect, observed {counts_first.get(expected_tool, 0)}"
                         )
-                    extra_tools = {
+                    non_single = {
                         tool: count
                         for tool, count in counts_first.items()
-                        if tool != expected_tool and count
+                        if count != 1
                     }
-                    if extra_tools:
+                    if non_single:
                         failures.append(
-                            f"unexpected practice effects for non-main tools {extra_tools}; observed actions: "
+                            f"expected one practice effect per emitted mutating tool, observed {non_single}; observed actions: "
                             + json.dumps(sanitized, sort_keys=True, default=str)[:300]
                         )
                 keys_first = [
