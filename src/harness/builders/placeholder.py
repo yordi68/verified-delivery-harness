@@ -1048,7 +1048,7 @@ class PlaceholderBuilder:
                         summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
                         raise ValueError("behavioral gate failed: " + summary)
             except Exception as exc:
-                return None, "invalid_output", redact_text(str(exc))[:1200]
+                return None, "invalid_output", redact_text(str(exc))[:4000]
             return candidate_source, "succeeded", ""
 
         def aggregate() -> tuple[int, int, float | None, str]:

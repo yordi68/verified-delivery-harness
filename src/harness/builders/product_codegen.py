@@ -3856,9 +3856,14 @@ def build_codegen_repair_messages(
                 "The previous decision module was rejected: "
                 + str(error)
                 + ". Return only the corrected complete executable pure Python source code "
-                "for app/decision.py. Prefer shared deterministic helper functions and compact "
-                "bounded handlers grouped by delivery intent. lookup and actions must be JSON arrays "
-                "of entry objects or omitted, and every tool and argument must satisfy the public contract."
+                "for app/decision.py. Fix every listed behavioral failure without regressing other rules: "
+                "follow evaluate_contract.rule_actions_by_kind for each rule's primary_tool, required_lookups, "
+                "approval handling (approved emits the action, rejected emits no action or approval request, "
+                "missing approval requests approval), cutoff boundaries, forbidden_tools, and required "
+                "reply-then-status companions on handled ticket actions. Prefer shared deterministic helper "
+                "functions and compact bounded handlers grouped by delivery intent. lookup and actions must "
+                "be JSON arrays of entry objects or omitted, and every tool and argument must satisfy the "
+                "public contract."
             ),
         },
     ]
