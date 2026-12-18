@@ -7,9 +7,11 @@ import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -470,6 +472,7 @@ class ModelGateway:
         selected_cfg = anthropic_cfg if provider == "anthropic" else openai_cfg
         other_cfg = openai_cfg if provider == "anthropic" else anthropic_cfg
         self._url = _normalise_url(raw_url, provider) if raw_url is not None else None
+        self._opencode_session = f"forge-{uuid.uuid4().hex}"
         self._api_key = _first_str(
             cfg.get("api_key"),
             cfg.get("key"),
@@ -591,6 +594,12 @@ class ModelGateway:
             env_model = _first_model_name(_env_value(env, "HARNESS_MODELS"))
         default_model = "claude-3-5-haiku-latest" if provider == "anthropic" else "gpt-4o-mini"
         self.model = _first_str(model, order_model, order_models, env_model) or default_model
+
+    def _uses_opencode(self) -> bool:
+        if not self._url:
+            return False
+        hostname = (urlsplit(self._url).hostname or "").lower()
+        return hostname == "opencode.ai" or hostname.endswith(".opencode.ai")
 
     @property
     def records_model_calls(self) -> bool:
@@ -847,6 +856,9 @@ class ModelGateway:
             }
             if self._api_key:
                 headers["x-api-key"] = self._api_key
+            if self._uses_opencode():
+                headers["x-opencode-session"] = self._opencode_session
+                headers["User-Agent"] = "verified-delivery-harness/0.1"
             return headers, payload
         payload = {
             "model": model,
@@ -857,6 +869,9 @@ class ModelGateway:
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+        if self._uses_opencode():
+            headers["x-opencode-session"] = self._opencode_session
+            headers["User-Agent"] = "verified-delivery-harness/0.1"
         return headers, payload
 
     def _build_result(self, data: dict[str, Any], model: str) -> ModelResult:

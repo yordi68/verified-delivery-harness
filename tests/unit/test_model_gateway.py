@@ -72,6 +72,7 @@ def test_openai_request_and_response_shape() -> None:
     }
     assert captured["headers"]["Authorization"] == "Bearer sk-test-key"
     assert captured["headers"]["Content-Type"] == "application/json"
+    assert "x-opencode-session" not in captured["headers"]
     assert captured["timeout"] == 12.5
     assert isinstance(result, ModelResult)
     assert result.text == "hello openai"
@@ -134,6 +135,7 @@ def test_anthropic_request_and_response_shape() -> None:
     assert captured["headers"]["x-api-key"] == "sk-ant-key"
     assert captured["headers"]["anthropic-version"] == "2023-06-01"
     assert captured["headers"]["content-type"] == "application/json"
+    assert "x-opencode-session" not in captured["headers"]
     assert captured["timeout"] == 30.0
     assert result.text == "part one part two"
     assert result.model == "claude-test"
@@ -141,6 +143,51 @@ def test_anthropic_request_and_response_shape() -> None:
     assert result.input_tokens == 13
     assert result.output_tokens == 4
     assert result.cost_usd == 0.0012
+
+
+def test_opencode_requests_include_stable_session_header() -> None:
+    captured: list[dict[str, str]] = []
+
+    def transport(url, headers, payload, timeout):
+        captured.append(headers)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    gateway = ModelGateway(
+        {
+            "openai_base_url": "https://opencode.ai/inference/go/openai/v1",
+            "api_key": "oc_sk_test",
+            "model": "qwen3.8-flash",
+        },
+        environ={},
+        transport=transport,
+    )
+    gateway.complete([{"role": "user", "content": "one"}])
+    gateway.complete([{"role": "user", "content": "two"}])
+    assert len(captured) == 2
+    assert captured[0]["x-opencode-session"].startswith("forge-")
+    assert captured[0]["x-opencode-session"] == captured[1]["x-opencode-session"]
+    assert captured[0]["User-Agent"] == "verified-delivery-harness/0.1"
+
+
+def test_opencode_anthropic_requests_include_session_header() -> None:
+    captured: dict[str, Any] = {}
+
+    def transport(url, headers, payload, timeout):
+        captured["headers"] = headers
+        return {"content": [{"type": "text", "text": "ok"}]}
+
+    gateway = ModelGateway(
+        {
+            "anthropic_base_url": "https://opencode.ai/inference/go/anthropic/v1",
+            "api_key": "oc_sk_test",
+            "model": "claude-haiku-5-5",
+        },
+        environ={},
+        transport=transport,
+    )
+    gateway.complete([{"role": "user", "content": "x"}])
+    assert captured["headers"]["x-opencode-session"].startswith("forge-")
+    assert captured["headers"]["User-Agent"] == "verified-delivery-harness/0.1"
 
 
 def test_openai_content_parts_and_top_level_cost() -> None:
