@@ -281,8 +281,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         type=_positive_float,
-        default=30.0,
-        help="Probe timeout in seconds (default: 30.0).",
+        default=120.0,
+        help="Probe timeout in seconds (default: 120.0).",
     )
     return parser
 
@@ -292,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     env_key = os.environ.get("SIMHOURS_MODEL_API_KEY")
     if env_key:
         register_secret(env_key)
-    gateway = ModelGateway(environ=os.environ, timeout_seconds=args.timeout)
+    gateway = ModelGateway(environ=os.environ, timeout_seconds=args.timeout, stage="build")
     summary = _base_summary(gateway)
     mold = synthetic_mold()
     try:

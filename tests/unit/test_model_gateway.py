@@ -169,6 +169,30 @@ def test_opencode_requests_include_stable_session_header() -> None:
     assert captured[0]["User-Agent"] == "verified-delivery-harness/0.1"
 
 
+@pytest.mark.parametrize("stage", ["build", "deliver"])
+def test_deepseek_opencode_thinking_only_disabled_for_build(stage) -> None:
+    payloads = []
+
+    def transport(url, headers, payload, timeout):
+        payloads.append(payload)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    gateway = ModelGateway(
+        environ={
+            "SIMHOURS_MODEL_OPENAI_BASE_URL": "https://opencode.ai/inference/go/openai/v1",
+            "SIMHOURS_MODEL_API_KEY": "test",
+            "SIMHOURS_MODEL_NAME": "deepseek-v4.1-flash",
+        },
+        stage=stage,
+        transport=transport,
+    )
+    gateway.complete([{"role": "user", "content": "test"}])
+    if stage == "build":
+        assert payloads[0]["thinking"] == {"type": "disabled"}
+    else:
+        assert "thinking" not in payloads[0]
+
+
 def test_opencode_anthropic_requests_include_session_header() -> None:
     captured: dict[str, Any] = {}
 
@@ -445,6 +469,24 @@ def test_budget_tracking_and_exhaustion() -> None:
     assert str(excinfo.value) == "model budget exhausted"
     assert gateway.spent_usd == pytest.approx(0.4)
     assert len(calls) == 1
+
+
+def test_hosted_build_routing_and_order_limits() -> None:
+    env = {
+        "SIMHOURS_MODEL_OPENAI_BASE_URL": "https://gateway.test/v1",
+        "SIMHOURS_MODEL_NAME": "live",
+        "SIMHOURS_BUILD_MODEL": "builder",
+    }
+    build = ModelGateway(environ=env, stage="build")
+    assert build.model == "builder"
+    assert build.budget_usd is None
+    for stage in ("deliver", "readiness", None):
+        assert ModelGateway(environ=env, stage=stage).model == "live"
+    order = ModelGateway({"model": "provided", "budget_usd": 2}, environ=env, stage="build")
+    assert order.model == "provided"
+    assert order.budget_usd == 2
+    external = ModelGateway({"base_url": "https://order.test"}, environ=env, stage="build")
+    assert external.model == "live"
 
 
 def test_budget_resolution_and_remaining_none() -> None:

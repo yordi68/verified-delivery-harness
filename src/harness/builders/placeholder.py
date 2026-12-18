@@ -625,6 +625,7 @@ class PlaceholderBuilder:
                 order_id=order.get("order_id"),
                 stage="build",
                 request_id=request_id,
+                timeout_seconds=120.0,
             )
             if candidate_gateway.configured:
                 gateway = candidate_gateway

@@ -593,7 +593,10 @@ class ModelGateway:
         if env_model is None:
             env_model = _first_model_name(_env_value(env, "HARNESS_MODELS"))
         default_model = "claude-3-5-haiku-latest" if provider == "anthropic" else "gpt-4o-mini"
-        self.model = _first_str(model, order_model, order_models, env_model) or default_model
+        build_model = None
+        if stage == "build" and not (order_openai_url or order_anthropic_url or order_base_url):
+            build_model = _env_value(env, "SIMHOURS_BUILD_MODEL")
+        self.model = _first_str(model, order_model, order_models, build_model, env_model) or default_model
 
     def _uses_opencode(self) -> bool:
         if not self._url:
@@ -870,6 +873,8 @@ class ModelGateway:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         if self._uses_opencode():
+            if self._stage == "build" and model == "deepseek-v4.1-flash":
+                payload["thinking"] = {"type": "disabled"}
             headers["x-opencode-session"] = self._opencode_session
             headers["User-Agent"] = "verified-delivery-harness/0.1"
         return headers, payload
