@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -15,7 +17,12 @@ from harness.runtime.decision_policy import (
     derive_action_intent_policy,
     validate_decision_plan,
 )
-from harness.verification.behavior import build_behavioral_probes, _evaluate_expectation
+from harness.verification.behavior import (
+    _evaluate_expectation,
+    build_behavioral_probes,
+    evaluate_candidate_behavior,
+)
+from harness.verification.fixtures import write_candidate_repo
 from tests.unit.test_multi_intent_pantry import (
     TOOL_DESCRIPTIONS,
     TOOL_SCHEMAS,
@@ -624,16 +631,11 @@ def test_shared_kind_policy_derivation_maps_actions_and_attaches_constraints():
     assert cancel["approval_channel"] == "#subscriptions"
     assert "R20" in positive_rule_ids
 
+    assert policy["required_links"]
     for link in policy["required_links"]:
+        assert set(link["tools"]) == {"helpdesk_reply", "helpdesk_set_status"}
+        assert link.get("sequence")
         assert not {"payments_refund", "payments_issue_credit"} <= set(link["tools"])
-    for payment_tool in ("payments_refund", "payments_issue_credit"):
-        links = [
-            link
-            for link in policy["required_links"]
-            if link["tools"] == [payment_tool]
-        ]
-        assert links
-        assert all("R15" in link["rule_ids"] for link in links)
 
 
 def test_shared_kind_probes_split_alternatives_and_exercise_constraints():
@@ -1387,3 +1389,248 @@ def test_runtime_and_behavior_reject_mutating_lookup_tool(tmp_path):
         "lookup[0] uses mutating/action tool payments_refund" in error
         for error in behavior_result["errors"]
     )
+
+
+def _current_pantry_artifacts() -> tuple[dict, str]:
+    root = (
+        Path(__file__).resolve().parents[2].parent
+        / "delivery-harness"
+        / "var"
+        / "friday-v17"
+    )
+    mold_path = root / "pantry-v1-current-mold.json"
+    source_path = root / "pantry-v1-current-decision.py"
+    if not mold_path.is_file() or not source_path.is_file():
+        pytest.skip("current pantry failing artifacts not present beside worktree")
+    return (
+        json.loads(mold_path.read_text(encoding="utf-8")),
+        source_path.read_text(encoding="utf-8"),
+    )
+
+
+def test_current_pantry_artifact_policy_and_probe_regressions():
+    mold, _source = _current_pantry_artifacts()
+    product_id = "pantry-fixture-synthetic"
+    version = "1.0.0"
+    policy = derive_action_intent_policy(
+        mold,
+        {"kind": "ticket.created"},
+        product_id=product_id,
+    )
+    actions_by_rule: dict[str, list[dict]] = {}
+    for action in policy["rule_actions"]:
+        actions_by_rule.setdefault(action["rule_id"], []).append(action)
+    probes = build_behavioral_probes(
+        mold,
+        product_id=product_id,
+        version=version,
+    )["probes"]
+
+    merge_probe = probes["intent_r2_helpdesk_merge_main"]
+    merge_args = merge_probe["expectation"]["expected_arguments"]["helpdesk_merge"]
+    second_ticket = merge_probe["lookup_catalog"]["helpdesk_get_ticket"][
+        "by_argument"
+    ]["ticket_id"][merge_args["ticket_id"]]
+    assert second_ticket["merged_into"] is None
+    assert second_ticket["reply_count"] == 0
+    assert second_ticket["status"] == "open"
+    for forbidden_field in (
+        "duplicate_of_ticket_id",
+        "duplicate_of",
+        "original_ticket_id",
+        "previous_ticket_id",
+        "related_ticket_ids",
+    ):
+        assert forbidden_field not in second_ticket
+    search_record = merge_probe["lookup_catalog"]["helpdesk_search"]["default"]
+    assert set(search_record["ticket_ids"]) == {
+        merge_args["ticket_id"],
+        merge_args["into_ticket_id"],
+    }
+
+    unrelated_constraint_ids = {
+        "R8",
+        "R9",
+        "R11",
+        "R13",
+        "R14",
+        "R16",
+        "R19",
+        "R27",
+        "R28",
+        "R30",
+    }
+    for rule_id in ("R20", "R21", "R23"):
+        assert actions_by_rule[rule_id]
+        for action in actions_by_rule[rule_id]:
+            assert set(action["constraint_rule_ids"]).isdisjoint(
+                unrelated_constraint_ids
+            )
+    for probe_id in (
+        "intent_r20_payments_refund_main",
+        "intent_r21_payments_issue_credit_main",
+        "intent_r23_payments_refund_main",
+        "intent_r23_payments_issue_credit_main",
+    ):
+        expectation = probes[probe_id]["expectation"]
+        assert "payments_get" in expectation["mandatory_lookups"]
+        assert set(expectation["mandatory_lookups"]) == {"payments_get"}
+    for probe in probes.values():
+        expectation = probe["expectation"]
+        if expectation.get("main_tool") in {"payments_refund", "payments_issue_credit"}:
+            mandatory = set(expectation.get("mandatory_lookups") or [])
+            assert mandatory <= {"payments_get"}
+            required = set(expectation.get("required_lookups") or [])
+            assert not (required & {"orders_get", "orders_get_subscription", "kitchen_get_cutoffs"})
+
+    assert policy["required_links"]
+    for link in policy["required_links"]:
+        assert set(link["tools"]) == {"helpdesk_reply", "helpdesk_set_status"}
+        assert link["rule_ids"] == ["R5"]
+        assert link["sequence"] == ["helpdesk_reply", "helpdesk_set_status"]
+        assert link["meta_companion"] is True
+    for rule_id in ("R7", "R12"):
+        assert actions_by_rule[rule_id]
+        assert all(len(action["tools"]) == 1 for action in actions_by_rule[rule_id])
+    assert "R19" not in actions_by_rule
+
+    r17 = actions_by_rule["R17"][0]
+    assert r17["tools"] == ["subscription_swap"]
+    assert r17["requires_approval"] is True
+    assert "subscription_swap" not in r17["forbidden_tools"]
+    assert "subscription_swap" not in actions_by_rule["R15"][0]["forbidden_tools"]
+    for action in actions_by_rule["R23"]:
+        assert "payments_refund" not in action["forbidden_tools"]
+        assert "payments_issue_credit" not in action["forbidden_tools"]
+    for probe in probes.values():
+        expectation = probe["expectation"]
+        if expectation.get("main_tool") in {"payments_refund", "payments_issue_credit"}:
+            forbidden = set(expectation.get("forbidden_action_tools") or [])
+            assert not (
+                forbidden & {"payments_refund", "payments_issue_credit"}
+            )
+    constraints_by_rule = {item["rule_id"]: item for item in policy["constraints"]}
+    assert constraints_by_rule["R19"]["kind"] == "conditional_prohibition"
+    assert constraints_by_rule["R25"]["kind"] == "conditional_prohibition"
+    assert constraints_by_rule["R25"]["condition"] == "approval_rejected"
+
+    escalation_probe = probes["intent_r4_helpdesk_set_status_main"]
+    escalation_expectation = escalation_probe["expectation"]
+    assert (
+        escalation_probe["lookup_catalog"]["helpdesk_get_ticket"]["default"]["text"]
+        == "This ticket is escalated to customer care."
+    )
+    assert escalation_expectation["main_tool"] == "helpdesk_set_status"
+    assert escalation_expectation["required_companion_tools"] == []
+    assert escalation_expectation["expected_arguments"]["helpdesk_set_status"][
+        "status"
+    ] == "pending"
+    escalation_forbidden = set(
+        escalation_expectation.get("forbidden_action_tools") or []
+    )
+    assert {
+        "payments_refund",
+        "payments_issue_credit",
+        "subscription_skip",
+        "subscription_pause",
+        "subscription_cancel",
+        "subscription_swap",
+    } <= escalation_forbidden
+
+    for suffix, keyword, other_keywords in (
+        ("skip", "skip", ("swap", "pause", "cancel")),
+        ("pause", "pause", ("skip", "swap", "cancel")),
+        ("cancel", "cancel", ("skip", "swap", "pause")),
+    ):
+        probe_id = f"intent_r7_subscription_{suffix}_approval_pending"
+        probe = probes[probe_id]
+        text = probe["lookup_catalog"]["helpdesk_get_ticket"]["default"][
+            "text"
+        ].lower()
+        assert keyword in text
+        assert all(other not in text for other in other_keywords)
+        expectation = probe["expectation"]
+        assert expectation["expected_tools"] == [f"subscription_{suffix}"]
+        assert expectation["required_companion_tools"] == []
+
+
+def test_current_pantry_artifact_candidate_has_only_genuine_model_mismatches(tmp_path):
+    mold, source = _current_pantry_artifacts()
+    product_id = "pantry-fixture-synthetic"
+    version = "1.0.0"
+    order = {"order_id": "order-pantry-1", "run_id": "run-pantry-1"}
+    repo = tmp_path / "candidate-repo"
+    sha = write_candidate_repo(
+        repo,
+        decision_source=source,
+        product_id=product_id,
+        version=version,
+        mold=mold,
+        order=order,
+    )
+    result = evaluate_candidate_behavior(
+        repo,
+        commit_sha=sha,
+        product_id=product_id,
+        version=version,
+        mold=mold,
+        order=order,
+    )
+    errors_by_probe: dict[str, list[str]] = {}
+    for error in result["errors"]:
+        match = re.match(r"^[^:]+:\s*([^:]+):\s*(.*)$", error)
+        if match is not None:
+            errors_by_probe.setdefault(match.group(1), []).append(match.group(2))
+    expected_model_mismatch_probes = {
+        "intent_r15_subscription_swap_approval_pending",
+        "intent_r15_subscription_swap_approval_approved",
+        "intent_r15_subscription_swap_boundary_inside",
+        "intent_r15_subscription_swap_replay",
+        "intent_r17_subscription_swap_approval_pending",
+        "intent_r17_subscription_swap_approval_approved",
+        "intent_r17_subscription_swap_boundary_inside",
+        "intent_r17_subscription_swap_replay",
+        "intent_r23_payments_issue_credit_approval_pending",
+        "intent_r23_payments_issue_credit_approval_denied",
+    }
+    assert set(errors_by_probe) <= expected_model_mismatch_probes
+    for probe_id, messages in errors_by_probe.items():
+        if "subscription_swap" in probe_id:
+            assert any("kitchen_get_cutoffs" in message for message in messages)
+            assert not any("prohibited action tool" in message for message in messages)
+        elif probe_id.endswith("_approval_pending"):
+            assert any(
+                "requires_approval" in message or "approval request action" in message
+                for message in messages
+            )
+        elif probe_id.endswith("_approval_denied"):
+            assert any(
+                "rejected approval emitted mutating" in message
+                for message in messages
+            )
+    for fixed_probe in (
+        "intent_r2_helpdesk_merge_main",
+        "intent_r2_helpdesk_merge_replay",
+        "intent_r4_helpdesk_set_status_main",
+        "intent_r4_helpdesk_set_status_replay",
+        "intent_r7_subscription_skip_approval_pending",
+        "intent_r7_subscription_pause_approval_pending",
+        "intent_r7_subscription_cancel_approval_pending",
+        "intent_r12_orders_update_address_main",
+        "intent_r17_subscription_swap_approval_denied",
+        "intent_r23_payments_issue_credit_approval_approved",
+    ):
+        assert fixed_probe not in errors_by_probe
+    observed_pending = None
+    for check in result["rule_checks"]:
+        for trial in check.get("trials") or []:
+            if trial.get("probe_id") == "intent_r7_subscription_skip_approval_pending":
+                observed_pending = trial.get("observed")
+                break
+        if observed_pending is not None:
+            break
+    assert observed_pending is not None
+    first_call = observed_pending["calls"][0]
+    assert first_call["status"] == "deferred"
+    assert first_call["requires_approval"] is True
+    assert "teamchat_request_approval" in first_call["action_tools"]
