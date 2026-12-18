@@ -4132,7 +4132,7 @@ def validate_tool_call(
             for item in expected
         )
 
-    if trusted_cents and plan_value is not None:
+    if trusted_cents and plan_value is not None and (money_tool or amounts or tool_rules_caps or tool_rules_limits):
         if not any(abs(plan_value - float(item)) <= 1e-6 for item in allowed_cents):
             return {
                 "code": "amount_mismatch",
