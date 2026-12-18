@@ -1492,15 +1492,7 @@ def test_current_pantry_artifact_policy_and_probe_regressions():
         if probe["delivery"]["kind"] != "ticket.created":
             continue
         payload = probe["delivery"]["payload"]
-        assert ("subscription_id" in payload) == any(
-            token in probe_id
-            for token in (
-                "subscription_skip",
-                "subscription_pause",
-                "subscription_cancel",
-                "subscription_swap",
-            )
-        )
+        assert "subscription_id" not in payload
         assert "meal" not in payload
         assert "week" not in payload
         assert "until_week" not in payload

@@ -2417,13 +2417,6 @@ def _generate_multi_intent_probes(
             elif ticket_like:
                 payload["ticket_id"] = ticket_id
                 payload["order_id"] = order_id
-                subscription_intent = (
-                    tool_lower.startswith("subscription")
-                    or "_subscription" in tool_lower
-                    or tool_lower.startswith("orders_get_subscription")
-                )
-                if subscription_intent:
-                    payload["subscription_id"] = subscription_id
                 if days_threshold is not None:
                     primary_props = _tool_schema_for(primary_tool, schemas).get(
                         "properties"

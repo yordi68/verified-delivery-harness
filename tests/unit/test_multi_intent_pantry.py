@@ -473,7 +473,7 @@ def evaluate(delivery, facts):
             return base
         base['status'] = 'handled'
         base['summary'] = 'Skipping subscription'
-        base['actions'] = [{{'tool': 'subscription_skip', 'arguments': {{'subscription_id': str(payload.get('subscription_id') or subscription.get('subscription_id') or ''), 'week': str(payload.get('week') or '2026-W52'), 'idempotency_key': 'skip:' + PRODUCT_ID + ':' + str(payload.get('subscription_id') or '')}}}}]
+        base['actions'] = [{{'tool': 'subscription_skip', 'arguments': {{'subscription_id': str(subscription.get('subscription_id') or payload.get('subscription_id') or ''), 'week': str(payload.get('week') or '2026-W52'), 'idempotency_key': 'skip:' + PRODUCT_ID + ':' + str(subscription.get('subscription_id') or '')}}}}]
         return base
     base['status'] = 'handled'
     base['summary'] = 'No matching intent'
