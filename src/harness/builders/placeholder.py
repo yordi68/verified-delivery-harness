@@ -1003,7 +1003,7 @@ class PlaceholderBuilder:
                 )
             raise BuilderError(f"code generation model call failed: {last_error}") from None
 
-        def classify_candidate(parsed: dict[str, Any]) -> tuple[str | None, str, str]:
+        async def classify_candidate(parsed: dict[str, Any]) -> tuple[str | None, str, str]:
             if is_model_output_truncated(
                 finish_reason=parsed.get("finish_reason"),
                 stop_reason=parsed.get("stop_reason"),
@@ -1031,7 +1031,8 @@ class PlaceholderBuilder:
                 if not clinic_domain:
                     from harness.verification.behavior import evaluate_decision_source_behavior
 
-                    behavior = evaluate_decision_source_behavior(
+                    behavior = await asyncio.to_thread(
+                        evaluate_decision_source_behavior,
                         candidate_source,
                         mold=mold_content,
                         product_id=product_id,
@@ -1073,7 +1074,7 @@ class PlaceholderBuilder:
             return input_total, output_total, cost_total, status
 
         parsed = await call_with_fallback(messages)
-        source, first_outcome, first_error = classify_candidate(parsed)
+        source, first_outcome, first_error = await classify_candidate(parsed)
         await store_attempt(parsed, first_outcome, first_error or None)
         if first_outcome == "succeeded" and source is not None:
             outcome = "succeeded"
@@ -1111,7 +1112,7 @@ class PlaceholderBuilder:
             )
             repaired = await call_with_fallback(repair_messages)
             repair_attempts = 1
-            repair_source, repair_outcome, repair_error = classify_candidate(repaired)
+            repair_source, repair_outcome, repair_error = await classify_candidate(repaired)
             await store_attempt(repaired, repair_outcome, repair_error or None)
             if repair_outcome == "succeeded" and repair_source is not None:
                 source = repair_source
