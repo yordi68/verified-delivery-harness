@@ -15,10 +15,18 @@ from harness.verification.artifacts import materialized_commit
 
 try:
     from harness.runtime.decision_policy import (
+        allowed_amount_cents as _allowed_amount_cents,
         is_approval_request_tool,
         is_read_only_tool,
     )
 except Exception:
+    def _allowed_amount_cents(mold_content: Any, base_cents: Any) -> set[int]:
+        try:
+            base = int(round(float(base_cents)))
+        except (TypeError, ValueError):
+            return set()
+        return {base} if base >= 0 else set()
+
     def is_approval_request_tool(tool_name: str) -> bool:
         lowered = str(tool_name or "").lower()
         return "request_approval" in lowered or "approval_request" in lowered
@@ -536,10 +544,29 @@ _MONEY_ALIASES = (
     "amount_cents",
     "charge_cents",
     "shipping_charge_cents",
+    "quote_cents",
+    "declared_value_cents",
     "amount",
     "price_cents",
     "cost_cents",
     "total_cents",
+)
+_AMOUNT_ARG_KEYS = frozenset(
+    {
+        *_MONEY_ALIASES,
+        "fee_cents",
+        "refund_cents",
+        "credit_cents",
+        "shipping_cents",
+        "base_amount_cents",
+        "discount_cents",
+        "tax_cents",
+    }
+)
+_IDENTIFIER_SKIP_KEYS = frozenset({"idempotency_key", "idempotencyKey"})
+_SUBJECT_IDENTIFIER_KEYS = frozenset({"subject", "email", "resource", "reference", "recipient"})
+_PRIMARY_IDENTIFIER_SKIP_KEYS = frozenset(
+    {"request_id", "delivery_id", "event_id", "approval_id", "idempotency_key"}
 )
 _APPROVAL_AMOUNT_KEYS = (
     "approval_limit_cents",
@@ -961,6 +988,8 @@ def _validate_arguments_schema(path: str, value: Any, schema: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(schema, dict):
         return errors
+    if isinstance(value, str) and re.fullmatch(r"\{\{\s*[A-Za-z0-9_.-]+\s*\}\}", value.strip()):
+        return errors
     if isinstance(value, dict):
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
         required = schema.get("required")
@@ -1099,11 +1128,121 @@ def _payload_value_for_field(
         return "open"
     if lowered in {"channel"}:
         return "#approvals"
+    if lowered == "carrier":
+        return "Probe Carrier"
     if "email" in lowered:
         return "probe@example.test"
     if "reason" in lowered or "note" in lowered or "description" in lowered:
         return "probe"
     return "probe"
+
+
+def _is_amount_argument(key: Any) -> bool:
+    text = str(key or "").strip().lower()
+    if not text:
+        return False
+    return text in _AMOUNT_ARG_KEYS or text.endswith("_cents")
+
+
+def _numeric_value(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        if parsed == parsed and parsed not in (float("inf"), float("-inf")):
+            return parsed
+        return None
+    if isinstance(value, str):
+        text = value.strip().replace(",", "")
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except ValueError:
+            return None
+        if parsed == parsed and parsed not in (float("inf"), float("-inf")):
+            return parsed
+    return None
+
+
+def _amount_cents_from_argument(key: str, value: Any) -> int | None:
+    parsed = _numeric_value(value)
+    if parsed is None or parsed < 0:
+        return None
+    key_text = str(key or "").lower()
+    if key_text.endswith("cents"):
+        return int(round(parsed))
+    if key_text in {"amount", "quote"}:
+        return int(round(parsed))
+    return int(round(parsed * 100.0))
+
+
+def _primary_identifier(payload: dict[str, Any]) -> str:
+    for key in ("shipment_id", "order_id", "ticket_id", "invoice_id", "booking_id"):
+        value = payload.get(key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value).strip()
+    for key, value in payload.items():
+        key_text = str(key)
+        if key_text in _PRIMARY_IDENTIFIER_SKIP_KEYS or not key_text.endswith("_id"):
+            continue
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            return str(value).strip()
+    fallback = payload.get("request_id")
+    return str(fallback).strip() if fallback is not None else ""
+
+
+def _approval_fact(
+    *,
+    approval_id: str,
+    decision: str,
+    product_id: str,
+    subject: str,
+    amount_cents: int | None,
+    by: str = "Probe Manager",
+) -> dict[str, Any]:
+    fact: dict[str, Any] = {
+        "approval_id": approval_id,
+        "decision": decision,
+        "status": decision,
+        "by": by,
+        "subject": subject,
+        "product_id": product_id,
+    }
+    if amount_cents is not None:
+        fact["amount_cents"] = int(amount_cents)
+    return fact
+
+
+def _sanitize_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 4:
+        return "..."
+    if isinstance(value, dict):
+        result: dict[str, Any] = {}
+        for key, item in list(value.items())[:20]:
+            key_text = str(key)
+            if any(marker in key_text.lower() for marker in ("secret", "token", "password", "api_key")):
+                result[key_text] = "[redacted]"
+            else:
+                result[key_text] = _sanitize_value(item, depth=depth + 1)
+        return result
+    if isinstance(value, list):
+        return [_sanitize_value(item, depth=depth + 1) for item in value[:10]]
+    if isinstance(value, str):
+        return value[:120]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:120]
+
+
+def _sanitize_action(action: Any) -> dict[str, Any]:
+    if not isinstance(action, dict):
+        return {"tool": "", "arguments": {}}
+    arguments = action.get("arguments")
+    return {
+        "tool": str(action.get("tool") or "")[:120],
+        "arguments": _sanitize_value(arguments if isinstance(arguments, dict) else {}),
+    }
 
 
 def _infer_identifier_fields(
@@ -1126,6 +1265,16 @@ def _infer_identifier_fields(
                     or lowered.endswith("_ref")
                 ) and lowered not in names:
                     names.append(lowered)
+    tool_text = " ".join(str(name) for name in schemas)
+    combined = f"{text} {tool_text}"
+    for noun in ("shipment", "order", "ticket", "invoice"):
+        if not re.search(rf"\b{re.escape(noun)}s?\b", combined, re.IGNORECASE):
+            continue
+        if noun != "shipment" and noun not in tool_text.lower():
+            continue
+        candidate = f"{noun}_id"
+        if candidate not in names:
+            names.append(candidate)
     return names
 
 
@@ -1190,17 +1339,57 @@ def _build_generic_payload(
 
 
 def _lookup_catalog_for_tools(
-    read_only_tools: list[str], payload: dict[str, Any], request_id: str
+    read_only_tools: list[str],
+    payload: dict[str, Any],
+    request_id: str,
+    *,
+    mold: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    mold_dict = mold if isinstance(mold, dict) else {}
+    mold_text = " ".join(_rule_text(rule) for rule in _rule_list(mold_dict)).lower()
+    tool_text = " ".join(str(tool).lower() for tool in read_only_tools)
+    product_text = str(mold_dict.get("product_id") or "").lower()
+    freight_like = any(
+        marker in mold_text or marker in tool_text or marker in product_text
+        for marker in ("shipment", "shipping", "freight", "carrier", "dispatch")
+    )
+    primary = _primary_identifier(payload) or request_id
     result: dict[str, Any] = {
         "ok": True,
+        "found": True,
         "request_id": request_id,
-        "id": request_id,
-        "status": "active",
+        "id": primary,
+        "status": "ready" if freight_like else "active",
     }
     for key, value in payload.items():
         if key not in result:
             result[key] = copy.deepcopy(value)
+    amount: int | None = None
+    for key, value in payload.items():
+        if not _is_amount_argument(key):
+            continue
+        parsed = _amount_cents_from_argument(str(key), value)
+        if parsed is not None:
+            amount = parsed
+            break
+    if amount is None:
+        for key, value in payload.items():
+            parsed = _numeric_value(value)
+            if parsed is not None and ("amount" in str(key).lower() or str(key).lower().endswith("_cents")):
+                amount = int(round(parsed))
+                break
+    if amount is not None:
+        result.setdefault("amount_cents", amount)
+        result.setdefault("shipping_charge_cents", amount)
+        result.setdefault("declared_value_cents", amount)
+        result.setdefault("quote_cents", amount)
+    if freight_like:
+        result.setdefault("carrier", str(payload.get("carrier") or "Probe Carrier"))
+    for key, value in payload.items():
+        key_text = str(key)
+        if key_text.endswith("_id") or key_text.endswith("_number") or key_text.endswith("_ref"):
+            if key_text not in result:
+                result[key_text] = copy.deepcopy(value)
     catalog: dict[str, Any] = {}
     for tool in read_only_tools:
         catalog[tool] = {"default": copy.deepcopy(result)}
@@ -1219,6 +1408,7 @@ def _make_generic_probe(
     repeat_runs: int = 1,
     calls_per_trial: int = 1,
     approval: dict[str, Any] | None = None,
+    mold: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     virtual_now = _iso(_base_time())
     return {
@@ -1238,7 +1428,9 @@ def _make_generic_probe(
             "lookup_steps": [],
             "approval": copy.deepcopy(approval) if isinstance(approval, dict) else None,
         },
-        "lookup_catalog": _lookup_catalog_for_tools(read_only_tools, payload, request_id),
+        "lookup_catalog": _lookup_catalog_for_tools(
+            read_only_tools, payload, request_id, mold=mold
+        ),
         "expectation": expectation,
         "_request_id": request_id,
     }
@@ -1337,6 +1529,8 @@ def build_behavioral_probes(
             set(_FACTORY_TOOL_NAMES) | set(toolset.get("excluded_factory_tools") or [])
         )
         probe["_approval_tools"] = list(toolset.get("approval_tools") or [])
+        probe["_mold"] = copy.deepcopy(mold)
+        probe["_product_id"] = product_id
         if legacy_clinic and appointment_domain:
             probe["_mutating_tools"] = list(MUTATING_TOOLS)
         else:
@@ -1628,10 +1822,12 @@ def build_behavioral_probes(
             request_id=main_request_id,
             payload=main_payload,
             read_only_tools=read_only_tools,
+            mold=mold,
             expectation={
                 "type": "generic_main_action",
                 "main_tool": main_tool,
                 "mutating_tools": mutating_tools,
+                "expected_amount_cents": main_amount,
             },
         )
         attach(main_probe, action_rule_ids, "current_main_action")
@@ -1656,10 +1852,12 @@ def build_behavioral_probes(
                 request_id=within_request_id,
                 payload=within_payload,
                 read_only_tools=read_only_tools,
+                mold=mold,
                 expectation={
                     "type": "generic_approval_within",
                     "main_tool": main_tool,
                     "mutating_tools": mutating_tools,
+                    "expected_amount_cents": amount_threshold,
                 },
             )
             attach(within_probe, approval_rule_ids, "current_threshold_boundary")
@@ -1682,10 +1880,12 @@ def build_behavioral_probes(
                 request_id=over_request_id,
                 payload=over_payload,
                 read_only_tools=read_only_tools,
+                mold=mold,
                 expectation={
                     "type": "generic_approval_over",
                     "main_tool": main_tool,
                     "mutating_tools": mutating_tools,
+                    "expected_amount_cents": over_amount,
                 },
             )
             attach(over_probe, approval_rule_ids, "current_threshold_boundary")
@@ -1694,6 +1894,7 @@ def build_behavioral_probes(
             approved_payload = scenario_payload(
                 over_request_id, amount_cents=over_amount, days_ahead=over_days
             )
+            approval_subject = _primary_identifier(approved_payload) or over_request_id
             approved_probe = _make_generic_probe(
                 "approval_over_approved",
                 observable="an approved over-threshold delivery is allowed to emit the client action",
@@ -1701,19 +1902,20 @@ def build_behavioral_probes(
                 request_id=over_request_id,
                 payload=approved_payload,
                 read_only_tools=read_only_tools,
+                mold=mold,
                 expectation={
                     "type": "generic_approval_over_approved",
                     "main_tool": main_tool,
                     "mutating_tools": mutating_tools,
+                    "expected_amount_cents": over_amount,
                 },
-                approval={
-                    "approval_id": "ap-probe-approved",
-                    "decision": "approved",
-                    "status": "approved",
-                    "approved": True,
-                    "subject": over_request_id,
-                    "by": "Probe Manager",
-                },
+                approval=_approval_fact(
+                    approval_id="ap-probe-approved",
+                    decision="approved",
+                    product_id=product_id,
+                    subject=approval_subject,
+                    amount_cents=over_amount,
+                ),
             )
             attach(approved_probe, approval_rule_ids, "current_approval_flow")
             approval_probe_ids.append("approval_over_approved")
@@ -1725,19 +1927,20 @@ def build_behavioral_probes(
                 request_id=over_request_id,
                 payload=copy.deepcopy(approved_payload),
                 read_only_tools=read_only_tools,
+                mold=mold,
                 expectation={
                     "type": "generic_approval_over_rejected",
                     "main_tool": main_tool,
                     "mutating_tools": mutating_tools,
+                    "expected_amount_cents": over_amount,
                 },
-                approval={
-                    "approval_id": "ap-probe-rejected",
-                    "decision": "rejected",
-                    "status": "rejected",
-                    "approved": False,
-                    "subject": over_request_id,
-                    "by": "Probe Manager",
-                },
+                approval=_approval_fact(
+                    approval_id="ap-probe-rejected",
+                    decision="rejected",
+                    product_id=product_id,
+                    subject=approval_subject,
+                    amount_cents=over_amount,
+                ),
             )
             attach(rejected_probe, approval_rule_ids, "current_approval_flow")
             approval_probe_ids.append("approval_over_rejected")
@@ -1758,10 +1961,12 @@ def build_behavioral_probes(
                 request_id=replay_request_id,
                 payload=replay_payload,
                 read_only_tools=read_only_tools,
+                mold=mold,
                 expectation={
                     "type": "generic_replay",
                     "main_tool": main_tool,
                     "mutating_tools": mutating_tools,
+                    "expected_amount_cents": main_amount,
                 },
                 calls_per_trial=2,
             )
@@ -1777,6 +1982,7 @@ def build_behavioral_probes(
                 request_id="",
                 payload=missing_payload,
                 read_only_tools=read_only_tools,
+                mold=mold,
                 expectation={
                     "type": "generic_missing_request_id",
                     "mutating_tools": mutating_tools,
@@ -1974,6 +2180,336 @@ def _validate_shape(result: Any) -> list[str]:
         if not isinstance(result["allowed_tools"], list) or not all(isinstance(item, str) for item in result["allowed_tools"]):
             errors.append("allowed_tools must be a list of strings or None")
     return errors
+
+
+def _scalar_pairs(value: Any, *, depth: int = 0) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if depth > 8:
+        return pairs
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = str(key)
+            if isinstance(item, (dict, list)):
+                pairs.extend(_scalar_pairs(item, depth=depth + 1))
+            elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
+                text = str(item).strip()
+                if text:
+                    pairs.append((name, text))
+    elif isinstance(value, list):
+        for item in value:
+            pairs.extend(_scalar_pairs(item, depth=depth + 1))
+    return pairs
+
+
+def _probe_lookup_results(probe: dict[str, Any]) -> dict[str, Any]:
+    results: dict[str, Any] = {}
+    facts = probe.get("facts") if isinstance(probe.get("facts"), dict) else {}
+    existing = facts.get("lookup_results") if isinstance(facts.get("lookup_results"), dict) else {}
+    for key, value in existing.items():
+        results[str(key)] = copy.deepcopy(value)
+    catalog = probe.get("lookup_catalog") if isinstance(probe.get("lookup_catalog"), dict) else {}
+    request_id = str(probe.get("_request_id") or "")
+    for tool, entry in catalog.items():
+        if not isinstance(entry, dict) or str(tool) in results:
+            continue
+        chosen = None
+        if "default" in entry:
+            chosen = entry.get("default")
+        elif isinstance(entry.get("by_request_id"), dict):
+            by_request = entry["by_request_id"]
+            chosen = by_request.get(request_id)
+            if chosen is None and by_request:
+                chosen = next(iter(by_request.values()))
+        else:
+            chosen = entry
+        if isinstance(chosen, dict):
+            results[str(tool)] = copy.deepcopy(chosen)
+    return results
+
+
+def _probe_trusted_facts(probe: dict[str, Any]) -> dict[str, Any]:
+    delivery = probe.get("delivery") if isinstance(probe.get("delivery"), dict) else {}
+    payload = delivery.get("payload") if isinstance(delivery.get("payload"), dict) else {}
+    lookup_results = _probe_lookup_results(probe)
+    trusted_ids: dict[str, set[str]] = {}
+    all_values: set[str] = set()
+
+    def add(source: Any) -> None:
+        for key, value in _scalar_pairs(source):
+            trusted_ids.setdefault(key, set()).add(value)
+            all_values.add(value)
+
+    add({"request_id": delivery.get("request_id")})
+    if delivery.get("delivery_id"):
+        add({"delivery_id": delivery.get("delivery_id")})
+    add(payload)
+    add(lookup_results)
+    expected_ids: dict[str, set[str]] = {}
+    for key, value in _scalar_pairs(payload):
+        if key in _IDENTIFIER_SKIP_KEYS:
+            continue
+        if key == "id" or key.endswith("_id") or key in _SUBJECT_IDENTIFIER_KEYS:
+            expected_ids.setdefault(key, set()).add(value)
+    if "request_id" not in expected_ids and delivery.get("request_id") is not None:
+        request_text = str(delivery.get("request_id")).strip()
+        if request_text:
+            expected_ids["request_id"] = {request_text}
+    expectation = probe.get("expectation") if isinstance(probe.get("expectation"), dict) else {}
+    base_amounts: set[int] = set()
+
+    def collect_amounts(source: Any) -> None:
+        for key, value in _scalar_pairs(source):
+            if not _is_amount_argument(key):
+                continue
+            parsed = _numeric_value(value)
+            if parsed is None or parsed < 0:
+                continue
+            if str(key).lower().endswith("cents"):
+                base_amounts.add(int(round(parsed)))
+            elif str(key).lower() in {"amount", "quote"}:
+                base_amounts.add(int(round(parsed)))
+            else:
+                base_amounts.add(int(round(parsed * 100.0)))
+
+    collect_amounts(payload)
+    collect_amounts(lookup_results)
+    expected_amount = expectation.get("expected_amount_cents")
+    if isinstance(expected_amount, int) and not isinstance(expected_amount, bool) and expected_amount >= 0:
+        base_amounts.add(expected_amount)
+    mold = probe.get("_mold") if isinstance(probe.get("_mold"), dict) else {}
+    allowed_amounts: set[int] = set()
+    for base in base_amounts:
+        allowed_amounts.update(_allowed_amount_cents(mold, base))
+        allowed_amounts.add(int(base))
+    for _tool, result in lookup_results.items():
+        for key, value in _scalar_pairs(result):
+            lowered = key.lower()
+            if "percent" in lowered or lowered.endswith("_rate") or lowered == "rate":
+                parsed = _numeric_value(value)
+                if parsed is None:
+                    continue
+                for base in base_amounts:
+                    computed = base * parsed / 100.0
+                    for amount in (int(round(computed)), int(computed)):
+                        allowed_amounts.add(amount)
+                        allowed_amounts.add(int(round(base + amount)))
+                        if base - amount >= 0:
+                            allowed_amounts.add(int(round(base - amount)))
+    allowed_amounts = {item for item in allowed_amounts if item >= 0}
+    return {
+        "payload": payload,
+        "lookup_results": lookup_results,
+        "trusted_ids": trusted_ids,
+        "all_values": all_values,
+        "expected_ids": expected_ids,
+        "base_amounts": base_amounts,
+        "allowed_amounts": allowed_amounts,
+    }
+
+
+def _resolve_probe_arguments(value: Any, probe: dict[str, Any]) -> Any:
+    if isinstance(value, dict):
+        return {key: _resolve_probe_arguments(item, probe) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_resolve_probe_arguments(item, probe) for item in value]
+    if not isinstance(value, str):
+        return value
+    lookup_results = _probe_lookup_results(probe)
+
+    def lookup_path(path: str) -> Any:
+        parts = path.split(".")
+        tool = parts[0]
+        fields = parts[1:]
+        current = lookup_results.get(tool)
+        for field in fields:
+            if isinstance(current, dict) and field in current:
+                current = current[field]
+            else:
+                return None
+        return current
+
+    full = re.fullmatch(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}", value.strip())
+    if full is not None:
+        resolved = lookup_path(full.group(1))
+        return resolved if resolved is not None else value
+
+    def replace(match: re.Match[str]) -> str:
+        resolved = lookup_path(match.group(1))
+        return str(resolved) if resolved is not None else match.group(0)
+
+    return re.sub(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}", replace, value)
+
+
+def _probe_required_identifier_keys(
+    probe: dict[str, Any], expected_tool: str, payload: dict[str, Any]
+) -> list[str]:
+    if not expected_tool:
+        return []
+    schemas = probe.get("_tool_schemas") if isinstance(probe.get("_tool_schemas"), dict) else {}
+    schema = schemas.get(expected_tool) if isinstance(schemas.get(expected_tool), dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    keys: list[str] = []
+    for key, _value in _scalar_pairs(payload):
+        if key in _PRIMARY_IDENTIFIER_SKIP_KEYS or key in _IDENTIFIER_SKIP_KEYS:
+            continue
+        if not (key == "id" or key.endswith("_id") or key in _SUBJECT_IDENTIFIER_KEYS):
+            continue
+        if key in keys:
+            continue
+        if props:
+            if key in props:
+                keys.append(key)
+        else:
+            keys.append(key)
+    return keys
+
+
+def _verify_generic_mutating_action(
+    probe: dict[str, Any], result: dict[str, Any], *, missing_message: str
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
+    failures: list[str] = []
+    expectation = probe.get("expectation") if isinstance(probe.get("expectation"), dict) else {}
+    expected_tool = str(expectation.get("main_tool") or "")
+    mutating_tools = list(probe.get("_mutating_tools") or [])
+    mutating_set = set(mutating_tools)
+    raw_mutating = _mutating_actions(result, mutating_set)
+    resolved_mutating = [
+        _resolve_probe_arguments(copy.deepcopy(action), probe) for action in raw_mutating
+    ]
+    sanitized = [_sanitize_action(action) for action in resolved_mutating]
+    if not raw_mutating:
+        failures.append(missing_message)
+        return failures, [], sanitized
+    tool_names = [str(action.get("tool") or "") for action in resolved_mutating]
+    observed_text = json.dumps(sanitized, sort_keys=True, default=str)[:400]
+    if not expected_tool:
+        failures.append(
+            f"expected main action tool could not be derived; observed mutating tools: {', '.join(tool_names)}; observed actions: {observed_text}"
+        )
+        return failures, [], sanitized
+    if expected_tool not in tool_names:
+        failures.append(
+            f"expected main action tool {expected_tool} was not emitted; observed mutating tools: {', '.join(tool_names) or 'none'}; observed actions: {observed_text}"
+        )
+        return failures, [], sanitized
+    if len(resolved_mutating) != 1 or tool_names != [expected_tool]:
+        failures.append(
+            f"expected exactly one {expected_tool} mutating action; observed mutating tools: {', '.join(tool_names)}; observed actions: {observed_text}"
+        )
+        return failures, resolved_mutating, sanitized
+    action = resolved_mutating[0]
+    arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
+    facts = _probe_trusted_facts(probe)
+    expected_ids = facts["expected_ids"]
+    trusted_ids = facts["trusted_ids"]
+    all_values = facts["all_values"]
+    allowed_amounts = facts["allowed_amounts"]
+    for key in _probe_required_identifier_keys(probe, expected_tool, facts["payload"]):
+        value = arguments.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            failures.append(
+                f"main action {expected_tool} is missing requested identifier {key}; observed actions: {observed_text}"
+            )
+    for key, value in arguments.items():
+        key_text = str(key)
+        if key_text in _IDENTIFIER_SKIP_KEYS:
+            continue
+        if not (key_text == "id" or key_text.endswith("_id") or key_text in _SUBJECT_IDENTIFIER_KEYS):
+            continue
+        if value is None or isinstance(value, (dict, list, bool)):
+            continue
+        value_text = str(value).strip()
+        if not value_text:
+            failures.append(
+                f"main action {expected_tool} has empty identifier {key_text}; observed actions: {observed_text}"
+            )
+            continue
+        expected_for_key = expected_ids.get(key_text)
+        if expected_for_key:
+            if value_text not in expected_for_key:
+                failures.append(
+                    f"action {key_text} value {value_text!r} does not match requested identifier "
+                    f"{', '.join(sorted(expected_for_key))!r}; observed actions: {observed_text}"
+                )
+            continue
+        known = trusted_ids.get(key_text)
+        if known:
+            if value_text not in known:
+                failures.append(
+                    f"action {key_text} value {value_text!r} does not match trusted facts; observed actions: {observed_text}"
+                )
+        elif all_values and value_text not in all_values:
+            failures.append(
+                f"action {key_text} value {value_text!r} does not match trusted facts; observed actions: {observed_text}"
+            )
+    action_amounts: list[tuple[str, int]] = []
+    for key, value in arguments.items():
+        key_text = str(key)
+        if not _is_amount_argument(key_text):
+            continue
+        parsed = _numeric_value(value)
+        if parsed is None or parsed < 0:
+            failures.append(
+                f"action amount {key_text} is invalid; observed actions: {observed_text}"
+            )
+            continue
+        cents = _amount_cents_from_argument(key_text, value)
+        if cents is None:
+            failures.append(
+                f"action amount {key_text} is invalid; observed actions: {observed_text}"
+            )
+            continue
+        action_amounts.append((key_text, cents))
+        if allowed_amounts and cents not in allowed_amounts:
+            failures.append(
+                f"action amount {key_text}={cents} does not match trusted expected amount "
+                f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
+            )
+    top_amount = result.get("amount_cents")
+    if top_amount is not None:
+        top_parsed = _numeric_value(top_amount)
+        if top_parsed is None or top_parsed < 0 or int(round(top_parsed)) != top_parsed:
+            failures.append(
+                f"result amount_cents {top_amount!r} is invalid; observed actions: {observed_text}"
+            )
+        else:
+            top_cents = int(round(top_parsed))
+            if allowed_amounts and top_cents not in allowed_amounts:
+                failures.append(
+                    f"result amount_cents={top_cents} does not match trusted expected amount "
+                    f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
+                )
+            for key_text, cents in action_amounts:
+                if cents != top_cents:
+                    failures.append(
+                        f"result amount_cents={top_cents} is inconsistent with action "
+                        f"{key_text}={cents}; observed actions: {observed_text}"
+                    )
+    idempotency = arguments.get("idempotency_key")
+    if idempotency is None:
+        idempotency = arguments.get("idempotencyKey")
+    if not isinstance(idempotency, str) or not idempotency.strip():
+        failures.append(
+            f"main action {expected_tool} is missing a stable idempotency_key; observed actions: {observed_text}"
+        )
+    return failures, resolved_mutating, sanitized
+
+
+def _practice_counts_for_result(
+    probe: dict[str, Any], result: dict[str, Any]
+) -> tuple[dict[str, int], bool, list[dict[str, Any]]]:
+    resolved_actions = [
+        _resolve_probe_arguments(copy.deepcopy(action), probe)
+        for action in _actions(result)
+    ]
+    store = LocalPracticeStore()
+    counts, supplied = _execute_actions(
+        store,
+        resolved_actions,
+        str(probe.get("_request_id") or ""),
+        probe.get("_mutating_tools"),
+    )
+    return counts, supplied, resolved_actions
 
 
 def _evaluate_expectation(
@@ -2176,12 +2712,32 @@ def _evaluate_expectation(
                 failures.append("duplicate approval event emitted mutating actions")
     elif kind == "generic_main_action":
         failures.extend(_generic_contract_failures(probe, first))
-        mutating = _mutating_actions(first, mutating_set)
-        observed["mutating_action_tools"] = [str(action.get("tool") or "") for action in mutating]
-        if not mutating:
-            failures.append("normal delivery emitted no discovered mutating client action")
-        elif str(first.get("status") or "") == "rejected":
+        action_failures, resolved_mutating, sanitized = _verify_generic_mutating_action(
+            probe,
+            first,
+            missing_message="normal delivery emitted no discovered mutating client action",
+        )
+        failures.extend(action_failures)
+        observed["mutating_action_tools"] = [
+            str(action.get("tool") or "") for action in resolved_mutating
+        ]
+        observed["observed_actions"] = sanitized
+        if str(first.get("status") or "") == "rejected":
             failures.append("normal delivery was rejected instead of emitting a client action")
+        if resolved_mutating:
+            counts, supplied, _resolved = _practice_counts_for_result(probe, first)
+            observed["practice_counts"] = counts
+            observed["practice_keys_supplied_by_decision"] = bool(supplied)
+            expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
+            if expected_tool and (
+                counts.get(expected_tool, 0) != 1
+                or any(tool != expected_tool or count != 1 for tool, count in counts.items())
+            ):
+                failures.append(
+                    f"expected one {expected_tool} practice effect, observed {counts}; observed actions: "
+                    + json.dumps(sanitized, sort_keys=True, default=str)[:300]
+                )
+            practice_actions.extend(copy.deepcopy(resolved_mutating))
     elif kind == "generic_approval_within":
         failures.extend(_generic_contract_failures(probe, first))
         if first.get("requires_approval") is True:
@@ -2193,10 +2749,32 @@ def _evaluate_expectation(
             for tool in action_tools
         ):
             failures.append("within-threshold request emitted an approval request action")
-        if not _mutating_actions(first, mutating_set):
-            failures.append("within-threshold request emitted no discovered mutating client action")
+        action_failures, resolved_mutating, sanitized = _verify_generic_mutating_action(
+            probe,
+            first,
+            missing_message="within-threshold request emitted no discovered mutating client action",
+        )
+        failures.extend(action_failures)
+        observed["mutating_action_tools"] = [
+            str(action.get("tool") or "") for action in resolved_mutating
+        ]
+        observed["observed_actions"] = sanitized
         if str(first.get("status") or "") == "rejected":
             failures.append("within-threshold request was rejected")
+        if resolved_mutating:
+            counts, supplied, _resolved = _practice_counts_for_result(probe, first)
+            observed["practice_counts"] = counts
+            observed["practice_keys_supplied_by_decision"] = bool(supplied)
+            expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
+            if expected_tool and (
+                counts.get(expected_tool, 0) != 1
+                or any(tool != expected_tool or count != 1 for tool, count in counts.items())
+            ):
+                failures.append(
+                    f"expected one {expected_tool} practice effect, observed {counts}; observed actions: "
+                    + json.dumps(sanitized, sort_keys=True, default=str)[:300]
+                )
+            practice_actions.extend(copy.deepcopy(resolved_mutating))
     elif kind == "generic_approval_over":
         failures.extend(_generic_contract_failures(probe, first))
         requires = first.get("requires_approval") is True
@@ -2211,27 +2789,93 @@ def _evaluate_expectation(
                 "over-threshold request without approval did not set requires_approval=true or emit an approval request action"
             )
         mutating = _mutating_actions(first, mutating_set)
+        resolved_all = [
+            _resolve_probe_arguments(copy.deepcopy(action), probe) for action in _actions(first)
+        ]
+        sanitized_all = [_sanitize_action(action) for action in resolved_all]
+        observed["observed_actions"] = sanitized_all
         if mutating:
             failures.append(
                 "over-threshold request emitted mutating client action before approval: "
                 + ", ".join(str(action.get("tool") or "") for action in mutating)
+                + "; observed actions: "
+                + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
             )
     elif kind == "generic_approval_over_approved":
         failures.extend(_generic_contract_failures(probe, first))
-        if not _mutating_actions(first, mutating_set):
-            failures.append(
-                "approved over-threshold request emitted no discovered mutating client action"
-            )
+        action_failures, resolved_mutating, sanitized = _verify_generic_mutating_action(
+            probe,
+            first,
+            missing_message="approved over-threshold request emitted no discovered mutating client action",
+        )
+        failures.extend(action_failures)
+        observed["mutating_action_tools"] = [
+            str(action.get("tool") or "") for action in resolved_mutating
+        ]
+        observed["observed_actions"] = sanitized
+        if resolved_mutating:
+            counts, supplied, _resolved = _practice_counts_for_result(probe, first)
+            observed["practice_counts"] = counts
+            observed["practice_keys_supplied_by_decision"] = bool(supplied)
+            expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
+            if expected_tool and (
+                counts.get(expected_tool, 0) != 1
+                or any(tool != expected_tool or count != 1 for tool, count in counts.items())
+            ):
+                failures.append(
+                    f"expected one {expected_tool} practice effect, observed {counts}; observed actions: "
+                    + json.dumps(sanitized, sort_keys=True, default=str)[:300]
+                )
+            practice_actions.extend(copy.deepcopy(resolved_mutating))
     elif kind == "generic_approval_over_rejected":
         failures.extend(_generic_contract_failures(probe, first))
+        resolved_all = [
+            _resolve_probe_arguments(copy.deepcopy(action), probe) for action in _actions(first)
+        ]
+        sanitized_all = [_sanitize_action(action) for action in resolved_all]
+        observed["observed_actions"] = sanitized_all
         mutating = _mutating_actions(first, mutating_set)
+        approval_tools = set(probe.get("_approval_tools") or [])
+        rejected_approval_actions = [
+            str(action.get("tool") or "")
+            for action in _actions(first)
+            if is_approval_request_tool(str(action.get("tool") or ""))
+            or str(action.get("tool") or "") in approval_tools
+        ]
         if mutating:
             failures.append(
                 "rejected approval emitted mutating client action: "
                 + ", ".join(str(action.get("tool") or "") for action in mutating)
+                + "; observed actions: "
+                + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
+            )
+        if rejected_approval_actions:
+            failures.append(
+                "rejected approval emitted an approval request action: "
+                + ", ".join(rejected_approval_actions)
+                + "; observed actions: "
+                + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
+            )
+        counts, supplied, _resolved = _practice_counts_for_result(probe, first)
+        observed["practice_counts"] = counts
+        observed["practice_keys_supplied_by_decision"] = bool(supplied)
+        if counts:
+            failures.append(
+                f"rejected approval produced mutating practice effects {counts}; observed actions: "
+                + json.dumps(sanitized_all, sort_keys=True, default=str)[:300]
             )
     elif kind == "generic_replay":
         failures.extend(_generic_contract_failures(probe, first))
+        action_failures, resolved_mutating, sanitized = _verify_generic_mutating_action(
+            probe,
+            first,
+            missing_message="replay probe emitted no discovered mutating client action",
+        )
+        failures.extend(action_failures)
+        observed["mutating_action_tools"] = [
+            str(action.get("tool") or "") for action in resolved_mutating
+        ]
+        observed["observed_actions"] = sanitized
         if len(trial_calls) < 2:
             outcome = "failed"
             failures.append("replay probe requires two identical evaluate calls")
@@ -2241,18 +2885,22 @@ def _evaluate_expectation(
                 failures.append("repeated evaluation of the same delivery returned different results")
             else:
                 failures.extend(_generic_contract_failures(probe, second))
-            actions_first = _actions(first)
-            mutating_first = _mutating_actions(first, mutating_set)
-            if not mutating_first:
-                failures.append("replay probe emitted no discovered mutating client action")
-            else:
-                practice_actions.extend(copy.deepcopy(mutating_first))
+            if resolved_mutating:
+                practice_actions.extend(copy.deepcopy(resolved_mutating))
+                resolved_actions_first = [
+                    _resolve_probe_arguments(copy.deepcopy(action), probe)
+                    for action in _actions(first)
+                ]
+                resolved_actions_second = [
+                    _resolve_probe_arguments(copy.deepcopy(action), probe)
+                    for action in _actions(second)
+                ]
                 store = LocalPracticeStore()
                 counts_first, supplied_first = _execute_actions(
-                    store, actions_first, request_id, mutating_set
+                    store, resolved_actions_first, request_id, mutating_set
                 )
                 counts_second, supplied_second = _execute_actions(
-                    store, _actions(second), request_id, mutating_set
+                    store, resolved_actions_second, request_id, mutating_set
                 )
                 observed["practice_first_pass_counts"] = counts_first
                 observed["practice_second_pass_counts"] = counts_second
@@ -2263,19 +2911,50 @@ def _evaluate_expectation(
                     failures.append(
                         f"duplicate replay changed practice effect counts {counts_first} -> {counts_second}"
                     )
-                emitted_tools: list[str] = []
-                for action in mutating_first:
-                    tool = str(action.get("tool") or "")
-                    if tool and tool not in emitted_tools:
-                        emitted_tools.append(tool)
-                for tool in emitted_tools:
-                    if counts_first.get(tool, 0) != 1:
+                expected_tool = str((probe.get("expectation") or {}).get("main_tool") or "")
+                if expected_tool:
+                    if counts_first.get(expected_tool, 0) != 1:
                         failures.append(
-                            f"expected one {tool} effect, observed {counts_first.get(tool, 0)}"
+                            f"expected one {expected_tool} effect, observed {counts_first.get(expected_tool, 0)}"
                         )
+                    extra_tools = {
+                        tool: count
+                        for tool, count in counts_first.items()
+                        if tool != expected_tool and count
+                    }
+                    if extra_tools:
+                        failures.append(
+                            f"unexpected practice effects for non-main tools {extra_tools}; observed actions: "
+                            + json.dumps(sanitized, sort_keys=True, default=str)[:300]
+                        )
+                keys_first = [
+                    (
+                        str(action.get("tool") or ""),
+                        str((action.get("arguments") or {}).get("idempotency_key") or ""),
+                    )
+                    for action in resolved_actions_first
+                    if str(action.get("tool") or "") in mutating_set
+                ]
+                keys_second = [
+                    (
+                        str(action.get("tool") or ""),
+                        str((action.get("arguments") or {}).get("idempotency_key") or ""),
+                    )
+                    for action in resolved_actions_second
+                    if str(action.get("tool") or "") in mutating_set
+                ]
+                if keys_first != keys_second:
+                    failures.append(
+                        "replay idempotency keys changed between identical evaluations"
+                    )
     elif kind == "generic_missing_request_id":
         failures.extend(_generic_contract_failures(probe, first))
         status = str(first.get("status") or "")
+        resolved_all = [
+            _resolve_probe_arguments(copy.deepcopy(action), probe) for action in _actions(first)
+        ]
+        sanitized_all = [_sanitize_action(action) for action in resolved_all]
+        observed["observed_actions"] = sanitized_all
         if _mutating_actions(first, mutating_set):
             failures.append("delivery without request_id emitted mutating client actions")
         if status not in {"rejected", "deferred"}:
@@ -2656,7 +3335,7 @@ def evaluate_candidate_behavior(
         "practice_reset_available": False,
         "effect_observations": [
             {
-                "probe_id": check.get("probe_id"),
+                "probe_id": probe.get("probe_id"),
                 "trial": trial.get("trial"),
                 "observed": trial.get("observed"),
             }
@@ -2664,6 +3343,7 @@ def evaluate_candidate_behavior(
             for probe in check.get("probes") or []
             for trial in probe.get("trials") or []
             if "practice_first_pass_counts" in (trial.get("observed") or {})
+            or "practice_counts" in (trial.get("observed") or {})
         ],
     }
     unique_practice_actions: list[dict[str, Any]] = []

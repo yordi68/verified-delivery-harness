@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.runtime.generic_handler import GenericRuntime
+from harness.runtime.decision_policy import build_policy, validate_tool_call
 from harness.runtime.model_gateway import GatewayError
 from harness.storage.database import SCHEMA
 from tests.unit.test_generic_handler import FakeGateway, FakeWorld, make_factory, query
@@ -1050,3 +1051,216 @@ def evaluate(delivery, facts):
     assert result == {"status": "handled", "summary": "Deterministic answer without gateway."}
     assert world.calls == []
     assert query(db, "SELECT * FROM model_calls") == []
+
+
+def test_validate_tool_call_blocks_wrong_amount_for_non_money_action_and_self_asserted_plan():
+    mold = {
+        "product_id": "freight",
+        "rules": [
+            {
+                "id": "R1",
+                "category": "approvals",
+                "statement": "Shipping charges above $50 require manager approval.",
+            }
+        ],
+    }
+    delivery = {
+        "request_id": "req-1",
+        "kind": "freight.dispatch_requested",
+        "virtual_now": "2026-12-17T10:00:00Z",
+        "payload": {"shipment_id": "s-1", "amount_cents": 1200},
+    }
+    plan = {
+        "summary": "Dispatch",
+        "requires_approval": False,
+        "amount_cents": 1200,
+        "actions": [
+            {
+                "tool": "freight_dispatch",
+                "arguments": {
+                    "shipment_id": "s-1",
+                    "amount_cents": 1200,
+                    "idempotency_key": "dispatch:freight:req-1",
+                },
+            }
+        ],
+    }
+    policy = build_policy(mold_content=mold, plan=plan, delivery=delivery)
+    assert validate_tool_call(
+        policy,
+        "freight_dispatch",
+        {"shipment_id": "s-1", "amount_cents": 1200, "idempotency_key": "k"},
+    ) is None
+    assert validate_tool_call(
+        policy,
+        "freight_dispatch",
+        {"shipment_id": "s-1", "quote_cents": 1200, "idempotency_key": "k"},
+    ) is None
+    wrong = validate_tool_call(
+        policy,
+        "freight_dispatch",
+        {"shipment_id": "s-1", "amount_cents": 1201, "idempotency_key": "k"},
+    )
+    assert wrong is not None
+    assert wrong["code"] == "amount_mismatch"
+    wrong_quote = validate_tool_call(
+        policy,
+        "freight_dispatch",
+        {"shipment_id": "s-1", "quote_cents": 1201, "idempotency_key": "k"},
+    )
+    assert wrong_quote is not None
+    assert wrong_quote["code"] == "amount_mismatch"
+
+    self_asserted_plan = dict(plan)
+    self_asserted_plan["amount_cents"] = 1201
+    self_asserted_policy = build_policy(
+        mold_content=mold, plan=self_asserted_plan, delivery=delivery
+    )
+    rejected = validate_tool_call(
+        self_asserted_policy,
+        "freight_dispatch",
+        {"shipment_id": "s-1", "amount_cents": 1201, "idempotency_key": "k"},
+    )
+    assert rejected is not None
+    assert rejected["code"] == "amount_mismatch"
+
+    no_payload_amount = {
+        "request_id": "req-2",
+        "kind": "freight.dispatch_requested",
+        "virtual_now": "2026-12-17T10:00:00Z",
+        "payload": {"shipment_id": "s-2"},
+    }
+    plan_only_policy = build_policy(
+        mold_content=mold,
+        plan={**plan, "amount_cents": 5000},
+        delivery=no_payload_amount,
+    )
+    plan_only_wrong = validate_tool_call(
+        plan_only_policy,
+        "freight_dispatch",
+        {"shipment_id": "s-2", "amount_cents": 5001, "idempotency_key": "k"},
+    )
+    assert plan_only_wrong is not None
+    assert plan_only_wrong["code"] == "amount_mismatch"
+    assert validate_tool_call(
+        plan_only_policy,
+        "freight_dispatch",
+        {"shipment_id": "s-2", "amount_cents": 5000, "idempotency_key": "k"},
+    ) is None
+
+
+def test_validate_tool_call_allows_rule_derived_fee_and_discount_amounts():
+    percent_mold = {
+        "product_id": "ledger",
+        "rules": [
+            {
+                "id": "R1",
+                "category": "financial_rules",
+                "statement": "Charge a 10% processing fee on each order.",
+                "structured_facts": {"percentages": [10]},
+            }
+        ],
+    }
+    delivery = {
+        "request_id": "req-fee",
+        "kind": "order.processed",
+        "virtual_now": "2026-12-17T10:00:00Z",
+        "payload": {"order_id": "o-1", "amount_cents": 10000},
+    }
+    plan = {
+        "summary": "Process order with fee",
+        "requires_approval": False,
+        "amount_cents": 1000,
+        "actions": [
+            {
+                "tool": "ledger_process",
+                "arguments": {
+                    "order_id": "o-1",
+                    "amount_cents": 1000,
+                    "idempotency_key": "process:ledger:req-fee",
+                },
+            }
+        ],
+    }
+    policy = build_policy(mold_content=percent_mold, plan=plan, delivery=delivery)
+    assert validate_tool_call(
+        policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 1000, "idempotency_key": "k"},
+    ) is None
+    derived_wrong = validate_tool_call(
+        policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 1001, "idempotency_key": "k"},
+    )
+    assert derived_wrong is not None
+    assert derived_wrong["code"] == "amount_mismatch"
+    wrong_plan_policy = build_policy(
+        mold_content=percent_mold,
+        plan={**plan, "amount_cents": 1001},
+        delivery=delivery,
+    )
+    self_asserted = validate_tool_call(
+        wrong_plan_policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 1001, "idempotency_key": "k"},
+    )
+    assert self_asserted is not None
+    assert self_asserted["code"] == "amount_mismatch"
+
+    discount_mold = {
+        "product_id": "ledger",
+        "rules": [
+            {
+                "id": "R1",
+                "category": "financial_rules",
+                "statement": "Apply a 15% discount to each order.",
+                "structured_facts": {"discount_percent": 15},
+            }
+        ],
+    }
+    discount_plan = {**plan, "amount_cents": 8500}
+    discount_policy = build_policy(
+        mold_content=discount_mold, plan=discount_plan, delivery=delivery
+    )
+    assert validate_tool_call(
+        discount_policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 8500, "idempotency_key": "k"},
+    ) is None
+    discount_wrong = validate_tool_call(
+        discount_policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 8501, "idempotency_key": "k"},
+    )
+    assert discount_wrong is not None
+    assert discount_wrong["code"] == "amount_mismatch"
+
+    fixed_mold = {
+        "product_id": "ledger",
+        "rules": [
+            {
+                "id": "R1",
+                "category": "financial_rules",
+                "statement": "Charge a $25 late fee.",
+                "structured_facts": {"fee_cents": 2500},
+            }
+        ],
+    }
+    fixed_policy = build_policy(
+        mold_content=fixed_mold,
+        plan={**plan, "amount_cents": 2500},
+        delivery=delivery,
+    )
+    assert validate_tool_call(
+        fixed_policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 2500, "idempotency_key": "k"},
+    ) is None
+    fixed_wrong = validate_tool_call(
+        fixed_policy,
+        "ledger_process",
+        {"order_id": "o-1", "amount_cents": 2501, "idempotency_key": "k"},
+    )
+    assert fixed_wrong is not None
+    assert fixed_wrong["code"] == "amount_mismatch"
