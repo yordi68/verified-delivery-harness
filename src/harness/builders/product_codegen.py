@@ -2275,6 +2275,38 @@ def _delivery_kind_action_policy(
                         "required_lookups": lookups,
                     }
                 )
+        required_links: list[dict[str, Any]] = []
+        required_companions: set[str] = set()
+        for raw_link in kind_policy.get("required_links") or []:
+            if not isinstance(raw_link, dict):
+                continue
+            link_tools = [
+                str(tool)
+                for tool in (raw_link.get("tools") or [])
+                if isinstance(tool, str) and tool
+            ]
+            if not link_tools:
+                continue
+            link = {
+                "tools": sorted(set(link_tools)),
+                "sequence": [
+                    str(tool)
+                    for tool in (raw_link.get("sequence") or [])
+                    if isinstance(tool, str) and tool
+                ],
+                "rule_ids": [
+                    str(rule_id)
+                    for rule_id in (raw_link.get("rule_ids") or [])
+                    if isinstance(rule_id, str) and rule_id
+                ],
+                "meta_companion": bool(raw_link.get("meta_companion")),
+                "conditional": bool(raw_link.get("conditional")),
+            }
+            required_links.append(link)
+            if link["meta_companion"]:
+                for tool in link_tools:
+                    if tool in allowed_mutating:
+                        required_companions.add(tool)
         policy[str(kind)] = {
             "allowed_mutating_tools": allowed_mutating,
             "allowed_tools": sorted([*allowed_mutating, *read_only]),
@@ -2284,6 +2316,8 @@ def _delivery_kind_action_policy(
                 if isinstance(item, str) and item
             ),
             "required_lookups_by_rule": required_lookups_by_rule,
+            "required_links": required_links,
+            "required_companion_tools": sorted(required_companions),
         }
     return policy
 
@@ -3251,6 +3285,31 @@ def public_contract(
     from harness.runtime.decision_policy import MAX_LOOKUP_ROUNDS, is_read_only_tool
 
     read_only_tools = sorted(name for name in tool_names if is_read_only_tool(name))
+    ticket_search_guidance = (
+        "helpdesk_search"
+        if "helpdesk_search" in tool_names
+        else "the matching read-only ticket search lookup tool"
+    )
+    merge_action_guidance = (
+        "helpdesk_merge"
+        if "helpdesk_merge" in tool_names
+        else "the record merge/link action"
+    )
+    companion_guidance = (
+        "helpdesk_reply and helpdesk_set_status"
+        if {"helpdesk_reply", "helpdesk_set_status"} <= set(tool_names)
+        else "the discovered ticket reply and status companion tools"
+    )
+    companion_sequence_guidance = (
+        "helpdesk_reply then helpdesk_set_status"
+        if {"helpdesk_reply", "helpdesk_set_status"} <= set(tool_names)
+        else "reply then status companion tools"
+    )
+    merge_into_guidance = (
+        "helpdesk_merge into_ticket_id"
+        if "helpdesk_merge" in tool_names
+        else "the merge target argument"
+    )
     action_policy = _delivery_kind_action_policy(
         mold_dict,
         {"tool_schemas": specs, "client_tools": tool_names},
@@ -3343,6 +3402,34 @@ def public_contract(
             "request."
         ),
         "lookup_tools": list(read_only_tools),
+        "record_search_resolution": (
+            "Generic record search resolution: when a discovered rule merges or links a record "
+            "to another existing related record (for example merging a duplicate ticket) and the "
+            "delivery payload or ticket lookup has no other target id, call "
+            + ticket_search_guidance
+            + " from lookup_tools with the trusted order id, customer id, or query. Read the "
+            "returned id list and use another returned record id (never the same record id) as "
+            "the target argument (for example "
+            + merge_into_guidance
+            + " via "
+            + merge_action_guidance
+            + "). Only leave the ticket pending or handled with no action when the search "
+            "returns no other record id. Never guess the target id or reuse the current record id "
+            "as into_ticket_id."
+        ),
+        "companion_action_links": (
+            "delivery_kind_action_policy[kind].required_links lists required companion action "
+            "sequences and required_companion_tools lists their tools. When a concrete handled "
+            "ticket action is allowed and required_companion_tools is non-empty, emit "
+            + companion_guidance
+            + " in sequence order with the main action (for example "
+            + companion_sequence_guidance
+            + ", solved when the work is complete or pending while waiting for approval or the "
+            "customer). Do not require or emit reply/status companions on pending or denied "
+            "approval plans, escalation pending-only plans, or duplicate merge plans; a merged "
+            "duplicate prohibits reply. allowed_companion_tools lists companions that may be "
+            "emitted where permitted."
+        ),
         "action_arguments": (
             "String values may use {{tool.field}} placeholders resolved from prior lookup and action steps; "
             "an argument that is exactly {{tool.field}} keeps the resolved value type."
@@ -3547,6 +3634,18 @@ def build_codegen_messages(
         if isinstance(max_output_tokens, int) and max_output_tokens > 0
         else ""
     )
+    contract_tools = set(contract.get("client_tools") or [])
+    prompt_search_tool = (
+        "helpdesk_search" if "helpdesk_search" in contract_tools else "the matching ticket search lookup tool"
+    )
+    prompt_merge_tool = (
+        "helpdesk_merge" if "helpdesk_merge" in contract_tools else "the record merge/link action"
+    )
+    prompt_companion_tools = (
+        "helpdesk_reply and helpdesk_set_status"
+        if {"helpdesk_reply", "helpdesk_set_status"} <= contract_tools
+        else "the discovered reply and status companion tools"
+    )
     system = (
         "You generate the executable decision module app/decision.py for one Forge product. "
         "Forge codegen task: app.decision. "
@@ -3566,7 +3665,19 @@ def build_codegen_messages(
         "confirmations, notifications, follow-ups, or duplicate actions. "
         "Never emit contradictory or incompatible actions on the same subject (for example dispatch/create/book "
         "together with cancel/delete/void) unless the discovered rules explicitly require that sequence, and "
-        "preserve legitimate companion actions that a rule explicitly requires. lookup may contain only "
+        "preserve legitimate companion actions that a rule explicitly requires. Follow "
+        "evaluate_contract.companion_action_links and delivery_kind_action_policy.required_links / "
+        "required_companion_tools: emit "
+        + prompt_companion_tools
+        + " with concrete handled ticket actions when required (solved when complete, pending while "
+        "waiting), but do not require or emit them for pending/denied approvals, escalation pending-only "
+        "plans, or duplicate merge (a merged duplicate prohibits reply). Follow "
+        "evaluate_contract.record_search_resolution for generic record search resolution: when a duplicate "
+        "rule applies and the payload or ticket has no other ticket id, call "
+        + prompt_search_tool
+        + " with order_id/customer, choose another returned ticket_id as into_ticket_id for "
+        + prompt_merge_tool
+        + ", and only leave the ticket pending when no other ticket exists. lookup may contain only "
         "read-only lookup tools; never place a mutating or action tool in lookup; every mutating or action "
         "tool call belongs in actions. At the start of a handler, use "
         "evaluate_contract.identifier_lookup_tools: for every identifier present in the payload whose mapped "

@@ -1742,6 +1742,7 @@ def _build_intent_lookup_catalog(
     subscription_delivered_at: str,
     cutoff_time: str,
     days_ahead: int | None,
+    order_packed: bool = False,
 ) -> dict[str, Any]:
     catalog: dict[str, Any] = {}
     second_ticket: dict[str, Any] = {
@@ -1820,7 +1821,7 @@ def _build_intent_lookup_catalog(
         "address": "42 Pantry Lane",
         "status": "delivered",
         "state": "delivered",
-        "packed": False,
+        "packed": bool(order_packed),
         "days_ahead": days_ahead,
     }
     subscription_record: dict[str, Any] = {
@@ -1839,6 +1840,7 @@ def _build_intent_lookup_catalog(
         "week": week,
         "next_delivery": subscription_delivered_at,
         "delivered_at": subscription_delivered_at,
+        "packed": bool(order_packed),
     }
     payments_record: dict[str, Any] = {
         "ok": True,
@@ -2059,36 +2061,28 @@ def _is_ticket_meta_rule_action(
     }
     if not tools or any(tool not in companion_kinds for tool in tools):
         return False
-    statement = str(rule_action.get("statement") or "").lower()
+    kinds = {companion_kinds[tool] for tool in tools if tool in companion_kinds}
+    if not {"reply", "status"} <= kinds:
+        return False
+    statement = str(rule_action.get("statement") or "")
+    lower = statement.lower()
+    first_clause = lower.split(";", 1)[0]
     category = str(rule_action.get("category") or "").strip().lower()
     if category in {"escalation", "escalations", "handover"} or re.search(
         r"\b(?:escalat\w*|missing[- ]order|unknown[- ]order|hand(?:over|off)\s+to\b)\b",
-        statement,
+        lower,
     ):
         return False
-    kinds = {companion_kinds[tool] for tool in tools if tool in companion_kinds}
-    if "reply" in kinds:
-        return True
     if re.search(
-        r"\b(?:missing|spoiled|refund|credit|swap|pause|skip|cancel|allergen|packing)\b",
-        statement,
+        r"\b(?:missing|spoiled|refund|credit|swap|pause|skip|cancel|allergen|"
+        r"packing|address|order|subscription|payment|merge|duplicate)\b",
+        first_clause,
     ):
         return False
-    if re.search(r"\b(?:reply|replies|respond|response)\b", statement) and re.search(
-        r"\b(?:status|state)\b", statement
-    ):
-        return True
-    if (
-        re.search(r"\bstatus\b", statement)
-        and re.search(r"\b(?:pending|solved|closed|open)\b", statement)
-        and re.search(
-            r"\b(?:while\s+waiting|when\s+(?:the\s+)?(?:work\s+is\s+)?complete|"
-            r"after\s+(?:the\s+)?(?:reply|handling)|solved\s+after|pending\s+while)\b",
-            statement,
-        )
-    ):
-        return True
-    return False
+    return bool(
+        re.search(r"\b(?:reply|replies|respond|response)\b", lower)
+        and re.search(r"\b(?:status|state)\b", lower)
+    )
 
 
 def _ticket_companion_policy(policy: dict[str, Any]) -> dict[str, Any]:
@@ -2107,16 +2101,37 @@ def _ticket_companion_policy(policy: dict[str, Any]) -> dict[str, Any]:
     meta_action_ids: set[int] = set()
     meta_rule_ids: list[str] = []
     meta_tools: set[str] = set()
+    for link in policy.get("required_links") or []:
+        if not isinstance(link, dict) or not link.get("meta_companion"):
+            continue
+        for raw_rule_id in link.get("rule_ids") or []:
+            rule_id = str(raw_rule_id or "").strip()
+            if rule_id and rule_id not in meta_rule_ids:
+                meta_rule_ids.append(rule_id)
+        for raw_tool in link.get("tools") or []:
+            if isinstance(raw_tool, str) and raw_tool in companion_kinds:
+                meta_tools.add(raw_tool)
     for action in rule_actions:
-        if not _is_ticket_meta_rule_action(action, companion_kinds):
+        tools = [
+            str(item)
+            for item in (action.get("tools") or [])
+            if isinstance(item, str) and item
+        ]
+        rule_id = str(action.get("rule_id") or "").strip()
+        is_meta = bool(
+            tools
+            and all(tool in companion_kinds for tool in tools)
+            and (
+                (rule_id and rule_id in meta_rule_ids)
+                or _is_ticket_meta_rule_action(action, companion_kinds)
+            )
+        )
+        if not is_meta:
             continue
         meta_action_ids.add(id(action))
-        rule_id = str(action.get("rule_id") or "").strip()
         if rule_id and rule_id not in meta_rule_ids:
             meta_rule_ids.append(rule_id)
-        for raw_tool in action.get("tools") or []:
-            if isinstance(raw_tool, str) and raw_tool:
-                meta_tools.add(raw_tool)
+        meta_tools.update(tools)
     return {
         "companion_kinds": companion_kinds,
         "meta_action_ids": meta_action_ids,
@@ -2355,51 +2370,88 @@ def _generate_multi_intent_probes(
                 or re.search(r"\b(?:duplicate|duplicates|second ticket|merge)\b", statement, re.IGNORECASE)
             )
             ticket_text = scenario_statement
+            days_ahead = days_threshold if days_threshold is not None else None
+            tool_lower = primary_tool.lower()
+            kind_lower = str(kind or "").lower()
+            packing_intent = (
+                "packing" in kind_lower
+                or primary_tool == "kitchen_file_packing_report"
+                or "packing_report" in tool_lower
+            )
+            ticket_like = not packing_intent and (
+                "ticket" in kind_lower
+                or "ticket" in tool_lower
+                or "helpdesk" in tool_lower
+                or tool_lower.startswith(("orders", "payments", "subscription"))
+                or "ticket" in scenario_statement.lower()
+                or "order" in scenario_statement.lower()
+                or any(
+                    token in scenario_statement.lower()
+                    for token in ("refund", "credit", "address", "missing", "spoiled")
+                )
+            )
             payload: dict[str, Any] = {"request_id": request_id}
-            combined_schema_text = " ".join(str(name).lower() for name in schemas)
-            rule_text_lower = scenario_statement.lower()
-            if "ticket" in rule_text_lower or "helpdesk" in combined_schema_text or primary_tool.lower().startswith("helpdesk"):
+            if packing_intent:
+                payload["week"] = week
+                payload["summary"] = f"Weekly packing report for {week}"
+            elif ticket_like:
                 payload["ticket_id"] = ticket_id
                 payload["order_id"] = order_id
-            if (
-                "order" in rule_text_lower
-                or "ord-" in order_id
-                and any(token in rule_text_lower for token in ("order", "refund", "credit", "address", "amount", "item", "missing", "spoiled"))
-                or primary_tool.lower().startswith("orders")
-                or primary_tool.lower().startswith("payments")
-            ):
-                payload["order_id"] = order_id
-            if (
-                "subscription" in rule_text_lower
-                or any(token in rule_text_lower for token in ("skip", "pause", "swap", "meal", "allergen"))
-                or primary_tool.lower().startswith("subscription")
-                or "_subscription" in primary_tool.lower()
-            ):
-                payload["subscription_id"] = subscription_id
-                payload["order_id"] = order_id
-            payload["customer"] = customer
-            days_ahead = days_threshold if days_threshold is not None else None
-            for tool in [primary_tool, *tools, *read_only_tools]:
-                schema = _tool_schema_for(tool, schemas)
-                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
-                required = schema.get("required") if isinstance(schema.get("required"), list) else []
-                for prop_name, prop_schema in props.items():
+                subscription_intent = (
+                    tool_lower.startswith("subscription")
+                    or "_subscription" in tool_lower
+                    or tool_lower.startswith("orders_get_subscription")
+                )
+                if subscription_intent:
+                    payload["subscription_id"] = subscription_id
+                if "swap" in tool_lower:
+                    payload["meal"] = "Probe Meal"
+                elif "skip" in tool_lower:
+                    payload["week"] = week
+                elif "pause" in tool_lower:
+                    payload["until_week"] = week
+                if "address" in tool_lower or primary_tool == "orders_update_address":
+                    payload["address"] = "42 Pantry Lane"
+                if days_threshold is not None:
+                    primary_props = _tool_schema_for(primary_tool, schemas).get(
+                        "properties"
+                    )
+                    if isinstance(primary_props, dict):
+                        for prop_name in primary_props:
+                            name = str(prop_name)
+                            lowered = name.lower()
+                            if lowered == "days_ahead" or lowered in _DAYS_FIELDS:
+                                payload[name] = int(days_threshold)
+                            elif lowered in _ISO_DATE_FIELDS or lowered.endswith("_at"):
+                                payload[name] = _iso(
+                                    base_time + timedelta(days=int(days_threshold))
+                                )
+            else:
+                primary_schema = _tool_schema_for(primary_tool, schemas)
+                props = (
+                    primary_schema.get("properties")
+                    if isinstance(primary_schema.get("properties"), dict)
+                    else {}
+                )
+                required = (
+                    primary_schema.get("required")
+                    if isinstance(primary_schema.get("required"), list)
+                    else []
+                )
+                for prop_name in props:
                     name = str(prop_name)
                     lowered = name.lower()
                     if name in payload or lowered in {
                         "idempotency_key",
                         "amount",
                         "amount_cents",
-                        "into_ticket_id",
-                        "original_ticket_id",
-                        "duplicate_of_ticket_id",
                     }:
                         continue
+                    prop_schema = props.get(prop_name)
                     if lowered.endswith("_at") or lowered in _ISO_DATE_FIELDS:
-                        if days_ahead is not None:
-                            payload[name] = _iso(base_time + timedelta(days=days_ahead))
-                        else:
-                            payload[name] = _iso(base_time + timedelta(days=2))
+                        payload[name] = _iso(
+                            base_time + timedelta(days=days_ahead or 2)
+                        )
                     elif "week" in lowered:
                         payload[name] = week
                     elif lowered in {"day", "delivery_day"}:
@@ -2408,16 +2460,6 @@ def _generate_multi_intent_probes(
                         payload[name] = "Probe Meal"
                     elif lowered == "address":
                         payload[name] = "42 Pantry Lane"
-                    elif lowered == "status":
-                        enum = prop_schema.get("enum") if isinstance(prop_schema, dict) else None
-                        payload[name] = enum[-1] if isinstance(enum, list) and enum else "solved"
-                    elif lowered in {"text", "message", "reason", "summary"}:
-                        payload[name] = "Customer request"
-                    elif lowered in {"channel"}:
-                        payload[name] = "#approvals"
-                    elif lowered == "days_ahead" or lowered in _DAYS_FIELDS:
-                        if days_ahead is not None:
-                            payload[name] = days_ahead
                     elif lowered == "query":
                         payload[name] = order_id
                     elif lowered.endswith("_id") or lowered in _SUBJECT_IDENTIFIER_KEYS:
@@ -2432,15 +2474,15 @@ def _generate_multi_intent_probes(
                         elif name in required:
                             prefix = re.sub(r"[_-]?(?:id|number|ref)$", "", lowered) or "item"
                             payload[name] = f"{prefix}-{slug}"
-                    elif not required:
+                    elif name not in required:
                         continue
                     elif isinstance(prop_schema, dict) and prop_schema.get("type") == "integer":
                         payload[name] = 1
                     elif isinstance(prop_schema, dict) and prop_schema.get("type") == "boolean":
                         payload[name] = False
-                    else:
+                    elif isinstance(prop_schema, dict) and prop_schema.get("type") == "string":
                         payload[name] = f"probe-{slug}"
-            payload.setdefault("order_id", order_id)
+
 
             def catalog_for(
                 *,
@@ -2450,6 +2492,7 @@ def _generate_multi_intent_probes(
                 scenario_amount: int | None = base_amount,
                 cutoff_time: str = "18:00",
                 scenario_days: int | None = days_ahead,
+                order_packed: bool = False,
             ) -> dict[str, Any]:
                 return _build_intent_lookup_catalog(
                     read_only_tools=read_only_tools,
@@ -2469,6 +2512,7 @@ def _generate_multi_intent_probes(
                     subscription_delivered_at=subscription_delivered_at,
                     cutoff_time=cutoff_time,
                     days_ahead=scenario_days,
+                    order_packed=order_packed,
                 )
 
             catalog = catalog_for(scenario_amount=base_amount)
@@ -2492,6 +2536,21 @@ def _generate_multi_intent_probes(
                                 required_lookups.append(item)
                             if item not in mandatory_lookups:
                                 mandatory_lookups.append(item)
+            for item in list(required_lookups):
+                if item and item.lower() in statement.lower() and item not in mandatory_lookups:
+                    mandatory_lookups.append(item)
+            is_duplicate_merge = "merge" in primary_tool.lower()
+            if is_duplicate_merge:
+                for tool in read_only_tools:
+                    lowered_tool = str(tool).lower()
+                    if (
+                        any(part in lowered_tool for part in ("search", "find", "lookup"))
+                        and any(part in lowered_tool for part in ("ticket", "helpdesk", "hdesk"))
+                    ):
+                        if tool not in required_lookups:
+                            required_lookups.append(tool)
+                        if tool not in mandatory_lookups:
+                            mandatory_lookups.append(tool)
             forbidden_action_tools = [
                 str(item)
                 for item in (rule_action.get("forbidden_tools") or [])
@@ -2511,19 +2570,22 @@ def _generate_multi_intent_probes(
                 for tool in [*payment_tools, *subscription_tools]:
                     if tool not in forbidden_action_tools:
                         forbidden_action_tools.append(tool)
+            if is_duplicate_merge:
+                for companion_tool, companion_kind in companion_info.get("companion_kinds", {}).items():
+                    if companion_kind == "reply" and companion_tool not in forbidden_action_tools:
+                        forbidden_action_tools.append(companion_tool)
             meta_companions = sorted(
                 tool
                 for tool in meta_tools
-                if tool in allowed_mutating and tool not in tools
+                if tool in allowed_mutating
+                and tool not in tools
+                and tool not in forbidden_action_tools
             )
             allowed_companions: list[str] = []
             required_companions: list[str] = []
-            if meta_companions and not (
-                set(forbidden_action_tools) & set(meta_tools)
-            ):
+            if not escalation and not is_duplicate_merge and meta_companions:
                 allowed_companions = list(meta_companions)
-                if not escalation:
-                    required_companions = list(meta_companions)
+                required_companions = list(meta_companions)
             constraint_rule_ids = [
                 str(item)
                 for item in (rule_action.get("constraint_rule_ids") or [])
@@ -2883,18 +2945,29 @@ def _generate_multi_intent_probes(
                 )
                 or days_threshold is not None
             )
-            if boundary_match is not None and cutoff_semantics and (days_threshold is not None or "cutoff" in statement_lower or "deadline" in statement_lower or "window" in statement_lower):
+            cutoff_constraints = any(
+                isinstance(item, dict)
+                and item.get("kind") == "conditional_prohibition"
+                and item.get("condition") == "cutoff_or_packed"
+                for item in (rule_action.get("constraints") or [])
+            )
+            cutoff_related = bool(
+                days_threshold is not None
+                or cutoff_constraints
+                or any(
+                    token in statement_lower
+                    for token in ("cutoff", "cut-off", "deadline", "window", "packed")
+                )
+            )
+            if boundary_match is not None and cutoff_semantics and cutoff_related:
                 inside_days = max(0, int(days_threshold) - 1) if days_threshold is not None and int(days_threshold) > 1 else 0
                 outside_days = int(days_threshold) + 1 if days_threshold is not None else 2
-                allows_inside = bool(
+                allows_inside = not bool(
                     re.search(
-                        r"\b(?:when\s+allowed|allowed\s+(?:only\s+)?(?:before|until|within)|"
-                        r"permitted\s+(?:only\s+)?(?:before|until|within)|use\s+one\s+\w+\s+call)\b",
+                        r"\b(?:only\s+after|allowed\s+only\s+after|permitted\s+only\s+after)\b",
                         statement,
                         re.IGNORECASE,
                     )
-                ) or not bool(
-                    re.search(r"\b(?:after|more\s+than|less\s+than|outside|missed)\b", statement, re.IGNORECASE)
                 )
                 for label, scenario_days, expect_action in (
                     ("inside", inside_days, allows_inside),
@@ -2915,6 +2988,7 @@ def _generate_multi_intent_probes(
                         subscription_delivered_at=boundary_delivered,
                         scenario_amount=base_amount,
                         scenario_days=scenario_days,
+                        order_packed=(label == "outside"),
                     )
                     boundary_probe = make_probe(
                         f"_boundary_{label}",
@@ -2928,6 +3002,7 @@ def _generate_multi_intent_probes(
                                 expected_main_amount if expected_main_amount is not None else base_amount,
                                 exact=True if money or exact_amount_required else False,
                                 max_amount=main_max_amount,
+                                require_companions=expect_action,
                             ),
                         },
                         approval=_approval_fact(
@@ -5124,6 +5199,20 @@ def _evaluate_expectation(
                     "required lookup "
                     + ", ".join(sorted(required_lookups))
                     + " was not executed before the action"
+                )
+            mandatory_lookups = [
+                str(item)
+                for item in (expectation.get("mandatory_lookups") or [])
+                if isinstance(item, str) and item.strip()
+            ]
+            missing_mandatory = [
+                item for item in mandatory_lookups if item not in trace_tools
+            ]
+            if missing_mandatory:
+                failures.append(
+                    "mandatory lookup(s) "
+                    + ", ".join(sorted(set(missing_mandatory)))
+                    + " were not executed before the action"
                 )
             if resolved_mutating:
                 counts, supplied, _resolved = _practice_counts_for_result(probe, first)
