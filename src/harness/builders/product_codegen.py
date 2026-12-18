@@ -3385,7 +3385,10 @@ def public_contract(
                 else ""
             )
             + " Classify the intent from the fetched record fields (status flags, text, allergens, dates, "
-            "amounts); never assume record fields are echoed in the payload. Also execute every read-only "
+            "amounts); never assume record fields are echoed in the payload. For time-window or packed "
+            "checks read delivery timestamps and packed flags from the actual lookup records and tolerate "
+            "common aliases such as delivery_at, delivered_at, next_delivery, next_delivery_date, "
+            "delivery_date, and packed. Also execute every read-only "
             "lookup listed for the matching rule in "
             "delivery_kind_action_policy[kind].required_lookups_by_rule before emitting its action or approval "
             "request."

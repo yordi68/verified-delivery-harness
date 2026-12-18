@@ -1822,6 +1822,8 @@ def _build_intent_lookup_catalog(
         "status": "delivered",
         "state": "delivered",
         "packed": bool(order_packed),
+        "subscription_id": subscription_id,
+        "account_type": "personal",
         "days_ahead": days_ahead,
     }
     subscription_record: dict[str, Any] = {
@@ -1839,6 +1841,8 @@ def _build_intent_lookup_catalog(
         "meals": ["Probe Meal"],
         "week": week,
         "next_delivery": subscription_delivered_at,
+        "next_delivery_date": subscription_delivered_at[:10],
+        "delivery_at": subscription_delivered_at,
         "delivered_at": subscription_delivered_at,
         "packed": bool(order_packed),
     }
@@ -1864,9 +1868,12 @@ def _build_intent_lookup_catalog(
     days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     cutoffs_record: dict[str, Any] = {
         "ok": True,
-        "timezone": "Europe/London",
-        "time_zone": "Europe/London",
-        "tz": "Europe/London",
+        "timezone": "Europe/Dublin",
+        "time_zone": "Europe/Dublin",
+        "tz": "Europe/Dublin",
+        "cutoff_local_time": cutoff_time,
+        "cutoff_time": cutoff_time,
+        "cutoff_days_before": 2,
         "cutoffs": [
             {
                 "day": day,
