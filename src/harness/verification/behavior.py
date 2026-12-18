@@ -5377,6 +5377,63 @@ def _safe_check_name(rule_id: str, observable: str) -> str:
     return f"behavioral_rule_{safe_rule}_{slug or 'observable'}"
 
 
+def evaluate_decision_source_behavior(
+    source: str,
+    *,
+    mold: dict[str, Any],
+    product_id: str,
+    version: str,
+    order: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    import shutil
+    import tempfile
+
+    from harness.verification.fixtures import write_candidate_repo
+
+    order_payload = dict(order or {})
+    order_payload.setdefault("order_id", "codegen-preflight")
+    order_payload.setdefault("run_id", "codegen-preflight")
+    order_payload.setdefault("product_id", product_id)
+    order_payload.setdefault("kind", "new_product")
+    order_payload.setdefault(
+        "client_name",
+        str(mold.get("client_name") or mold.get("request_text") or product_id),
+    )
+    order_payload.setdefault(
+        "request_text",
+        str(mold.get("request_text") or mold.get("source_request") or ""),
+    )
+    root = Path(tempfile.mkdtemp(prefix="forge-codegen-preflight-"))
+    try:
+        repo = root / "repo"
+        commit_sha = write_candidate_repo(
+            repo,
+            order=order_payload,
+            product_id=product_id,
+            version=version,
+            mold=mold,
+            decision_source=source,
+        )
+        result = evaluate_candidate_behavior(
+            repo,
+            commit_sha=commit_sha,
+            product_id=product_id,
+            version=version,
+            mold=mold,
+            order=order_payload,
+        )
+        return {
+            "passed": bool(result.get("passed")),
+            "errors": [str(item) for item in (result.get("errors") or [])],
+            "failed_rule_ids": list(result.get("failed_rule_ids") or []),
+            "uncovered_rule_ids": list(result.get("uncovered_rule_ids") or []),
+            "covered_rule_count": result.get("covered_rule_count"),
+            "rule_count": result.get("rule_count"),
+        }
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def evaluate_candidate_behavior(
     repo_path: Path,
     *,

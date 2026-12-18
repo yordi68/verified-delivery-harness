@@ -1028,8 +1028,26 @@ class PlaceholderBuilder:
                     mold=mold_content,
                     contract=contract,
                 )
+                if not clinic_domain:
+                    from harness.verification.behavior import evaluate_decision_source_behavior
+
+                    behavior = evaluate_decision_source_behavior(
+                        candidate_source,
+                        mold=mold_content,
+                        product_id=product_id,
+                        version=version,
+                        order=order,
+                    )
+                    if not behavior.get("passed"):
+                        behavior_errors = [
+                            str(item)
+                            for item in (behavior.get("errors") or [])
+                            if str(item).strip()
+                        ]
+                        summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
+                        raise ValueError("behavioral gate failed: " + summary)
             except Exception as exc:
-                return None, "invalid_output", redact_text(str(exc))[:300]
+                return None, "invalid_output", redact_text(str(exc))[:1200]
             return candidate_source, "succeeded", ""
 
         def aggregate() -> tuple[int, int, float | None, str]:
