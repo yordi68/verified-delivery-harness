@@ -48,6 +48,7 @@ from harness.runtime.model_gateway import (
     is_model_output_truncated,
     is_unsupported_build_limit_error,
     resolve_build_max_output_tokens,
+    resolve_build_timeout_seconds,
 )
 from harness.storage.database import Database, utcnow
 
@@ -723,7 +724,10 @@ class PlaceholderBuilder:
                 order_id=order.get("order_id"),
                 stage="build",
                 request_id=request_id,
-                timeout_seconds=120.0,
+                timeout_seconds=resolve_build_timeout_seconds(
+                    environ=os.environ,
+                    config=order.get("model_gateway") if isinstance(order.get("model_gateway"), dict) else None,
+                ),
             )
             if candidate_gateway.configured:
                 gateway = candidate_gateway

@@ -1230,3 +1230,16 @@ def test_truncation_and_unsupported_limit_classification() -> None:
     assert not is_unsupported_build_limit_error(auth_error)
     timeout_error = GatewayError("model gateway transport failed: timed out", code="timeout")
     assert not is_unsupported_build_limit_error(timeout_error)
+
+
+def test_resolve_build_timeout_seconds_defaults_and_overrides():
+    from harness.runtime.model_gateway import (
+        DEFAULT_BUILD_TIMEOUT_SECONDS,
+        resolve_build_timeout_seconds,
+    )
+
+    assert DEFAULT_BUILD_TIMEOUT_SECONDS >= 240.0
+    assert resolve_build_timeout_seconds(environ={}) == DEFAULT_BUILD_TIMEOUT_SECONDS
+    assert resolve_build_timeout_seconds(environ={"SIMHOURS_BUILD_TIMEOUT_SECONDS": "240"}) == 240.0
+    assert resolve_build_timeout_seconds(environ={"SIMHOURS_BUILD_TIMEOUT": "bad"}) == DEFAULT_BUILD_TIMEOUT_SECONDS
+    assert resolve_build_timeout_seconds(environ={}, config={"openai": {"build_timeout": 210}}) == 210.0

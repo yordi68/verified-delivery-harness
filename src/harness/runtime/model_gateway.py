@@ -22,6 +22,15 @@ DEFAULT_MODEL_CALL_MAX_USD = 0.05
 READINESS_MARKER = "FORGE_READY"
 DEFAULT_BUILD_MAX_OUTPUT_TOKENS = 16384
 FALLBACK_BUILD_MAX_OUTPUT_TOKENS = 8192
+DEFAULT_BUILD_TIMEOUT_SECONDS = 300.0
+BUILD_TIMEOUT_ENV_KEYS = (
+    "SIMHOURS_BUILD_TIMEOUT_SECONDS",
+    "SIMHOURS_BUILD_TIMEOUT",
+)
+BUILD_TIMEOUT_CONFIG_KEYS = (
+    "build_timeout_seconds",
+    "build_timeout",
+)
 BUILD_MAX_OUTPUT_TOKENS_ENV_KEYS = (
     "SIMHOURS_BUILD_MAX_OUTPUT_TOKENS",
     "SIMHOURS_BUILD_MAX_TOKENS",
@@ -116,6 +125,43 @@ def resolve_build_max_output_tokens(
         if parsed is not None:
             return parsed
     return DEFAULT_BUILD_MAX_OUTPUT_TOKENS
+
+
+def _positive_timeout_value(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def resolve_build_timeout_seconds(
+    *,
+    environ: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> float:
+    env = os.environ if environ is None else environ
+    configs: list[Mapping[str, Any]] = []
+    if isinstance(config, Mapping):
+        configs.append(config)
+        for nested_key in ("openai", "anthropic", "provider"):
+            nested = config.get(nested_key)
+            if isinstance(nested, Mapping):
+                configs.append(nested)
+    for cfg in configs:
+        for key in BUILD_TIMEOUT_CONFIG_KEYS:
+            parsed = _positive_timeout_value(cfg.get(key))
+            if parsed is not None:
+                return parsed
+    for key in BUILD_TIMEOUT_ENV_KEYS:
+        parsed = _positive_timeout_value(_env_value(env, key))
+        if parsed is not None:
+            return parsed
+    return DEFAULT_BUILD_TIMEOUT_SECONDS
 
 
 def is_unsupported_build_limit_error(exc: BaseException) -> bool:
