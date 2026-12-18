@@ -680,86 +680,116 @@ class PlaceholderBuilder:
             raise BuilderError(
                 "decision module tool contract is invalid: " + redact_text(str(exc))[:500]
             ) from None
-        try:
-            result = await asyncio.to_thread(self._call_gateway, gateway, messages)
-        except Exception as exc:
-            duration_ms = int((time.perf_counter() - started) * 1000)
-            safe_error = redact_text(str(exc))[:500]
-            if not auto_records:
-                await self._record_model_call(
-                    order,
-                    model=getattr(gateway, "model", None),
-                    provider=getattr(gateway, "provider", None),
-                    input_tokens=0,
-                    output_tokens=0,
-                    cost_usd=None,
-                    pricing_status="unknown",
-                    latency_ms=duration_ms,
-                    outcome="failed",
-                    request_id=request_id,
-                )
-            logger.error(
-                "build_codegen_model_failed",
-                extra={
-                    "order_id": order.get("order_id"),
-                    "product_id": product_id,
-                    "error": safe_error[:300],
-                },
-            )
-            raise BuilderError(
-                f"code generation model call failed: {safe_error}"
-            ) from None
-        duration_ms = int((time.perf_counter() - started) * 1000)
-        pricing_status: str | None = None
-        if isinstance(result, dict):
-            text = str(result.get("text") or "")
-            model = result.get("model")
-            provider = result.get("provider")
-            input_tokens = int(result.get("input_tokens") or 0)
-            output_tokens = int(result.get("output_tokens") or 0)
-            raw_cost = result.get("cost_usd")
-            pricing_status = result.get("pricing_status")
-        elif isinstance(result, ModelResult) or hasattr(result, "text"):
-            text = str(getattr(result, "text", "") or "")
-            model = getattr(result, "model", None)
-            provider = getattr(result, "provider", None)
-            input_tokens = int(getattr(result, "input_tokens", 0) or 0)
-            output_tokens = int(getattr(result, "output_tokens", 0) or 0)
-            raw_cost = getattr(result, "cost_usd", None)
-            pricing_status = getattr(result, "pricing_status", None)
-        else:
-            text = str(result or "")
-            model = getattr(gateway, "model", None)
-            provider = getattr(gateway, "provider", None)
-            input_tokens = 0
-            output_tokens = 0
-            raw_cost = None
-            pricing_status = None
-        cost_usd: float | None
-        if raw_cost is None or isinstance(raw_cost, bool):
-            cost_usd = None
-        else:
-            try:
-                cost_usd = float(raw_cost)
-            except (TypeError, ValueError):
+        def parse_result(result: Any) -> dict[str, Any]:
+            if isinstance(result, dict):
+                text = str(result.get("text") or "")
+                model = result.get("model")
+                provider = result.get("provider")
+                input_tokens = int(result.get("input_tokens") or 0)
+                output_tokens = int(result.get("output_tokens") or 0)
+                raw_cost = result.get("cost_usd")
+                pricing_status = result.get("pricing_status")
+            elif isinstance(result, ModelResult) or hasattr(result, "text"):
+                text = str(getattr(result, "text", "") or "")
+                model = getattr(result, "model", None)
+                provider = getattr(result, "provider", None)
+                input_tokens = int(getattr(result, "input_tokens", 0) or 0)
+                output_tokens = int(getattr(result, "output_tokens", 0) or 0)
+                raw_cost = getattr(result, "cost_usd", None)
+                pricing_status = getattr(result, "pricing_status", None)
+            else:
+                text = str(result or "")
+                model = getattr(gateway, "model", None)
+                provider = getattr(gateway, "provider", None)
+                input_tokens = 0
+                output_tokens = 0
+                raw_cost = None
+                pricing_status = None
+            cost_usd: float | None
+            if raw_cost is None or isinstance(raw_cost, bool):
                 cost_usd = None
-        if cost_usd is None:
-            pricing_status = "unknown"
-        elif not pricing_status:
-            pricing_status = "explicit"
-        model_name = str(model or getattr(gateway, "model", "") or "unknown")
+            else:
+                try:
+                    cost_usd = float(raw_cost)
+                except (TypeError, ValueError):
+                    cost_usd = None
+            if cost_usd is None:
+                pricing_status = "unknown"
+            elif not pricing_status:
+                pricing_status = "explicit"
+            return {
+                "text": text,
+                "model": model,
+                "provider": provider,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": cost_usd,
+                "pricing_status": pricing_status,
+            }
+
+        async def call_once(messages_to_send: list[dict[str, str]]) -> dict[str, Any]:
+            try:
+                result = await asyncio.to_thread(self._call_gateway, gateway, messages_to_send)
+            except Exception as exc:
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                safe_error = redact_text(str(exc))[:500]
+                if not auto_records:
+                    await self._record_model_call(
+                        order,
+                        model=getattr(gateway, "model", None),
+                        provider=getattr(gateway, "provider", None),
+                        input_tokens=0,
+                        output_tokens=0,
+                        cost_usd=None,
+                        pricing_status="unknown",
+                        latency_ms=elapsed_ms,
+                        outcome="failed",
+                        request_id=request_id,
+                    )
+                logger.error(
+                    "build_codegen_model_failed",
+                    extra={
+                        "order_id": order.get("order_id"),
+                        "product_id": product_id,
+                        "error": safe_error[:300],
+                    },
+                )
+                raise BuilderError(
+                    f"code generation model call failed: {safe_error}"
+                ) from None
+            return parse_result(result)
+
+        attempts: list[dict[str, Any]] = []
+        repair_attempts = 0
+
+        def aggregate() -> tuple[int, int, float | None, str]:
+            input_total = sum(int(item["input_tokens"]) for item in attempts)
+            output_total = sum(int(item["output_tokens"]) for item in attempts)
+            costs = [item["cost_usd"] for item in attempts]
+            cost_total: float | None
+            if any(cost is None for cost in costs):
+                cost_total = None
+                status = "unknown"
+            else:
+                cost_total = sum(float(cost) for cost in costs if cost is not None)
+                statuses = [str(item.get("pricing_status") or "explicit") for item in attempts]
+                non_default = [status for status in statuses if status != "explicit"]
+                status = non_default[0] if non_default else "explicit"
+            return input_total, output_total, cost_total, status
 
         async def record_outcome(outcome_value: str) -> None:
+            input_total, output_total, cost_total, status = aggregate()
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
             if not auto_records:
                 await self._record_model_call(
                     order,
-                    model=model_name,
-                    provider=provider,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cost_usd=cost_usd,
-                    pricing_status=pricing_status,
-                    latency_ms=duration_ms,
+                    model=str(attempts[-1]["model"] or getattr(gateway, "model", "") or "unknown"),
+                    provider=attempts[-1]["provider"],
+                    input_tokens=input_total,
+                    output_tokens=output_total,
+                    cost_usd=cost_total,
+                    pricing_status=status,
+                    latency_ms=elapsed_ms,
                     outcome=outcome_value,
                     request_id=request_id,
                 )
@@ -774,8 +804,10 @@ class PlaceholderBuilder:
             except Exception:
                 pass
 
+        parsed = await call_once(messages)
+        attempts.append(parsed)
         try:
-            source = extract_decision_source(text)
+            source = extract_decision_source(parsed["text"])
             validate_decision_source(
                 source,
                 product_id=product_id,
@@ -791,37 +823,72 @@ class PlaceholderBuilder:
         except Exception as exc:
             error_text = redact_text(str(exc))[:300]
             if not clinic_domain:
-                await record_outcome("invalid_output")
-                raise BuilderError(
-                    f"model code generation for non-clinic product {product_id!r} was invalid: {error_text}"
-                ) from None
-            try:
-                source = generate_decision_source(mold_content)
-                validate_decision_source(
-                    source,
-                    product_id=product_id,
-                    version=version,
-                    rule_ids=rule_ids,
-                    mold=mold_content,
-                    contract=contract,
-                )
-            except Exception as fallback_exc:
-                fallback_error = redact_text(str(fallback_exc))[:300]
-                await record_outcome("invalid_output")
-                raise BuilderError(
-                    "model code generation was invalid and clinic deterministic fallback was invalid: "
-                    + error_text
-                    + "; fallback: "
-                    + fallback_error
-                ) from None
-            outcome = "invalid_model_output_fallback"
-            codegen_source = "deterministic_template_after_invalid_model_output"
-            model_call_outcome = "invalid_output"
+                repair_messages = messages + [
+                    {"role": "assistant", "content": parsed["text"]},
+                    {
+                        "role": "user",
+                        "content": (
+                            "The previous decision module was rejected: "
+                            + error_text
+                            + ". Return only the corrected complete executable pure Python source code "
+                            "for app/decision.py. lookup and actions must be JSON arrays of entry objects "
+                            "or omitted, and every tool and argument must satisfy the public contract."
+                        ),
+                    },
+                ]
+                repaired = await call_once(repair_messages)
+                repair_attempts = 1
+                attempts.append(repaired)
+                try:
+                    source = extract_decision_source(repaired["text"])
+                    validate_decision_source(
+                        source,
+                        product_id=product_id,
+                        version=version,
+                        rule_ids=rule_ids,
+                        mold=mold_content,
+                        contract=contract,
+                    )
+                    outcome = "succeeded"
+                    codegen_source = "model"
+                    model_call_outcome = "succeeded"
+                    error_text = ""
+                except Exception as repair_exc:
+                    error_text = redact_text(str(repair_exc))[:300]
+                    await record_outcome("invalid_output")
+                    raise BuilderError(
+                        f"model code generation for non-clinic product {product_id!r} was invalid: {error_text}"
+                    ) from None
+            else:
+                try:
+                    source = generate_decision_source(mold_content)
+                    validate_decision_source(
+                        source,
+                        product_id=product_id,
+                        version=version,
+                        rule_ids=rule_ids,
+                        mold=mold_content,
+                        contract=contract,
+                    )
+                except Exception as fallback_exc:
+                    fallback_error = redact_text(str(fallback_exc))[:300]
+                    await record_outcome("invalid_output")
+                    raise BuilderError(
+                        "model code generation was invalid and clinic deterministic fallback was invalid: "
+                        + error_text
+                        + "; fallback: "
+                        + fallback_error
+                    ) from None
+                outcome = "invalid_model_output_fallback"
+                codegen_source = "deterministic_template_after_invalid_model_output"
+                model_call_outcome = "invalid_output"
         await record_outcome(model_call_outcome)
+        input_tokens, output_tokens, cost_usd, pricing_status = aggregate()
+        duration_ms = int((time.perf_counter() - started) * 1000)
         metadata = {
             "source": codegen_source,
-            "model": model_name,
-            "provider": provider,
+            "model": str(attempts[-1]["model"] or getattr(gateway, "model", "") or "unknown"),
+            "provider": attempts[-1]["provider"],
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
@@ -835,6 +902,8 @@ class PlaceholderBuilder:
             "rules_count": len(rule_ids),
             "decision_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
         }
+        if repair_attempts:
+            metadata["repair_attempts"] = repair_attempts
         if error_text:
             metadata["error"] = error_text
         return {"source_code": source, "metadata": metadata}

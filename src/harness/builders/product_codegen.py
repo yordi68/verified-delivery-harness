@@ -1561,7 +1561,9 @@ def build_codegen_messages(
         "The code must not read files, environment variables, network, credentials, or processes, "
         "and must not contain secrets or examiner data. "
         "It must define PRODUCT_ID, VERSION, RULE_IDS and evaluate(delivery, facts) exactly as described "
-        "by the public contract, using only the supplied client mold and the public contract.\n"
+        "by the public contract, using only the supplied client mold and the public contract. "
+        "In every returned plan, lookup and actions must be JSON arrays of entry objects (or omitted/null), "
+        "never single objects or strings.\n"
         "Public contract JSON:\n"
         + json.dumps(contract, sort_keys=True, separators=(",", ":"))
         + "\nClient mold JSON:\n"

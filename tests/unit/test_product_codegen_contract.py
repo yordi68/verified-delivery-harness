@@ -501,7 +501,7 @@ async def test_non_clinic_invalid_model_output_fails_without_clinic_substitution
     builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
     with pytest.raises(BuilderError) as excinfo:
         await builder.build(_order(), None)
-    assert len(gateway.calls) == 1
+    assert len(gateway.calls) == 2
     assert "clinic" not in str(excinfo.value).lower() or "fallback" not in str(excinfo.value).lower()
     repo = settings.products_dir / "freight"
     assert not (repo / "app" / "decision.py").exists()
@@ -509,6 +509,65 @@ async def test_non_clinic_invalid_model_output_fails_without_clinic_substitution
     calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
     assert len(calls) == 1
     assert calls[0]["outcome"] == "invalid_output"
+
+
+async def test_non_clinic_malformed_model_output_is_repaired_once(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    valid_source = _freight_source("1.0.0", 50000, ("R1", "R2"))
+    malformed_source = (
+        "PRODUCT_ID = 'freight'\n"
+        "VERSION = '1.0.0'\n"
+        "RULE_IDS = ['R1', 'R2']\n"
+        "def evaluate(delivery, facts):\n"
+        "    return {'status': 'handled', 'summary': 'x', "
+        "'lookup': {'tool': 'freight_lookup_shipment', 'arguments': {'shipment_id': 'sh-1'}}}\n"
+    )
+
+    class RepairGateway:
+        model = "repair-model"
+        provider = "fake"
+        configured = True
+
+        def __init__(self) -> None:
+            self.calls: list[list[dict[str, str]]] = []
+
+        def complete(self, messages, **kwargs):
+            self.calls.append(messages)
+            text = malformed_source if len(self.calls) == 1 else valid_source
+
+            class Result:
+                pass
+
+            result = Result()
+            result.text = text
+            result.model = "repair-model"
+            result.provider = "fake"
+            result.input_tokens = 11
+            result.output_tokens = 22
+            result.cost_usd = 0.002
+            return result
+
+    gateway = RepairGateway()
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    release = await builder.build(_order(), None)
+    assert len(gateway.calls) == 2
+    assert release["codegen"]["source"] == "model"
+    assert release["codegen"]["outcome"] == "succeeded"
+    assert release["codegen"]["repair_attempts"] == 1
+    assert release["codegen"]["input_tokens"] == 22
+    assert release["codegen"]["output_tokens"] == 44
+    assert release["codegen"]["cost_usd"] == pytest.approx(0.004)
+    assert (settings.products_dir / "freight" / "app" / "decision.py").read_text(
+        encoding="utf-8"
+    ) == valid_source
+    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
+    assert len(calls) == 1
+    assert calls[0]["outcome"] == "succeeded"
+    assert calls[0]["input_tokens"] == 22
+    assert calls[0]["output_tokens"] == 44
 
 
 async def test_non_clinic_invalid_change_keeps_previous_decision_and_records_invalid_output(
@@ -697,6 +756,6 @@ async def test_model_gateway_invalid_non_clinic_output_marks_ledger_invalid(
     with pytest.raises(BuilderError):
         await builder.build(_order(), None)
     calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
-    assert len(calls) == 1
-    assert calls[0]["outcome"] == "invalid_output"
+    assert len(calls) == 2
+    assert all(row["outcome"] == "invalid_output" for row in calls)
     assert not (settings.products_dir / "freight" / "app" / "decision.py").exists()
