@@ -316,3 +316,63 @@ def test_probe_codegen_gateway_error_redacts_secret(tmp_path, monkeypatch, capsy
         assert secret not in captured.out
         assert secret not in captured.err
         assert secret not in out_path.read_text(encoding="utf-8")
+
+
+def test_probe_codegen_reports_approval_actions_and_optional_behavior_gate(
+    tmp_path, monkeypatch, capsys
+):
+    _clear_model_env(monkeypatch)
+    secret = "unit-test-codegen-behavior-key-4c7e"
+    workdir = tmp_path / "production-work-not-used"
+    monkeypatch.setenv("SIMHOURS_WORKDIR", str(workdir))
+    with _FakeServer(payload=_openai_payload(_valid_source())) as server:
+        monkeypatch.setenv("SIMHOURS_MODEL_OPENAI_BASE_URL", server.base_url + "/v1")
+        monkeypatch.setenv("SIMHOURS_MODEL_API_KEY", secret)
+        monkeypatch.setenv("SIMHOURS_MODEL_NAME", "probe-codegen-model")
+        monkeypatch.setenv("SIMHOURS_BUDGET_USD", "3.0")
+        out_path = tmp_path / "behavior-probe.json"
+        exit_code = probe_main(
+            ["--json-out", str(out_path), "--timeout", "5", "--behavior-gate"]
+        )
+        captured = capsys.readouterr()
+        summary = json.loads(captured.out)
+        assert exit_code == 0
+        assert summary == json.loads(out_path.read_text(encoding="utf-8"))
+        assert summary["valid"] is True
+        assert summary["code"] == "valid"
+        observations = summary["behavioral_observations"]
+        assert observations["approved_action_tools"] == ["freight_dispatch"]
+        assert "freight_dispatch" not in observations["denied_action_tools"]
+        assert observations["approval_fact_keys"] == [
+            "amount_cents",
+            "approval_id",
+            "by",
+            "decision",
+            "product_id",
+            "status",
+            "subject",
+        ]
+        assert "shipping_charge_cents" in observations["lookup_result_fields"]
+        assert "declared_value_cents" in observations["lookup_result_fields"]
+        assert observations["scenarios"]["under_threshold"]["plan"]["requires_approval"] is False
+        assert observations["scenarios"]["over_threshold"]["plan"]["requires_approval"] is True
+        assert observations["scenarios"]["approved"]["plan"]["action_tools"] == [
+            "freight_dispatch"
+        ]
+        assert (
+            "freight_dispatch"
+            not in observations["scenarios"]["denied"]["plan"]["action_tools"]
+        )
+        assert "freight_dispatch" in observations["observed_tool_names"]
+        assert "freight_request_approval" in observations["observed_tool_names"]
+        gate = summary["behavioral_gate"]
+        assert gate["passed"] is True
+        assert isinstance(gate["candidate_sha"], str)
+        assert len(gate["candidate_sha"]) == 40
+        assert gate["failed_rule_ids"] == []
+        assert gate["covered_rule_count"] >= 1
+        assert "freight_dispatch" in gate["practice_action_tools"]
+        assert workdir.exists() is False
+        assert secret not in captured.out
+        assert secret not in captured.err
+        assert secret not in out_path.read_text(encoding="utf-8")
