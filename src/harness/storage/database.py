@@ -202,6 +202,7 @@ CREATE TABLE IF NOT EXISTS model_calls (
     order_id TEXT,
     stage TEXT,
     request_id TEXT,
+    attempt_id TEXT,
     model TEXT,
     provider TEXT,
     input_tokens INTEGER,
@@ -210,6 +211,9 @@ CREATE TABLE IF NOT EXISTS model_calls (
     pricing_status TEXT,
     latency_ms INTEGER,
     outcome TEXT,
+    finish_reason TEXT,
+    stop_reason TEXT,
+    requested_max_tokens INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -241,8 +245,12 @@ CREATE INDEX IF NOT EXISTS idx_budget_reservations_run ON model_budget_reservati
 
 _MODEL_CALL_MIGRATIONS = (
     ("request_id", "TEXT"),
+    ("attempt_id", "TEXT"),
     ("provider", "TEXT"),
     ("pricing_status", "TEXT"),
+    ("finish_reason", "TEXT"),
+    ("stop_reason", "TEXT"),
+    ("requested_max_tokens", "INTEGER"),
 )
 
 _ISSUE_MIGRATIONS = (

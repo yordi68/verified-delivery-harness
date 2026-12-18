@@ -5,10 +5,15 @@ from typing import Any
 import pytest
 
 from harness.runtime.model_gateway import (
+    DEFAULT_BUILD_MAX_OUTPUT_TOKENS,
+    FALLBACK_BUILD_MAX_OUTPUT_TOKENS,
     GatewayError,
     ModelGateway,
     ModelResult,
     gateway_from_order,
+    is_model_output_truncated,
+    is_unsupported_build_limit_error,
+    resolve_build_max_output_tokens,
 )
 
 
@@ -1073,3 +1078,155 @@ def test_url_credentials_redacted_in_repr_and_errors() -> None:
     assert secret not in transport_message
     assert secret not in repr(transport_excinfo.value)
     assert secret not in repr(transport_gateway)
+
+
+def test_result_records_finish_reason_stop_reason_and_requested_limit() -> None:
+    openai_gateway = ModelGateway(
+        {"openai_base_url": "https://oa.test"},
+        environ={},
+        transport=lambda url, headers, payload, timeout: {
+            "choices": [
+                {
+                    "message": {"content": "partial"},
+                    "finish_reason": "length",
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 16384},
+        },
+    )
+    openai_result = openai_gateway.complete(
+        [{"role": "user", "content": "x"}],
+        max_tokens=16384,
+        attempt_id="attempt-openai-1",
+    )
+    assert openai_result.finish_reason == "length"
+    assert openai_result.stop_reason is None
+    assert openai_result.requested_max_tokens == 16384
+    assert openai_result.attempt_id == "attempt-openai-1"
+    assert openai_result.output_tokens == 16384
+
+    anthropic_gateway = ModelGateway(
+        {"anthropic_base_url": "https://an.test"},
+        environ={},
+        transport=lambda url, headers, payload, timeout: {
+            "content": [{"type": "text", "text": "partial"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 12, "output_tokens": 16384},
+        },
+    )
+    anthropic_result = anthropic_gateway.complete(
+        [{"role": "user", "content": "x"}],
+        max_tokens=16384,
+        attempt_id="attempt-anthropic-1",
+    )
+    assert anthropic_result.finish_reason is None
+    assert anthropic_result.stop_reason == "max_tokens"
+    assert anthropic_result.requested_max_tokens == 16384
+    assert anthropic_result.attempt_id == "attempt-anthropic-1"
+
+
+def test_build_output_limit_resolution_is_build_only_and_fail_safe() -> None:
+    assert DEFAULT_BUILD_MAX_OUTPUT_TOKENS == 16384
+    assert FALLBACK_BUILD_MAX_OUTPUT_TOKENS == 8192
+    assert resolve_build_max_output_tokens(environ={}, config=None) == 16384
+    assert (
+        resolve_build_max_output_tokens(
+            environ={"SIMHOURS_BUILD_MAX_OUTPUT_TOKENS": "12000"},
+            config=None,
+        )
+        == 12000
+    )
+    assert (
+        resolve_build_max_output_tokens(
+            environ={"SIMHOURS_BUILD_MAX_TOKENS": "11000"},
+            config=None,
+        )
+        == 11000
+    )
+    assert (
+        resolve_build_max_output_tokens(
+            environ={"SIMHOURS_BUILD_MAX_OUTPUT_TOKENS": "12000"},
+            config={"build_max_output_tokens": 10000},
+        )
+        == 10000
+    )
+    assert (
+        resolve_build_max_output_tokens(
+            environ={"SIMHOURS_BUILD_MAX_OUTPUT_TOKENS": "not-a-number"},
+            config=None,
+        )
+        == 16384
+    )
+    assert (
+        resolve_build_max_output_tokens(
+            environ={"SIMHOURS_BUILD_MAX_OUTPUT_TOKENS": "-5"},
+            config={"build_max_tokens": 0},
+        )
+        == 16384
+    )
+    payloads: list[dict[str, Any]] = []
+
+    def transport(url, headers, payload, timeout):
+        payloads.append(payload)
+        return {"choices": [{"message": {"content": "ok"}}]}
+
+    gateway = ModelGateway(
+        {"openai_base_url": "https://oa.test"},
+        environ={"SIMHOURS_BUILD_MAX_OUTPUT_TOKENS": "12000"},
+        stage="deliver",
+        transport=transport,
+    )
+    assert gateway.build_max_output_tokens == 12000
+    gateway.complete([{"role": "user", "content": "live"}])
+    assert payloads[0]["max_tokens"] == 1400
+
+
+def test_truncation_and_unsupported_limit_classification() -> None:
+    assert is_model_output_truncated(
+        finish_reason="length",
+        stop_reason=None,
+        output_tokens=100,
+        requested_max_tokens=16384,
+    )
+    assert is_model_output_truncated(
+        finish_reason=None,
+        stop_reason="max_tokens",
+        output_tokens=100,
+        requested_max_tokens=16384,
+    )
+    assert is_model_output_truncated(
+        finish_reason=None,
+        stop_reason=None,
+        output_tokens=16384,
+        requested_max_tokens=16384,
+    )
+    assert not is_model_output_truncated(
+        finish_reason="stop",
+        stop_reason=None,
+        output_tokens=16384,
+        requested_max_tokens=16384,
+    )
+    assert not is_model_output_truncated(
+        finish_reason=None,
+        stop_reason=None,
+        output_tokens=100,
+        requested_max_tokens=16384,
+    )
+    assert not is_model_output_truncated(
+        finish_reason="stop",
+        stop_reason=None,
+        output_tokens=0,
+        requested_max_tokens=None,
+    )
+    limit_error = GatewayError(
+        "model gateway request failed with status 400: max_tokens is too large; maximum is 8192",
+        code="http_400",
+    )
+    assert is_unsupported_build_limit_error(limit_error)
+    auth_error = GatewayError(
+        "model gateway request failed with status 401: invalid api key",
+        code="http_401",
+    )
+    assert not is_unsupported_build_limit_error(auth_error)
+    timeout_error = GatewayError("model gateway transport failed: timed out", code="timeout")
+    assert not is_unsupported_build_limit_error(timeout_error)

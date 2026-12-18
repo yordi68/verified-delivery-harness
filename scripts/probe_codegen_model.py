@@ -27,7 +27,12 @@ from harness.builders.product_codegen import (
     validate_plan_arguments,
 )
 from harness.redaction import redact_text, register_secret
-from harness.runtime.model_gateway import ModelGateway
+from harness.runtime.model_gateway import (
+    FALLBACK_BUILD_MAX_OUTPUT_TOKENS,
+    ModelGateway,
+    is_model_output_truncated,
+    is_unsupported_build_limit_error,
+)
 
 SYNTHETIC_PRODUCT_ID = "freight"
 SYNTHETIC_VERSION = "1.0.0"
@@ -127,6 +132,16 @@ def _positive_float(value: str) -> float:
     return parsed
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(str(value).strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("max tokens must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("max tokens must be a positive integer")
+    return parsed
+
+
 def _safe_latency(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
@@ -143,6 +158,32 @@ def _safe_tokens(value: Any) -> int | None:
         return max(0, int(value))
     except (TypeError, ValueError):
         return None
+
+
+def _clean_reason(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text:
+            return text
+    return None
+
+
+def _load_mold_file(path_text: str) -> dict[str, Any]:
+    path = Path(path_text).expanduser()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("mold JSON must be an object")
+    return data
+
+
+def _mold_rule_ids(mold: dict[str, Any]) -> list[str]:
+    rule_ids: list[str] = []
+    rules = mold.get("rules")
+    if isinstance(rules, list):
+        for rule in rules:
+            if isinstance(rule, dict) and rule.get("id") is not None:
+                rule_ids.append(str(rule.get("id")))
+    return rule_ids
 
 
 def _sanitize_value(value: Any, depth: int = 0) -> Any:
@@ -166,6 +207,8 @@ def _sanitize_value(value: Any, depth: int = 0) -> Any:
 
 def _base_summary(gateway: ModelGateway) -> dict[str, Any]:
     return {
+        "attempt_id": None,
+        "attempts": [],
         "behavioral_gate": None,
         "behavioral_observations": None,
         "code": "not_configured",
@@ -174,15 +217,20 @@ def _base_summary(gateway: ModelGateway) -> dict[str, Any]:
         "cost_usd": None,
         "decision_sha256": None,
         "errors": [],
+        "finish_reason": None,
         "input_tokens": None,
         "latency_ms": None,
         "model": gateway.model,
+        "outcome": None,
         "output_tokens": None,
         "pricing_status": None,
         "provider": gateway.provider,
         "ready": False,
         "reason": "model gateway URL is not configured",
+        "requested_max_tokens": None,
         "source_tool_names": [],
+        "stop_reason": None,
+        "timeout_seconds": None,
         "tool_names": [],
         "total_tokens": None,
         "valid": False,
@@ -333,12 +381,17 @@ def _validate_executable_source(
     source: str,
     contract: dict[str, Any],
     mold: dict[str, Any],
+    *,
+    product_id: str = SYNTHETIC_PRODUCT_ID,
+    version: str = SYNTHETIC_VERSION,
+    rule_ids: list[str] | None = None,
 ) -> dict[str, Any]:
+    effective_rule_ids = list(rule_ids if rule_ids is not None else SYNTHETIC_RULE_IDS)
     validate_decision_source(
         source,
-        product_id=SYNTHETIC_PRODUCT_ID,
-        version=SYNTHETIC_VERSION,
-        rule_ids=list(SYNTHETIC_RULE_IDS),
+        product_id=product_id,
+        version=version,
+        rule_ids=effective_rule_ids,
         mold=mold,
         contract=contract,
     )
@@ -346,6 +399,36 @@ def _validate_executable_source(
     evaluate = namespace.get("evaluate")
     if not callable(evaluate):
         raise ValueError("decision module evaluate is not callable")
+    client_tools = {str(name) for name in contract.get("client_tools") or []}
+    is_freight_probe = str(product_id) == SYNTHETIC_PRODUCT_ID and any(
+        name.startswith("freight_") for name in client_tools
+    )
+    if not is_freight_probe:
+        plan = evaluate({}, {})
+        if not isinstance(plan, dict):
+            raise ValueError("decision module evaluate() must return an object")
+        validate_plan_arguments(plan, contract)
+        return _sanitize_value(
+            {
+                "product_id": product_id,
+                "version": version,
+                "rule_ids": effective_rule_ids,
+                "evaluate_callable": True,
+                "empty_delivery_plan": _plan_observation(plan),
+                "observed_tool_names": sorted(
+                    {
+                        str(action.get("tool") or "")
+                        for action in (plan.get("actions") or [])
+                        if isinstance(action, dict) and str(action.get("tool") or "")
+                    }
+                    | {
+                        str(item.get("tool") or "")
+                        for item in (plan.get("lookup") or [])
+                        if isinstance(item, dict) and str(item.get("tool") or "")
+                    }
+                ),
+            }
+        )
     policy = derive_mold_policy(mold)
     raw_threshold = policy.get("approval_amount_cents")
     amount_threshold = (
@@ -485,7 +568,13 @@ def _validate_executable_source(
     return _sanitize_value(observations)
 
 
-def _run_behavioral_gate(source: str, mold: dict[str, Any]) -> dict[str, Any]:
+def _run_behavioral_gate(
+    source: str,
+    mold: dict[str, Any],
+    *,
+    product_id: str = SYNTHETIC_PRODUCT_ID,
+    version: str = SYNTHETIC_VERSION,
+) -> dict[str, Any]:
     import shutil
     import tempfile
 
@@ -495,10 +584,10 @@ def _run_behavioral_gate(source: str, mold: dict[str, Any]) -> dict[str, Any]:
     order = {
         "order_id": "synthetic-codegen-probe",
         "run_id": "synthetic-codegen-probe",
-        "product_id": SYNTHETIC_PRODUCT_ID,
+        "product_id": product_id,
         "kind": "new_product",
-        "client_name": "Synthetic Freight Co",
-        "request_text": str(mold.get("request_text") or ""),
+        "client_name": str(mold.get("client_name") or "Synthetic Freight Co"),
+        "request_text": str(mold.get("request_text") or mold.get("source_request") or ""),
     }
     root = Path(tempfile.mkdtemp(prefix="forge-codegen-probe-"))
     try:
@@ -506,16 +595,16 @@ def _run_behavioral_gate(source: str, mold: dict[str, Any]) -> dict[str, Any]:
         sha = write_candidate_repo(
             repo,
             order=order,
-            product_id=SYNTHETIC_PRODUCT_ID,
-            version=SYNTHETIC_VERSION,
+            product_id=product_id,
+            version=version,
             mold=mold,
             decision_source=source,
         )
         result = evaluate_candidate_behavior(
             repo,
             commit_sha=sha,
-            product_id=SYNTHETIC_PRODUCT_ID,
-            version=SYNTHETIC_VERSION,
+            product_id=product_id,
+            version=version,
             mold=mold,
             order=order,
         )
@@ -588,7 +677,7 @@ def _run_behavioral_gate(source: str, mold: dict[str, Any]) -> dict[str, Any]:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Probe model code generation for a synthetic non-clinic mold."
+        description="Probe model code generation for a synthetic or sanitized non-clinic mold."
     )
     parser.add_argument(
         "--json-out",
@@ -606,64 +695,40 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run the behavioral gate on the exact generated commit in a temporary repository.",
     )
+    parser.add_argument(
+        "--mold",
+        default=None,
+        help="Optional path to a sanitized mold JSON file instead of the synthetic freight mold.",
+    )
+    parser.add_argument(
+        "--product-id",
+        default=None,
+        help="Optional product id override for the probe mold.",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="Optional version override for the probe mold.",
+    )
+    parser.add_argument(
+        "--rule-ids",
+        default=None,
+        help="Optional comma-separated rule ids override for the probe mold.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=_positive_int,
+        default=None,
+        help="Optional output token limit override (default: shared build limit).",
+    )
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    env_key = os.environ.get("SIMHOURS_MODEL_API_KEY")
-    if env_key:
-        register_secret(env_key)
-    gateway = ModelGateway(environ=os.environ, timeout_seconds=args.timeout, stage="build")
-    summary = _base_summary(gateway)
-    mold = synthetic_mold()
-    try:
-        contract = public_contract(list(SYNTHETIC_RULE_IDS), mold)
-        tool_names = [str(name) for name in contract.get("world_tools") or []]
-        summary["tool_names"] = tool_names
-        summary["contract_tool_names"] = list(tool_names)
-    except Exception as exc:
-        summary["code"] = "contract_error"
-        summary["reason"] = redact_text(str(exc))[:500]
-        summary["errors"].append(summary["reason"])
-        return _emit(summary, args.json_out)
-    if not gateway.configured:
-        return _emit(summary, args.json_out)
-    try:
-        messages = build_codegen_messages(
-            mold=mold,
-            product_id=SYNTHETIC_PRODUCT_ID,
-            version=SYNTHETIC_VERSION,
-            rule_ids=list(SYNTHETIC_RULE_IDS),
-        )
-    except Exception as exc:
-        summary["code"] = "contract_error"
-        summary["reason"] = redact_text(str(exc))[:500]
-        summary["errors"].append(summary["reason"])
-        return _emit(summary, args.json_out)
-    started = time.perf_counter()
-    try:
-        result = gateway.complete(
-            messages,
-            max_tokens=8192,
-            temperature=0.0,
-            timeout_seconds=args.timeout,
-            request_id="codegen-probe",
-            stage="readiness",
-        )
-    except Exception as exc:
-        elapsed_ms = int(round((time.perf_counter() - started) * 1000))
-        message = redact_text(str(exc))[:500]
-        summary["latency_ms"] = max(0, elapsed_ms)
-        summary["ready"] = False
-        summary["code"] = str(getattr(exc, "code", "") or "error")
-        summary["reason"] = message
-        summary["errors"].append(message)
-        return _emit(summary, args.json_out)
-    elapsed_ms = int(round((time.perf_counter() - started) * 1000))
-    result_latency = _safe_latency(getattr(result, "latency_ms", None))
-    summary["latency_ms"] = result_latency if result_latency is not None else max(0, elapsed_ms)
-    summary["ready"] = True
+def _apply_result_fields(
+    summary: dict[str, Any],
+    result: Any,
+    attempt: dict[str, Any],
+) -> None:
     result_model = getattr(result, "model", None)
     result_provider = getattr(result, "provider", None)
     if isinstance(result_model, str) and result_model.strip():
@@ -678,34 +743,221 @@ def main(argv: list[str] | None = None) -> int:
     summary["output_tokens"] = output_tokens
     if input_tokens is not None or output_tokens is not None:
         summary["total_tokens"] = (input_tokens or 0) + (output_tokens or 0)
-    text = getattr(result, "text", "")
-    try:
-        source = extract_decision_source(text)
-        if source:
-            summary["decision_sha256"] = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        summary["source_tool_names"] = extract_literal_tool_references(source)
-        summary["behavioral_observations"] = _validate_executable_source(
-            source, contract, mold
-        )
-    except Exception as exc:
-        message = redact_text(str(exc))[:500]
-        summary["code"] = "invalid_code"
-        summary["reason"] = message
-        summary["valid"] = False
-        summary["errors"].append(message)
-        return _emit(summary, args.json_out)
-    if args.behavior_gate:
-        gate_report = _run_behavioral_gate(source, mold)
-        summary["behavioral_gate"] = gate_report
-        if gate_report.get("passed") is not True:
-            summary["code"] = "behavior_invalid"
-            summary["reason"] = "generated decision module failed the behavioral gate"
-            summary["valid"] = False
+    summary["latency_ms"] = attempt.get("latency_ms")
+    summary["attempt_id"] = attempt.get("attempt_id")
+    summary["requested_max_tokens"] = attempt.get("requested_max_tokens")
+    summary["finish_reason"] = attempt.get("finish_reason")
+    summary["stop_reason"] = attempt.get("stop_reason")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    env_key = os.environ.get("SIMHOURS_MODEL_API_KEY")
+    if env_key:
+        register_secret(env_key)
+    gateway = ModelGateway(environ=os.environ, timeout_seconds=args.timeout, stage="build")
+    summary = _base_summary(gateway)
+    summary["timeout_seconds"] = args.timeout
+    mold = synthetic_mold()
+    if args.mold:
+        try:
+            mold = _load_mold_file(args.mold)
+        except Exception as exc:
+            summary["code"] = "contract_error"
+            summary["reason"] = redact_text(str(exc))[:500]
             summary["errors"].append(summary["reason"])
             return _emit(summary, args.json_out)
-    summary["valid"] = True
-    summary["code"] = "valid"
-    summary["reason"] = "generated non-clinic decision module is valid and executable"
+    product_id = args.product_id or str(mold.get("product_id") or SYNTHETIC_PRODUCT_ID)
+    version = args.version or str(mold.get("version") or SYNTHETIC_VERSION)
+    if args.rule_ids:
+        rule_ids = [item.strip() for item in args.rule_ids.split(",") if item.strip()]
+    else:
+        rule_ids = _mold_rule_ids(mold) or list(SYNTHETIC_RULE_IDS)
+    summary["product_id"] = product_id
+    summary["version"] = version
+    summary["rule_ids"] = list(rule_ids)
+    try:
+        contract = public_contract(list(rule_ids), mold)
+        tool_names = [str(name) for name in contract.get("world_tools") or []]
+        summary["tool_names"] = tool_names
+        summary["contract_tool_names"] = list(tool_names)
+    except Exception as exc:
+        summary["code"] = "contract_error"
+        summary["reason"] = redact_text(str(exc))[:500]
+        summary["errors"].append(summary["reason"])
+        return _emit(summary, args.json_out)
+    requested_limit = (
+        args.max_tokens
+        if args.max_tokens is not None
+        else getattr(gateway, "build_max_output_tokens", None)
+    )
+    if not isinstance(requested_limit, int) or isinstance(requested_limit, bool) or requested_limit <= 0:
+        requested_limit = 16384
+    summary["requested_max_tokens"] = requested_limit
+    if not gateway.configured:
+        return _emit(summary, args.json_out)
+    try:
+        messages = build_codegen_messages(
+            mold=mold,
+            product_id=product_id,
+            version=version,
+            rule_ids=list(rule_ids),
+            max_output_tokens=requested_limit,
+        )
+    except Exception as exc:
+        summary["code"] = "contract_error"
+        summary["reason"] = redact_text(str(exc))[:500]
+        summary["errors"].append(summary["reason"])
+        return _emit(summary, args.json_out)
+    attempts = summary["attempts"]
+    limits = [requested_limit]
+    if requested_limit > FALLBACK_BUILD_MAX_OUTPUT_TOKENS:
+        limits.append(FALLBACK_BUILD_MAX_OUTPUT_TOKENS)
+    last_error_message = ""
+    for limit in limits:
+        attempt_id = f"codegen-probe:attempt-{len(attempts) + 1}"
+        started = time.perf_counter()
+        try:
+            result = gateway.complete(
+                messages,
+                max_tokens=limit,
+                temperature=0.0,
+                timeout_seconds=args.timeout,
+                request_id="codegen-probe",
+                stage="build",
+                attempt_id=attempt_id,
+            )
+        except Exception as exc:
+            elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+            message = redact_text(str(exc))[:500]
+            failed_attempt = _sanitize_value(
+                {
+                    "attempt_id": attempt_id,
+                    "request_id": "codegen-probe",
+                    "model": getattr(gateway, "model", None),
+                    "provider": getattr(gateway, "provider", None),
+                    "outcome": "failed",
+                    "finish_reason": None,
+                    "stop_reason": None,
+                    "requested_max_tokens": limit,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": 0.0,
+                    "pricing_status": "not_billed",
+                    "latency_ms": elapsed_ms,
+                    "error": message,
+                }
+            )
+            attempts.append(failed_attempt)
+            if limit > FALLBACK_BUILD_MAX_OUTPUT_TOKENS and is_unsupported_build_limit_error(exc):
+                last_error_message = message
+                continue
+            summary["latency_ms"] = elapsed_ms
+            summary["attempt_id"] = attempt_id
+            summary["requested_max_tokens"] = limit
+            summary["ready"] = False
+            summary["outcome"] = "failed"
+            summary["code"] = str(getattr(exc, "code", "") or "error")
+            summary["reason"] = message
+            summary["errors"].append(message)
+            return _emit(summary, args.json_out)
+        elapsed_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+        result_latency = _safe_latency(getattr(result, "latency_ms", None))
+        latency_ms = result_latency if result_latency is not None else elapsed_ms
+        finish_reason = _clean_reason(getattr(result, "finish_reason", None))
+        stop_reason = _clean_reason(getattr(result, "stop_reason", None))
+        input_tokens = _safe_tokens(getattr(result, "input_tokens", None))
+        output_tokens = _safe_tokens(getattr(result, "output_tokens", None))
+        attempt = _sanitize_value(
+            {
+                "attempt_id": attempt_id,
+                "request_id": "codegen-probe",
+                "model": getattr(result, "model", None) or gateway.model,
+                "provider": getattr(result, "provider", None) or gateway.provider,
+                "outcome": "succeeded",
+                "finish_reason": finish_reason,
+                "stop_reason": stop_reason,
+                "requested_max_tokens": limit,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cost_usd": _finite_number(getattr(result, "cost_usd", None)),
+                "pricing_status": getattr(result, "pricing_status", None),
+                "latency_ms": latency_ms,
+            }
+        )
+        attempts.append(attempt)
+        summary["ready"] = True
+        _apply_result_fields(summary, result, attempt)
+        if is_model_output_truncated(
+            finish_reason=finish_reason,
+            stop_reason=stop_reason,
+            output_tokens=output_tokens,
+            requested_max_tokens=limit,
+        ):
+            truncation = (
+                "model response truncated before completion: "
+                f"finish_reason={finish_reason} stop_reason={stop_reason} "
+                f"output_tokens={output_tokens} requested_max_tokens={limit}"
+            )
+            attempt["outcome"] = "truncated"
+            attempt["error"] = truncation
+            summary["outcome"] = "truncated"
+            summary["code"] = "truncated"
+            summary["reason"] = truncation
+            summary["valid"] = False
+            summary["errors"].append(truncation)
+            return _emit(summary, args.json_out)
+        text = getattr(result, "text", "")
+        try:
+            source = extract_decision_source(text)
+            if source:
+                summary["decision_sha256"] = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            summary["source_tool_names"] = extract_literal_tool_references(source)
+            summary["behavioral_observations"] = _validate_executable_source(
+                source,
+                contract,
+                mold,
+                product_id=product_id,
+                version=version,
+                rule_ids=list(rule_ids),
+            )
+        except Exception as exc:
+            message = redact_text(str(exc))[:500]
+            attempt["outcome"] = "invalid_output"
+            attempt["error"] = message
+            summary["outcome"] = "invalid_output"
+            summary["code"] = "invalid_code"
+            summary["reason"] = message
+            summary["valid"] = False
+            summary["errors"].append(message)
+            return _emit(summary, args.json_out)
+        if args.behavior_gate:
+            gate_report = _run_behavioral_gate(
+                source,
+                mold,
+                product_id=product_id,
+                version=version,
+            )
+            summary["behavioral_gate"] = gate_report
+            if gate_report.get("passed") is not True:
+                attempt["outcome"] = "invalid_output"
+                attempt["error"] = "behavioral gate failed"
+                summary["outcome"] = "invalid_output"
+                summary["code"] = "behavior_invalid"
+                summary["reason"] = "generated decision module failed the behavioral gate"
+                summary["valid"] = False
+                summary["errors"].append(summary["reason"])
+                return _emit(summary, args.json_out)
+        summary["valid"] = True
+        summary["outcome"] = "succeeded"
+        summary["code"] = "valid"
+        summary["reason"] = "generated non-clinic decision module is valid and executable"
+        return _emit(summary, args.json_out)
+    summary["ready"] = False
+    summary["outcome"] = "failed"
+    summary["code"] = "error"
+    summary["reason"] = last_error_message or "model gateway probe failed"
+    summary["errors"].append(summary["reason"])
     return _emit(summary, args.json_out)
 
 

@@ -274,6 +274,94 @@ class _StaticGateway:
         )
 
 
+class _SequencedTransport:
+    def __init__(self, responses: list) -> None:
+        self.responses = list(responses)
+        self.requests: list[dict] = []
+
+    def __call__(self, url, headers, payload, timeout):
+        self.requests.append(
+            {
+                "url": url,
+                "headers": dict(headers),
+                "payload": payload,
+                "timeout": timeout,
+            }
+        )
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+class _ErrorResponse:
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        self._message = message
+        self.text = ""
+
+    def json(self):
+        return {"error": {"message": self._message}}
+
+
+def _ledger_gateway(
+    db: Database,
+    transport,
+    *,
+    environ: dict | None = None,
+    timeout_seconds: float = 120.0,
+):
+    return ModelGateway(
+        {
+            "openai_base_url": "https://gateway.example.test/v1",
+            "api_key": "test-key",
+            "model": "codegen-model",
+            "budget_usd": 5.0,
+        },
+        environ={} if environ is None else environ,
+        timeout_seconds=timeout_seconds,
+        db_path=db.path,
+        run_id="run-freight-1",
+        product_id="freight",
+        order_id="order-freight-1",
+        stage="build",
+        request_id="codegen:order-freight-1",
+        transport=transport,
+    )
+
+
+def _prompt_json(system_text: str) -> tuple[dict, dict]:
+    contract_part, mold_part = system_text.split("Public contract JSON:\n", 1)[1].split(
+        "\nClient mold JSON:\n", 1
+    )
+    return json.loads(contract_part), json.loads(mold_part)
+
+
+def _complete_payload(
+    text: str,
+    *,
+    finish_reason: str | None = "stop",
+    stop_reason: str | None = None,
+    prompt_tokens: int = 100,
+    completion_tokens: int = 200,
+    cost_usd: float = 0.01,
+) -> dict:
+    choice = {"message": {"role": "assistant", "content": text}}
+    if finish_reason is not None:
+        choice["finish_reason"] = finish_reason
+    payload = {
+        "choices": [choice],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+        },
+        "cost_usd": cost_usd,
+    }
+    if stop_reason is not None:
+        payload["stop_reason"] = stop_reason
+    return payload
+
+
 def test_public_contract_derives_client_tools_and_excludes_factory_and_plain_services():
     mold = {
         "product_id": "freight",
@@ -357,6 +445,144 @@ def test_build_codegen_messages_for_reproduction_mold_uses_freight_only():
     contract = public_contract(["R1", "R2"], mold)
     assert contract["world_tools"] == ["freight_dispatch"]
     assert contract["tool_schemas"]["freight_dispatch"]["input_schema"] == {}
+
+
+def test_build_codegen_messages_deduplicates_uncertainties_and_schemas():
+    shared_default = {
+        "id": "D-shared",
+        "key": "D-shared",
+        "category": "approvals",
+        "decision": "Keep a single shared default decision statement.",
+        "rationale": "Preserve provenance for the shared default.",
+        "source": {"type": "harness_default"},
+    }
+    tool_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["ticket_id"],
+        "properties": {
+            "ticket_id": {"type": "string", "minLength": 1},
+            "reason": {"type": "string", "maxLength": 200},
+        },
+    }
+    mold = {
+        "product_id": "service-desk",
+        "version": "1.0.0",
+        "rules": [
+            {
+                "id": "T1",
+                "statement": "Merge duplicate tickets only after verifying the order.",
+                "source": {"conversation_id": 12, "event": "world_brief"},
+            }
+        ],
+        "rule_precedence": [
+            {
+                "statement": "Safety escalation overrides ordinary merge handling.",
+                "source": {"conversation_id": 13},
+            }
+        ],
+        "defaults_and_assumptions": [shared_default],
+        "outstanding_uncertainties": [json.loads(json.dumps(shared_default))],
+        "service_contracts": [
+            {"name": "helpdesk", "description": "Helpdesk service without a schema."},
+            {
+                "name": "helpdesk_merge",
+                "description": "Merge a duplicate ticket.",
+                "input_schema": json.loads(json.dumps(tool_schema)),
+                "source": {"conversation_id": 14, "event": "world_tools"},
+            },
+        ],
+    }
+    messages = build_codegen_messages(
+        mold=mold,
+        product_id="service-desk",
+        version="1.0.0",
+        rule_ids=["T1"],
+        max_output_tokens=16384,
+    )
+    system = messages[0]["content"]
+    prompt_contract, prompt_mold = _prompt_json(system)
+    assert "outstanding_uncertainties" not in prompt_mold
+    assert prompt_mold["defaults_and_assumptions"] == [shared_default]
+    assert prompt_mold["rule_precedence"] == mold["rule_precedence"]
+    assert prompt_mold["rules"] == mold["rules"]
+    assert system.count("Keep a single shared default decision statement.") == 1
+    assert prompt_contract["tool_schemas"]["helpdesk_merge"]["input_schema"] == tool_schema
+    merge_entry = next(
+        entry for entry in prompt_mold["service_contracts"] if entry["name"] == "helpdesk_merge"
+    )
+    assert "input_schema" not in merge_entry
+    assert merge_entry["input_schema_ref"] == "public_contract.tool_schemas.helpdesk_merge.input_schema"
+    assert merge_entry["source"] == {"conversation_id": 14, "event": "world_tools"}
+    plain_entry = next(
+        entry for entry in prompt_mold["service_contracts"] if entry["name"] == "helpdesk"
+    )
+    assert plain_entry == {"name": "helpdesk", "description": "Helpdesk service without a schema."}
+    assert "shared deterministic helper" in system
+    assert "bounded handler" in system
+    assert "16384 output token limit" in system
+
+
+def test_build_codegen_messages_keeps_only_distinct_uncertainties():
+    shared_default = {"id": "D-1", "decision": "Shared default decision."}
+    distinct = {"id": "D-2", "decision": "Distinct outstanding question."}
+    mold = {
+        "product_id": "service-desk",
+        "version": "1.0.0",
+        "rules": [{"id": "T1", "statement": "Resolve tickets."}],
+        "defaults_and_assumptions": [shared_default],
+        "outstanding_uncertainties": [
+            json.loads(json.dumps(shared_default)),
+            distinct,
+            json.loads(json.dumps(distinct)),
+        ],
+        "service_contracts": [{"name": "tickets_resolve", "input_schema": {}}],
+    }
+    messages = build_codegen_messages(
+        mold=mold,
+        product_id="service-desk",
+        version="1.0.0",
+        rule_ids=["T1"],
+    )
+    _contract, prompt_mold = _prompt_json(messages[0]["content"])
+    assert prompt_mold["defaults_and_assumptions"] == [shared_default]
+    assert prompt_mold["outstanding_uncertainties"] == [distinct]
+
+
+def test_build_codegen_repair_messages_drops_cut_off_module_on_truncation():
+    from harness.builders.product_codegen import build_codegen_repair_messages
+
+    base = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "user task"},
+    ]
+    cutoff = "CUT_OFF_MODULE_SENTINEL = 'do not resend'"
+    truncated = build_codegen_repair_messages(
+        base,
+        previous_text=cutoff,
+        error="truncated model output: finish_reason=length output_tokens=16384",
+        truncated=True,
+        max_output_tokens=16384,
+    )
+    assert all(message.get("role") != "assistant" for message in truncated)
+    assert all(cutoff not in message["content"] for message in truncated)
+    assert "truncated" in truncated[-1]["content"]
+    assert "shared deterministic helper" in truncated[-1]["content"]
+    assert "bounded handler" in truncated[-1]["content"]
+    assert "16384 output tokens" in truncated[-1]["content"]
+    complete_invalid = build_codegen_repair_messages(
+        base,
+        previous_text=cutoff,
+        error="syntax error near line 3",
+        truncated=False,
+        max_output_tokens=16384,
+    )
+    assert any(
+        message.get("role") == "assistant" and message.get("content") == cutoff
+        for message in complete_invalid
+    )
+    assert "syntax error near line 3" in complete_invalid[-1]["content"]
+    assert "shared deterministic helper" in complete_invalid[-1]["content"]
 
 
 async def test_freight_build_and_change_order_emit_valid_executable_decisions(
@@ -506,9 +732,15 @@ async def test_non_clinic_invalid_model_output_fails_without_clinic_substitution
     repo = settings.products_dir / "freight"
     assert not (repo / "app" / "decision.py").exists()
     assert await db.get_candidate_release_for_order("order-freight-1") is None
-    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
-    assert len(calls) == 1
-    assert calls[0]["outcome"] == "invalid_output"
+    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(calls) == 2
+    assert all(row["outcome"] == "invalid_output" for row in calls)
+    assert calls[0]["attempt_id"] != calls[1]["attempt_id"]
+    assert {row["attempt_id"] for row in calls} == {
+        "codegen:order-freight-1:attempt-1",
+        "codegen:order-freight-1:attempt-2",
+    }
+    assert all(row["requested_max_tokens"] == 16384 for row in calls)
 
 
 async def test_non_clinic_malformed_model_output_is_repaired_once(
@@ -563,11 +795,19 @@ async def test_non_clinic_malformed_model_output_is_repaired_once(
     assert (settings.products_dir / "freight" / "app" / "decision.py").read_text(
         encoding="utf-8"
     ) == valid_source
-    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
-    assert len(calls) == 1
-    assert calls[0]["outcome"] == "succeeded"
-    assert calls[0]["input_tokens"] == 22
-    assert calls[0]["output_tokens"] == 44
+    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(calls) == 2
+    assert [row["outcome"] for row in calls] == ["invalid_output", "succeeded"]
+    assert calls[0]["attempt_id"] != calls[1]["attempt_id"]
+    assert calls[0]["input_tokens"] == 11
+    assert calls[0]["output_tokens"] == 22
+    assert calls[1]["input_tokens"] == 11
+    assert calls[1]["output_tokens"] == 22
+    assert [attempt["outcome"] for attempt in release["codegen"]["attempts"]] == [
+        "invalid_output",
+        "succeeded",
+    ]
+    assert release["codegen"]["finish_reason"] is None
 
 
 async def test_non_clinic_invalid_change_keeps_previous_decision_and_records_invalid_output(
@@ -599,9 +839,11 @@ async def test_non_clinic_invalid_change_keeps_previous_decision_and_records_inv
     assert (repo / "app" / "decision.py").read_text(encoding="utf-8") == source_v1
     candidate = await db.get_candidate_release_for_order("order-freight-2")
     assert candidate is None
-    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
-    assert len(calls) == 2
-    assert calls[-1]["outcome"] == "invalid_output"
+    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(calls) == 3
+    assert calls[0]["outcome"] == "succeeded"
+    assert [row["outcome"] for row in calls[1:]] == ["invalid_output", "invalid_output"]
+    assert calls[-1]["attempt_id"] != calls[-2]["attempt_id"]
 
 
 async def test_non_clinic_missing_gateway_fails_closed(db: Database, settings: Settings):
@@ -666,9 +908,10 @@ async def test_generated_source_referencing_tool_missing_from_contract_is_reject
         await builder.build(_order(), None)
     assert "unknown client tool freight_dispatch" in str(excinfo.value)
     assert not (settings.products_dir / "freight" / "app" / "decision.py").exists()
-    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build'")
-    assert len(calls) == 1
-    assert calls[0]["outcome"] == "invalid_output"
+    calls = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(calls) == 2
+    assert all(row["outcome"] == "invalid_output" for row in calls)
+    assert calls[0]["attempt_id"] != calls[1]["attempt_id"]
 
 
 def test_validate_decision_source_rejects_schema_invalid_arguments():
@@ -1151,3 +1394,361 @@ async def test_model_gateway_invalid_non_clinic_output_marks_ledger_invalid(
     assert len(calls) == 2
     assert all(row["outcome"] == "invalid_output" for row in calls)
     assert not (settings.products_dir / "freight" / "app" / "decision.py").exists()
+
+
+async def test_build_codegen_length_stop_is_truncated_and_repairs_with_distinct_attempts(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    valid_source = _freight_source("1.0.0", 50000, ("R1", "R2"))
+    cutoff = (
+        "PRODUCT_ID = 'freight'\n"
+        "VERSION = '1.0.0'\n"
+        "RULE_IDS = ('R1', 'R2')\n\n"
+        "def evaluate(delivery, facts):\n"
+        "    return {'status': 'handled'"
+    )
+    transport = _SequencedTransport(
+        [
+            _complete_payload(
+                cutoff,
+                finish_reason="length",
+                prompt_tokens=1000,
+                completion_tokens=16384,
+                cost_usd=0.02,
+            ),
+            _complete_payload(
+                valid_source,
+                finish_reason="stop",
+                prompt_tokens=1200,
+                completion_tokens=450,
+                cost_usd=0.005,
+            ),
+        ]
+    )
+    gateway = _ledger_gateway(db, transport)
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    release = await builder.build(_order(), None)
+    assert len(transport.requests) == 2
+    assert transport.requests[0]["payload"]["max_tokens"] == 16384
+    assert transport.requests[1]["payload"]["max_tokens"] == 16384
+    assert all(
+        message.get("role") != "assistant"
+        for message in transport.requests[1]["payload"]["messages"]
+    )
+    assert all(
+        cutoff not in message["content"]
+        for message in transport.requests[1]["payload"]["messages"]
+    )
+    assert "truncated" in transport.requests[1]["payload"]["messages"][-1]["content"]
+    codegen = release["codegen"]
+    assert codegen["source"] == "model"
+    assert codegen["outcome"] == "succeeded"
+    assert codegen["repair_attempts"] == 1
+    assert codegen["finish_reason"] == "stop"
+    assert codegen["requested_max_tokens"] == 16384
+    assert [attempt["outcome"] for attempt in codegen["attempts"]] == [
+        "truncated",
+        "succeeded",
+    ]
+    first_attempt, second_attempt = codegen["attempts"]
+    assert first_attempt["finish_reason"] == "length"
+    assert first_attempt["requested_max_tokens"] == 16384
+    assert first_attempt["output_tokens"] == 16384
+    assert first_attempt["input_tokens"] == 1000
+    assert first_attempt["latency_ms"] >= 0
+    assert first_attempt["attempt_id"] != second_attempt["attempt_id"]
+    assert "truncated model output" in first_attempt["error"]
+    assert second_attempt["finish_reason"] == "stop"
+    assert codegen["input_tokens"] == 2200
+    assert codegen["output_tokens"] == 16834
+    assert codegen["cost_usd"] == pytest.approx(0.025)
+    rows = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(rows) == 2
+    assert [row["outcome"] for row in rows] == ["truncated", "succeeded"]
+    assert rows[0]["attempt_id"] == "codegen:order-freight-1:attempt-1"
+    assert rows[1]["attempt_id"] == "codegen:order-freight-1:attempt-2"
+    assert rows[0]["finish_reason"] == "length"
+    assert rows[0]["stop_reason"] is None
+    assert rows[0]["requested_max_tokens"] == 16384
+    assert rows[0]["output_tokens"] == 16384
+    assert rows[0]["outcome"] == "truncated"
+    assert rows[1]["finish_reason"] == "stop"
+    assert rows[1]["requested_max_tokens"] == 16384
+    assert rows[1]["output_tokens"] == 450
+    assert (
+        settings.products_dir / "freight" / "app" / "decision.py"
+    ).read_text(encoding="utf-8") == valid_source
+
+
+async def test_build_codegen_missing_finish_reason_at_cap_is_truncated(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    valid_source = _freight_source("1.0.0", 50000, ("R1", "R2"))
+    transport = _SequencedTransport(
+        [
+            _complete_payload(
+                valid_source,
+                finish_reason=None,
+                stop_reason=None,
+                prompt_tokens=900,
+                completion_tokens=16384,
+                cost_usd=0.02,
+            ),
+            _complete_payload(
+                valid_source,
+                finish_reason="stop",
+                prompt_tokens=1000,
+                completion_tokens=300,
+                cost_usd=0.004,
+            ),
+        ]
+    )
+    gateway = _ledger_gateway(db, transport)
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    release = await builder.build(_order(), None)
+    codegen = release["codegen"]
+    assert codegen["outcome"] == "succeeded"
+    assert codegen["repair_attempts"] == 1
+    first_attempt, second_attempt = codegen["attempts"]
+    assert first_attempt["outcome"] == "truncated"
+    assert first_attempt["finish_reason"] is None
+    assert first_attempt["stop_reason"] is None
+    assert first_attempt["requested_max_tokens"] == 16384
+    assert first_attempt["output_tokens"] == 16384
+    assert "truncated model output" in first_attempt["error"]
+    assert second_attempt["outcome"] == "succeeded"
+    assert second_attempt["finish_reason"] == "stop"
+    rows = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert [row["outcome"] for row in rows] == ["truncated", "succeeded"]
+    assert rows[0]["finish_reason"] is None
+    assert rows[0]["stop_reason"] is None
+    assert rows[0]["requested_max_tokens"] == 16384
+    assert rows[0]["attempt_id"] != rows[1]["attempt_id"]
+    assert (
+        settings.products_dir / "freight" / "app" / "decision.py"
+    ).read_text(encoding="utf-8") == valid_source
+
+
+async def test_build_codegen_complete_but_invalid_code_is_not_truncated_and_repairs(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    valid_source = _freight_source("1.0.0", 50000, ("R1", "R2"))
+    invalid_source = (
+        "PRODUCT_ID = 'freight'\n"
+        "VERSION = '1.0.0'\n"
+        "RULE_IDS = ('R1', 'R2')\n\n"
+        "def evaluate(delivery, facts):\n"
+        "    return {\n"
+    )
+    transport = _SequencedTransport(
+        [
+            _complete_payload(
+                invalid_source,
+                finish_reason="stop",
+                prompt_tokens=100,
+                completion_tokens=120,
+                cost_usd=0.002,
+            ),
+            _complete_payload(
+                valid_source,
+                finish_reason="stop",
+                prompt_tokens=120,
+                completion_tokens=300,
+                cost_usd=0.004,
+            ),
+        ]
+    )
+    gateway = _ledger_gateway(db, transport)
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    release = await builder.build(_order(), None)
+    second_messages = transport.requests[1]["payload"]["messages"]
+    assert any(
+        message.get("role") == "assistant" and message.get("content") == invalid_source
+        for message in second_messages
+    )
+    assert "The previous decision module was rejected:" in second_messages[-1]["content"]
+    codegen = release["codegen"]
+    assert codegen["outcome"] == "succeeded"
+    assert codegen["repair_attempts"] == 1
+    assert [attempt["outcome"] for attempt in codegen["attempts"]] == [
+        "invalid_output",
+        "succeeded",
+    ]
+    first_attempt = codegen["attempts"][0]
+    assert first_attempt["finish_reason"] == "stop"
+    assert first_attempt["requested_max_tokens"] == 16384
+    assert first_attempt["error"]
+    assert "truncated" not in first_attempt["error"]
+    rows = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert [row["outcome"] for row in rows] == ["invalid_output", "succeeded"]
+    assert rows[0]["finish_reason"] == "stop"
+    assert rows[0]["output_tokens"] == 120
+    assert rows[0]["attempt_id"] != rows[1]["attempt_id"]
+
+
+async def test_build_codegen_truncated_repair_is_bounded_and_fails_closed(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    transport = _SequencedTransport(
+        [
+            _complete_payload(
+                "PRODUCT_ID = 'freight'\nVERSION = '1.0.0'",
+                finish_reason="length",
+                completion_tokens=16384,
+                cost_usd=0.02,
+            ),
+            _complete_payload(
+                "PRODUCT_ID = 'freight'\nVERSION = '1.0.0'\nRULE_IDS = ('R1', 'R2')",
+                finish_reason="length",
+                completion_tokens=16384,
+                cost_usd=0.02,
+            ),
+        ]
+    )
+    gateway = _ledger_gateway(db, transport)
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    with pytest.raises(BuilderError) as excinfo:
+        await builder.build(_order(), None)
+    assert "truncated model output" in str(excinfo.value)
+    assert len(transport.requests) == 2
+    assert not (settings.products_dir / "freight" / "app" / "decision.py").exists()
+    assert await db.get_candidate_release_for_order("order-freight-1") is None
+    rows = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(rows) == 2
+    assert [row["outcome"] for row in rows] == ["truncated", "truncated"]
+    assert all(row["finish_reason"] == "length" for row in rows)
+    assert all(row["requested_max_tokens"] == 16384 for row in rows)
+    assert rows[0]["attempt_id"] != rows[1]["attempt_id"]
+
+
+async def test_build_codegen_output_limit_configurable_and_unsupported_limit_falls_back(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    valid_source = _freight_source("1.0.0", 50000, ("R1", "R2"))
+    configured_transport = _SequencedTransport(
+        [
+            _complete_payload(
+                valid_source,
+                finish_reason="stop",
+                completion_tokens=400,
+                cost_usd=0.005,
+            )
+        ]
+    )
+    configured_gateway = _ledger_gateway(
+        db,
+        configured_transport,
+        environ={"SIMHOURS_BUILD_MAX_OUTPUT_TOKENS": "12288"},
+    )
+    configured_builder = PlaceholderBuilder(
+        settings, db, codegen_gateway=configured_gateway
+    )
+    configured_release = await configured_builder.build(_order(), None)
+    assert configured_transport.requests[0]["payload"]["max_tokens"] == 12288
+    assert configured_release["codegen"]["requested_max_tokens"] == 12288
+    configured_rows = await db._fetchall(
+        "SELECT * FROM model_calls WHERE stage = 'build' AND order_id = ? ORDER BY id",
+        ("order-freight-1",),
+    )
+    assert len(configured_rows) == 1
+    assert configured_rows[0]["requested_max_tokens"] == 12288
+
+    fallback_mold = _freight_mold("2.0.0", threshold_cents=30000)
+    await db.save_mold(product_id="freight", version="2.0.0", content=fallback_mold)
+    fallback_source = _freight_source("2.0.0", 30000, ("R1", "R2", "R3"))
+    fallback_transport = _SequencedTransport(
+        [
+            _ErrorResponse(400, "max_tokens is too large; maximum is 8192"),
+            _complete_payload(
+                fallback_source,
+                finish_reason="stop",
+                completion_tokens=500,
+                cost_usd=0.006,
+            ),
+        ]
+    )
+    fallback_gateway = ModelGateway(
+        {
+            "openai_base_url": "https://gateway.example.test/v1",
+            "api_key": "test-key",
+            "model": "codegen-model",
+            "budget_usd": 5.0,
+        },
+        environ={},
+        timeout_seconds=120.0,
+        db_path=db.path,
+        run_id="run-freight-2",
+        product_id="freight",
+        order_id="order-freight-2",
+        stage="build",
+        request_id="codegen:order-freight-2",
+        transport=fallback_transport,
+    )
+    fallback_builder = PlaceholderBuilder(settings, db, codegen_gateway=fallback_gateway)
+    fallback_release = await fallback_builder.build(
+        _order(order_id="order-freight-2", run_id="run-freight-2", kind="change"),
+        configured_release,
+    )
+    assert [request["payload"]["max_tokens"] for request in fallback_transport.requests] == [
+        16384,
+        8192,
+    ]
+    codegen = fallback_release["codegen"]
+    assert codegen["outcome"] == "succeeded"
+    assert codegen["requested_max_tokens"] == 16384
+    assert codegen["effective_max_tokens"] == 8192
+    assert [attempt["outcome"] for attempt in codegen["attempts"]] == [
+        "failed",
+        "succeeded",
+    ]
+    assert codegen["attempts"][0]["requested_max_tokens"] == 16384
+    assert codegen["attempts"][0]["finish_reason"] is None
+    assert "max_tokens" in codegen["attempts"][0]["error"]
+    assert codegen["attempts"][1]["requested_max_tokens"] == 8192
+    assert codegen["attempts"][1]["finish_reason"] == "stop"
+    assert codegen["attempts"][0]["attempt_id"] != codegen["attempts"][1]["attempt_id"]
+    rows = await db._fetchall(
+        "SELECT * FROM model_calls WHERE stage = 'build' AND order_id = ? ORDER BY id",
+        ("order-freight-2",),
+    )
+    assert len(rows) == 2
+    assert [row["outcome"] for row in rows] == ["failed", "succeeded"]
+    assert rows[0]["requested_max_tokens"] == 16384
+    assert rows[0]["finish_reason"] is None
+    assert rows[1]["requested_max_tokens"] == 8192
+    assert rows[1]["finish_reason"] == "stop"
+    assert rows[0]["attempt_id"] != rows[1]["attempt_id"]
+
+
+async def test_build_codegen_read_timeout_is_recorded_without_releasing_code(
+    db: Database, settings: Settings
+):
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    await db.save_mold(product_id="freight", version="1.0.0", content=mold)
+    transport = _SequencedTransport([TimeoutError("read timed out after 120s")])
+    gateway = _ledger_gateway(db, transport, timeout_seconds=120.0)
+    builder = PlaceholderBuilder(settings, db, codegen_gateway=gateway)
+    with pytest.raises(BuilderError) as excinfo:
+        await builder.build(_order(), None)
+    assert "timed out" in str(excinfo.value)
+    assert transport.requests[0]["timeout"] == 120.0
+    assert transport.requests[0]["payload"]["max_tokens"] == 16384
+    assert not (settings.products_dir / "freight" / "app" / "decision.py").exists()
+    rows = await db._fetchall("SELECT * FROM model_calls WHERE stage = 'build' ORDER BY id")
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "failed"
+    assert rows[0]["requested_max_tokens"] == 16384
+    assert rows[0]["attempt_id"] == "codegen:order-freight-1:attempt-1"
+    assert rows[0]["finish_reason"] is None
+    assert rows[0]["stop_reason"] is None
+    assert rows[0]["latency_ms"] is not None and rows[0]["latency_ms"] >= 0

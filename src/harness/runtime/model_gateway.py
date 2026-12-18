@@ -20,6 +20,16 @@ from harness.redaction import register_secret
 
 DEFAULT_MODEL_CALL_MAX_USD = 0.05
 READINESS_MARKER = "FORGE_READY"
+DEFAULT_BUILD_MAX_OUTPUT_TOKENS = 16384
+FALLBACK_BUILD_MAX_OUTPUT_TOKENS = 8192
+BUILD_MAX_OUTPUT_TOKENS_ENV_KEYS = (
+    "SIMHOURS_BUILD_MAX_OUTPUT_TOKENS",
+    "SIMHOURS_BUILD_MAX_TOKENS",
+)
+BUILD_MAX_OUTPUT_TOKENS_CONFIG_KEYS = (
+    "build_max_output_tokens",
+    "build_max_tokens",
+)
 _READINESS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _READINESS_LOCK = threading.Lock()
 _READINESS_TTL_SECONDS = 60.0
@@ -56,6 +66,124 @@ class ModelResult:
     raw: dict[str, Any] | None = None
     pricing_status: str = "explicit"
     latency_ms: int = 0
+    finish_reason: str | None = None
+    stop_reason: str | None = None
+    requested_max_tokens: int | None = None
+    attempt_id: str | None = None
+
+
+def _positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value <= 0.0 or not value.is_integer():
+            return None
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = int(text)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None
+
+
+def resolve_build_max_output_tokens(
+    *,
+    environ: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
+) -> int:
+    env = os.environ if environ is None else environ
+    configs: list[Mapping[str, Any]] = []
+    if isinstance(config, Mapping):
+        configs.append(config)
+        for nested_key in ("openai", "anthropic", "provider"):
+            nested = config.get(nested_key)
+            if isinstance(nested, Mapping):
+                configs.append(nested)
+    for cfg in configs:
+        for key in BUILD_MAX_OUTPUT_TOKENS_CONFIG_KEYS:
+            parsed = _positive_int(cfg.get(key))
+            if parsed is not None:
+                return parsed
+    for key in BUILD_MAX_OUTPUT_TOKENS_ENV_KEYS:
+        parsed = _positive_int(_env_value(env, key))
+        if parsed is not None:
+            return parsed
+    return DEFAULT_BUILD_MAX_OUTPUT_TOKENS
+
+
+def is_unsupported_build_limit_error(exc: BaseException) -> bool:
+    code = str(getattr(exc, "code", "") or "").strip().lower()
+    text = str(exc).lower()
+    limit_terms = (
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "max_output",
+        "max tokens",
+        "output tokens",
+        "completion tokens",
+        "token limit",
+    )
+    rejection_terms = (
+        "too large",
+        "too many",
+        "exceed",
+        "maximum",
+        "max allowed",
+        "greater than",
+        "at most",
+        "unsupported",
+        "invalid",
+        "limit",
+        "must be",
+        "range",
+    )
+    if not any(term in text for term in limit_terms):
+        return False
+    if not any(term in text for term in rejection_terms):
+        return False
+    if code and not (
+        code in {"invalid_request", "unsupported_parameter", "invalid_parameter"}
+        or "invalid" in code
+        or code.startswith("http_4")
+    ):
+        return False
+    return True
+
+
+def is_model_output_truncated(
+    *,
+    finish_reason: Any = None,
+    stop_reason: Any = None,
+    output_tokens: Any = None,
+    requested_max_tokens: Any = None,
+) -> bool:
+    finish = _clean_str(finish_reason)
+    stop = _clean_str(stop_reason)
+    finishes = {value.lower() for value in (finish, stop) if value is not None}
+    if finishes & {
+        "length",
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "token_limit",
+        "length_limit",
+    }:
+        return True
+    if finishes:
+        return False
+    limit = _positive_int(requested_max_tokens)
+    produced = _to_int(output_tokens)
+    if limit is None or produced is None:
+        return False
+    return produced >= limit
 
 
 def _http_transport(
@@ -275,6 +403,21 @@ def _anthropic_text(data: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _finish_reasons(data: dict[str, Any]) -> tuple[str | None, str | None]:
+    finish_reason: str | None = None
+    stop_reason: str | None = None
+    choices = data.get("choices")
+    first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    stop_reason = _first_str(data.get("stop_reason"), first.get("stop_reason"))
+    finish_reason = _first_str(
+        first.get("finish_reason"),
+        data.get("finish_reason"),
+    )
+    if finish_reason is None and stop_reason is None:
+        return None, None
+    return finish_reason, stop_reason
+
+
 def _explicit_cost(data: dict[str, Any], usage: dict[str, Any]) -> float | None:
     candidates = (
         data.get("cost_usd"),
@@ -473,6 +616,10 @@ class ModelGateway:
         other_cfg = openai_cfg if provider == "anthropic" else anthropic_cfg
         self._url = _normalise_url(raw_url, provider) if raw_url is not None else None
         self._opencode_session = f"forge-{uuid.uuid4().hex}"
+        self.build_max_output_tokens = resolve_build_max_output_tokens(
+            environ=env,
+            config=cfg,
+        )
         self._api_key = _first_str(
             cfg.get("api_key"),
             cfg.get("key"),
@@ -879,7 +1026,12 @@ class ModelGateway:
             headers["User-Agent"] = "verified-delivery-harness/0.1"
         return headers, payload
 
-    def _build_result(self, data: dict[str, Any], model: str) -> ModelResult:
+    def _build_result(
+        self,
+        data: dict[str, Any],
+        model: str,
+        requested_max_tokens: int | None = None,
+    ) -> ModelResult:
         if self.provider == "anthropic":
             text = _anthropic_text(data)
         else:
@@ -896,6 +1048,7 @@ class ModelGateway:
         safe_cost = _finite_nonnegative(cost) if cost is not None else None
         if safe_cost is None:
             pricing_status = "unknown"
+        finish_reason, stop_reason = _finish_reasons(data)
         return ModelResult(
             text=text,
             model=model,
@@ -905,6 +1058,9 @@ class ModelGateway:
             cost_usd=safe_cost,
             raw=data,
             pricing_status=pricing_status,
+            finish_reason=finish_reason,
+            stop_reason=stop_reason,
+            requested_max_tokens=requested_max_tokens,
         )
 
     def probe_readiness(self, *, timeout_seconds: float = 2.0) -> dict[str, Any]:
@@ -1024,6 +1180,7 @@ class ModelGateway:
         timeout_seconds: float | None = None,
         request_id: str | None = None,
         stage: str | None = None,
+        attempt_id: str | None = None,
     ) -> ModelResult:
         if not self.configured or self._url is None:
             raise GatewayError(
@@ -1094,6 +1251,7 @@ class ModelGateway:
                 order_id=self._order_id,
                 stage=call_stage,
                 request_id=call_request_id,
+                attempt_id=attempt_id,
                 model=chosen_model,
                 input_tokens=0,
                 output_tokens=0,
@@ -1101,6 +1259,9 @@ class ModelGateway:
                 pricing_status="not_billed",
                 latency_ms=max(0, int(round((time.monotonic() - started) * 1000.0))),
                 outcome="failed",
+                finish_reason=None,
+                stop_reason=None,
+                requested_max_tokens=max_tokens,
             )
             raise
         except Exception as exc:
@@ -1121,6 +1282,7 @@ class ModelGateway:
                 order_id=self._order_id,
                 stage=call_stage,
                 request_id=call_request_id,
+                attempt_id=attempt_id,
                 model=chosen_model,
                 input_tokens=0,
                 output_tokens=0,
@@ -1128,6 +1290,9 @@ class ModelGateway:
                 pricing_status="not_billed",
                 latency_ms=max(0, int(round((time.monotonic() - started) * 1000.0))),
                 outcome="failed",
+                finish_reason=None,
+                stop_reason=None,
+                requested_max_tokens=max_tokens,
             )
             raise GatewayError(
                 f"model gateway transport failed: {detail}",
@@ -1136,7 +1301,11 @@ class ModelGateway:
             ) from None
         try:
             data = self._decode_response(response)
-            result = self._build_result(data, chosen_model)
+            result = self._build_result(
+                data,
+                chosen_model,
+                requested_max_tokens=max_tokens,
+            )
         except GatewayError:
             self._finish_in_memory(bound, 0.0)
             self._record_call(
@@ -1146,6 +1315,7 @@ class ModelGateway:
                 order_id=self._order_id,
                 stage=call_stage,
                 request_id=call_request_id,
+                attempt_id=attempt_id,
                 model=chosen_model,
                 input_tokens=0,
                 output_tokens=0,
@@ -1153,10 +1323,14 @@ class ModelGateway:
                 pricing_status="not_billed",
                 latency_ms=max(0, int(round((time.monotonic() - started) * 1000.0))),
                 outcome="failed",
+                finish_reason=None,
+                stop_reason=None,
+                requested_max_tokens=max_tokens,
             )
             raise
         latency_ms = max(0, int(round((time.monotonic() - started) * 1000.0)))
         result.latency_ms = latency_ms
+        result.attempt_id = attempt_id
         self._finish_in_memory(bound, result.cost_usd)
         self._record_call(
             reservation_id=reservation_id,
@@ -1165,6 +1339,7 @@ class ModelGateway:
             order_id=self._order_id,
             stage=call_stage,
             request_id=call_request_id,
+            attempt_id=attempt_id,
             model=result.model,
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
@@ -1172,6 +1347,9 @@ class ModelGateway:
             pricing_status=result.pricing_status,
             latency_ms=latency_ms,
             outcome="succeeded",
+            finish_reason=result.finish_reason,
+            stop_reason=result.stop_reason,
+            requested_max_tokens=max_tokens,
         )
         return result
 
@@ -1191,6 +1369,10 @@ class ModelGateway:
         pricing_status: str,
         latency_ms: int,
         outcome: str,
+        attempt_id: str | None = None,
+        finish_reason: str | None = None,
+        stop_reason: str | None = None,
+        requested_max_tokens: int | None = None,
     ) -> None:
         if self._state is None or not self._state.available or not run_id:
             return
@@ -1200,6 +1382,7 @@ class ModelGateway:
             order_id=order_id,
             stage=stage,
             request_id=request_id,
+            attempt_id=attempt_id,
             model=model,
             provider=self.provider,
             input_tokens=input_tokens,
@@ -1209,6 +1392,9 @@ class ModelGateway:
             latency_ms=latency_ms,
             outcome=outcome,
             reservation_id=reservation_id,
+            finish_reason=finish_reason,
+            stop_reason=stop_reason,
+            requested_max_tokens=requested_max_tokens,
         )
 
 
