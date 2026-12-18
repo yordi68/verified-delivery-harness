@@ -3511,8 +3511,9 @@ def public_contract(
             + " in sequence order with the main action (for example "
             + companion_sequence_guidance
             + ", solved when the work is complete or pending while waiting for approval or the "
-            "customer). Do not require or emit reply/status companions on approval-request or "
-            "deferred pending plans, denied approval plans, escalation pending-only plans, or "
+            "customer). Never emit reply/status companions on approval-request or "
+            "deferred pending plans, denied approval plans, escalation pending-only plans (an "
+            "escalation plan emits ONLY the pending status action, never a reply), or "
             "duplicate merge plans; a merged duplicate prohibits reply. allowed_companion_tools "
             "lists companions that may be emitted where permitted."
         ),
@@ -3767,7 +3768,8 @@ def build_codegen_messages(
         + " on every handled ticket.created plan that emits a permitted mutating action (including approved "
         "outcomes, payment, subscription, swap and address actions), solved when complete "
         "or pending while waiting; do not emit them for approval-request/deferred pending plans, denied "
-        "approvals, escalation pending-only plans, or duplicate merge (a merged duplicate prohibits reply). Follow "
+        "approvals, escalation pending-only plans (emit only the pending status action, never helpdesk_reply), "
+        "or duplicate merge (a merged duplicate prohibits reply). Follow "
         "evaluate_contract.record_search_resolution for generic record search resolution: when a duplicate "
         "rule applies and the payload or ticket has no other ticket id, call "
         + prompt_search_tool

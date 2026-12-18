@@ -1103,23 +1103,38 @@ class PlaceholderBuilder:
             outcome = "invalid_model_output_fallback"
             codegen_source = "deterministic_template_after_invalid_model_output"
         else:
-            repair_messages = build_codegen_repair_messages(
-                messages,
-                previous_text=parsed["text"],
-                error=first_error,
-                truncated=first_outcome == "truncated",
-                max_output_tokens=build_limit,
+            previous_text = parsed["text"]
+            previous_error = first_error
+            truncated_output = first_outcome == "truncated"
+            max_repairs = (
+                2
+                if str(first_error).startswith("behavioral gate failed")
+                else 1
             )
-            repaired = await call_with_fallback(repair_messages)
-            repair_attempts = 1
-            repair_source, repair_outcome, repair_error = await classify_candidate(repaired)
-            await store_attempt(repaired, repair_outcome, repair_error or None)
-            if repair_outcome == "succeeded" and repair_source is not None:
-                source = repair_source
-                outcome = "succeeded"
-                codegen_source = "model"
-                error_text = ""
-            else:
+            source = None
+            repair_error = ""
+            for repair_index in range(1, max_repairs + 1):
+                repair_attempts = repair_index
+                repair_messages = build_codegen_repair_messages(
+                    messages,
+                    previous_text=previous_text,
+                    error=previous_error,
+                    truncated=truncated_output,
+                    max_output_tokens=build_limit,
+                )
+                repaired = await call_with_fallback(repair_messages)
+                repair_source, repair_outcome, repair_error = await classify_candidate(repaired)
+                await store_attempt(repaired, repair_outcome, repair_error or None)
+                if repair_outcome == "succeeded" and repair_source is not None:
+                    source = repair_source
+                    outcome = "succeeded"
+                    codegen_source = "model"
+                    error_text = ""
+                    break
+                previous_text = repaired["text"]
+                previous_error = repair_error
+                truncated_output = repair_outcome == "truncated"
+            if source is None:
                 error_text = repair_error
                 raise BuilderError(
                     f"model code generation for non-clinic product {product_id!r} was invalid: {error_text}"
