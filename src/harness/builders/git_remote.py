@@ -457,6 +457,24 @@ def ensure_github_repository(
         raise GitRemoteError(safe) from None
 
 
+def _issue_marker_matches(body: Any, marker: str, *, allow_legacy_order_marker: bool) -> bool:
+    text = str(body or "")
+    if not marker:
+        return False
+    if marker in text:
+        return True
+    lines = [line.strip() for line in marker.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    order_marker = lines[0]
+    run_marker = lines[1]
+    if order_marker in text and run_marker in text:
+        return True
+    if allow_legacy_order_marker and order_marker in text and "<!-- forge-issue run_id=" not in text:
+        return True
+    return False
+
+
 def find_or_create_github_issue(
     owner: str,
     repo: str,
@@ -465,6 +483,7 @@ def find_or_create_github_issue(
     title: str,
     body: str,
     marker: str,
+    allow_legacy_order_marker: bool = False,
 ) -> dict[str, Any]:
     secrets = [token, quote(token, safe=""), quote_plus(token)]
     owner_q = quote(owner, safe="")
@@ -487,7 +506,11 @@ def find_or_create_github_issue(
                     if not isinstance(item, dict) or item.get("pull_request") is not None:
                         continue
                     raw_body = item.get("body")
-                    if isinstance(raw_body, str) and marker in raw_body:
+                    if _issue_marker_matches(
+                        raw_body,
+                        marker,
+                        allow_legacy_order_marker=allow_legacy_order_marker,
+                    ):
                         number = item.get("number")
                         if isinstance(number, int) and not isinstance(number, bool):
                             ref = f"#{number}"

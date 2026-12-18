@@ -80,7 +80,10 @@ class PlaceholderBuilder:
         existing = await self.db.get_candidate_release_for_order(order["order_id"])
         if existing is not None:
             metadata = await self._load_metadata(existing["product_id"], existing["version"])
-            issue = await self._find_issue(order["product_id"], self._order_marker(order["order_id"]))
+            issue = await self._find_issue(
+                order["product_id"],
+                self._order_marker(order["order_id"], order.get("run_id")),
+            )
             if metadata:
                 merged = dict(metadata)
                 if issue is None:
@@ -255,8 +258,29 @@ class PlaceholderBuilder:
         return enriched
 
     @staticmethod
-    def _order_marker(order_id: str) -> str:
-        return f"<!-- forge-issue order_id={order_id} -->"
+    def _order_marker(order_id: str, run_id: str | None = None) -> str:
+        marker = f"<!-- forge-issue order_id={order_id} -->"
+        if isinstance(run_id, str) and run_id.strip():
+            marker += f"\n<!-- forge-issue run_id={run_id.strip()} -->"
+        return marker
+
+    @staticmethod
+    def _marker_matches(body: str, marker: str, *, allow_legacy: bool = False) -> bool:
+        text = str(body or "")
+        if not marker:
+            return False
+        if marker in text:
+            return True
+        lines = [line.strip() for line in marker.splitlines() if line.strip()]
+        if len(lines) < 2:
+            return False
+        order_marker = lines[0]
+        run_marker = lines[1]
+        if order_marker in text and run_marker in text:
+            return True
+        if allow_legacy and order_marker in text and "<!-- forge-issue run_id=" not in text:
+            return True
+        return False
 
     @staticmethod
     def _generated_files(version: str, issue_number: Any, forge_product: bool) -> list[str]:
@@ -342,6 +366,8 @@ class PlaceholderBuilder:
         product_id: str,
         marker: str | None = None,
         issue_ref: str | None = None,
+        *,
+        allow_legacy_issue_marker: bool = False,
     ) -> dict[str, Any] | None:
         try:
             rows = await self.db._fetchall(
@@ -354,7 +380,9 @@ class PlaceholderBuilder:
         if marker_text:
             for row in rows:
                 body = str(row["body"] or "")
-                if marker_text not in body:
+                if not self._marker_matches(
+                    body, marker_text, allow_legacy=allow_legacy_issue_marker
+                ):
                     continue
                 issue = self._issue_from_row(row)
                 if issue is not None:
@@ -405,8 +433,9 @@ class PlaceholderBuilder:
         using_discovery_mold: bool,
     ) -> tuple[dict[str, Any], bool]:
         order_id = str(order["order_id"])
-        marker = self._order_marker(order_id)
-        existing = await self._find_issue(product_id, marker)
+        run_id = str(order.get("run_id") or "")
+        marker = self._order_marker(order_id, run_id)
+        existing = await self._find_issue(product_id, marker, allow_legacy_issue_marker=True)
         if existing is not None and str(existing.get("url") or "").strip():
             return existing, False
         subject = f"{product_id}: {order.get('kind') or 'order'} {order_id}"
@@ -465,6 +494,10 @@ class PlaceholderBuilder:
                         raise BuilderError(redact_text(str(exc))[:500]) from None
                     repo_ensured = True
                     try:
+                        legacy_existing = bool(
+                            existing is not None
+                            and "<!-- forge-issue run_id=" not in str(existing.get("body") or "")
+                        )
                         github_info = find_or_create_github_issue(
                             resolved.owner,
                             resolved.repo,
@@ -472,6 +505,7 @@ class PlaceholderBuilder:
                             title=subject,
                             body=body,
                             marker=marker,
+                            allow_legacy_order_marker=legacy_existing,
                         )
                     except GitRemoteError as exc:
                         raise BuilderError(redact_text(str(exc))[:500]) from None
@@ -508,6 +542,18 @@ class PlaceholderBuilder:
                 "url": url,
             }, repo_ensured
         if existing is not None:
+            existing_body = str(existing.get("body") or "")
+            if run_id and f"<!-- forge-issue run_id={run_id} -->" not in existing_body:
+                updated_body = existing_body.rstrip() + "\n" + f"<!-- forge-issue run_id={run_id} -->\n"
+                await self._update_issue(
+                    int(existing["row_id"]),
+                    issue_ref=str(existing.get("ref") or ""),
+                    title=str(existing.get("title") or subject),
+                    body=updated_body,
+                    url=str(existing.get("url") or ""),
+                )
+                existing = dict(existing)
+                existing["body"] = updated_body
             return existing, False
         max_number = 0
         try:

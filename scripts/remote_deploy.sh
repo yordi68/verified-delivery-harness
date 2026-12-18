@@ -48,7 +48,15 @@ die() {
 
 [ -f "$ENV_FILE" ] || die "env file not found: $ENV_FILE"
 [ -r "$ENV_FILE" ] || die "env file not readable: $ENV_FILE"
-[ -d "$WORK_VOLUME" ] || die "work volume directory not found: $WORK_VOLUME"
+[[ "$WORK_VOLUME" = /* ]] || die "WORK_VOLUME must be an absolute path: $WORK_VOLUME"
+[[ "$WORK_VOLUME" =~ ^/[A-Za-z0-9_.@+/=-]+$ ]] || die "invalid WORK_VOLUME: $WORK_VOLUME"
+case "/$WORK_VOLUME/" in
+  */../*|*/./*) die "WORK_VOLUME must not contain relative segments: $WORK_VOLUME" ;;
+esac
+if [ ! -e "$WORK_VOLUME" ]; then
+  mkdir -p "$WORK_VOLUME" || die "failed to create work volume directory: $WORK_VOLUME"
+fi
+[ -d "$WORK_VOLUME" ] || die "work volume path is not a directory: $WORK_VOLUME"
 
 command -v docker >/dev/null 2>&1 || die "docker is not installed or not in PATH"
 docker info >/dev/null 2>&1 || die "cannot talk to Docker daemon as $(id -un 2>/dev/null || echo current-user); check docker group membership"
@@ -86,9 +94,11 @@ docker image inspect "$IMAGE_TAG" >/dev/null 2>&1 || die "built image $IMAGE_TAG
 
 CONTAINER_EXISTS=0
 PREVIOUS_IMAGE=""
+PREVIOUS_WORK_VOLUME=""
 if docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; then
   CONTAINER_EXISTS=1
   PREVIOUS_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
+  PREVIOUS_WORK_VOLUME="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/work"}}{{.Source}}{{end}}{{end}}' "$CONTAINER_NAME" 2>/dev/null || true)"
 fi
 
 http_get() {
@@ -124,11 +134,12 @@ wait_for_health() {
 
 run_container() {
   local image="$1"
+  local volume="${2:-$WORK_VOLUME}"
   docker run -d \
     --name "$CONTAINER_NAME" \
     --restart unless-stopped \
     --env-file "$ENV_FILE" \
-    -v "$WORK_VOLUME:/work" \
+    -v "$volume:/work" \
     -p "$HOST_BIND" \
     "$image"
 }
@@ -144,14 +155,15 @@ rollback() {
     echo "remote_deploy: ERROR: no previous image available for rollback" >&2
     return 1
   fi
-  log "Rolling back to previous image: $PREVIOUS_IMAGE"
+  local rollback_volume="${PREVIOUS_WORK_VOLUME:-$WORK_VOLUME}"
+  log "Rolling back to previous image: $PREVIOUS_IMAGE (work volume: $rollback_volume)"
   local rollback_id
-  if ! rollback_id="$(run_container "$PREVIOUS_IMAGE")"; then
+  if ! rollback_id="$(run_container "$PREVIOUS_IMAGE" "$rollback_volume")"; then
     echo "remote_deploy: ERROR: failed to start previous image $PREVIOUS_IMAGE" >&2
     return 1
   fi
   if wait_for_health "$rollback_id"; then
-    log "Rollback succeeded: container $CONTAINER_NAME ($rollback_id) running $PREVIOUS_IMAGE and healthy at $HEALTH_URL"
+    log "Rollback succeeded: container $CONTAINER_NAME ($rollback_id) running $PREVIOUS_IMAGE and healthy at $HEALTH_URL with work volume $rollback_volume"
     return 0
   fi
   echo "remote_deploy: ERROR: rollback container failed health check" >&2
@@ -159,9 +171,9 @@ rollback() {
   return 1
 }
 
-log "Deploying $IMAGE_TAG into container $CONTAINER_NAME (local health: $HEALTH_URL)"
+log "Deploying $IMAGE_TAG into container $CONTAINER_NAME (local health: $HEALTH_URL, work volume: $WORK_VOLUME)"
 if [ "$CONTAINER_EXISTS" = "1" ]; then
-  log "Removing existing container $CONTAINER_NAME (previous image: ${PREVIOUS_IMAGE:-unknown})"
+  log "Removing existing container $CONTAINER_NAME (previous image: ${PREVIOUS_IMAGE:-unknown}, previous work volume: ${PREVIOUS_WORK_VOLUME:-unmounted})"
   if ! docker rm -f "$CONTAINER_NAME" >/dev/null; then
     die "failed to remove existing container $CONTAINER_NAME"
   fi
@@ -179,6 +191,9 @@ if wait_for_health "$NEW_CONTAINER_ID"; then
   log "Local health URL: $HEALTH_URL"
   if [ -n "$PREVIOUS_IMAGE" ]; then
     log "Previous image kept for manual rollback: $PREVIOUS_IMAGE"
+  fi
+  if [ -n "$PREVIOUS_WORK_VOLUME" ]; then
+    log "Original work volume preserved for rollback: $PREVIOUS_WORK_VOLUME"
   fi
   exit 0
 fi
