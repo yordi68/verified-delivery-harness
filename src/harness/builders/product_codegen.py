@@ -3276,6 +3276,15 @@ def public_contract(
             "contain only read-only lookup tools; never place a mutating or action tool in lookup; every "
             "mutating or action tool call belongs in actions."
         ),
+        "record_resolution": (
+            "If delivery.payload carries an identifier such as ticket_id, order_id or subscription_id and the "
+            "client exposes a read-only get/lookup tool for that record, return that lookup first and classify "
+            "the intent from the fetched record fields (for example ticket text, status, merged_into, order "
+            "packed or flags, subscription allergens, meals and delivery date). Never assume record fields are "
+            "echoed in the payload. Also execute every read-only lookup listed for the matching rule in "
+            "delivery_kind_action_policy[kind].required_lookups_by_rule before emitting its action or approval "
+            "request."
+        ),
         "lookup_tools": list(read_only_tools),
         "action_arguments": (
             "String values may use {{tool.field}} placeholders resolved from prior lookup and action steps; "
@@ -3502,7 +3511,10 @@ def build_codegen_messages(
         "together with cancel/delete/void) unless the discovered rules explicitly require that sequence, and "
         "preserve legitimate companion actions that a rule explicitly requires. lookup may contain only "
         "read-only lookup tools; never place a mutating or action tool in lookup; every mutating or action "
-        "tool call belongs in actions. Before emitting an action for a rule, execute every read-only lookup "
+        "tool call belongs in actions. Before classifying an intent or emitting an action, resolve any payload "
+        "identifier through its read-only record lookup tool (such as ticket_id through helpdesk_get_ticket) and "
+        "classify from the fetched record fields, never from the payload alone. Before emitting an action for a "
+        "rule, execute every read-only lookup "
         "listed for that rule in evaluate_contract.delivery_kind_action_policy[kind].required_lookups_by_rule, "
         "and treat evaluate_contract.delivery_kind_action_policy[kind].approval_required_tools as needing approval "
         "before the action. Respect discovered service "

@@ -1292,10 +1292,14 @@ def test_public_contract_exposes_per_kind_policy_and_empty_kind_guidance():
     assert policy["ticket.requested"] == {
         "allowed_mutating_tools": ["tickets_resolve"],
         "allowed_tools": ["tickets_resolve"],
+        "approval_required_tools": [],
+        "required_lookups_by_rule": [],
     }
     assert policy["customer_request"] == {
         "allowed_mutating_tools": [],
         "allowed_tools": [],
+        "approval_required_tools": [],
+        "required_lookups_by_rule": [],
     }
     combined = "\n".join(
         message["content"]
