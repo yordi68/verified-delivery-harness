@@ -330,8 +330,7 @@ def _answer_question(persona_id: str, question: str) -> str:
         if any(x in q for x in ("ticket state", "ticket status", "status", "reply", "replies", "state")):
             parts.append(
                 "Reply on the active ticket with helpdesk_reply, then set the status with helpdesk_set_status: "
-                "solved when the work is complete, pending while waiting for approval or the customer; never "
-                "reply on a merged duplicate."
+                "solved when the work is complete, pending while waiting for approval or the customer."
             )
         if not parts:
             parts.append("I run customer care; I set up our helpdesk and saved replies. I look after the helpdesk; how we talk to customers.")
