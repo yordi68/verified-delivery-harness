@@ -18,6 +18,7 @@ _ALLOWED_IMPORTS = frozenset(
         "math",
         "re",
         "typing",
+        "zoneinfo",
     }
 )
 _DISALLOWED_NAMES = frozenset(
@@ -3381,6 +3382,7 @@ def public_contract(
             "contain only read-only lookup tools; never place a mutating or action tool in lookup; every "
             "mutating or action tool call belongs in actions."
         ),
+        "allowed_imports": sorted(_ALLOWED_IMPORTS),
         "identifier_lookup_tools": identifier_lookup_tools,
         "record_resolution": (
             "At the very start of evaluate() for a delivery kind with actions, check "
@@ -3651,7 +3653,8 @@ def build_codegen_messages(
         "Forge codegen task: app.decision. "
         "Return only executable pure Python source code, with no markdown fences and no prose. "
         "The code must not read files, environment variables, network, credentials, or processes, "
-        "and must not contain secrets or examiner data. "
+        "and must not contain secrets or examiner data. Use only standard-library imports listed in "
+        "evaluate_contract.allowed_imports. "
         "It must define PRODUCT_ID, VERSION, RULE_IDS and evaluate(delivery, facts) exactly as described "
         "by the public contract, using only the supplied client mold and the public contract. "
         "facts.approval always includes product_id, includes amount_cents when the pending plan provided one, "
