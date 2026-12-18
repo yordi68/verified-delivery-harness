@@ -10,6 +10,7 @@ import uuid
 from harness.discovery.coverage import CATEGORIES
 from harness.discovery.mold import validate_mold_traceability
 from harness.sim.contract_check import HALDEN_CHANGE_TEXT, FrontDoorClient, LocalWorld
+from harness.sim.fake_model_gateway import FakeGatewayProcess
 from harness.sim.world_server import DEFAULT_CLIENT_NAME, DEFAULT_REQUEST_TEXT
 from harness.storage.database import Database
 from tests.helpers import TEST_SECRET, HarnessProcess
@@ -56,9 +57,9 @@ async def test_discovery_flow_new_product_and_change_order(tmp_path):
     new_order_id = f"discovery-new-{suffix}"
     change_order_id = f"discovery-change-{suffix}"
 
-    async with LocalWorld() as world:
+    async with LocalWorld() as world, FakeGatewayProcess() as gateway:
         world_info = _world_payload(world)
-        server = HarnessProcess(work)
+        server = HarnessProcess(work, extra_env=gateway.openai_env())
         server.start()
         try:
             async with FrontDoorClient(server.mcp_url, TEST_SECRET) as client:

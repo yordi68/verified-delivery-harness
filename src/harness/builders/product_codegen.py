@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import re
 from typing import Any
@@ -306,6 +307,599 @@ def _extract_fee_from_text(text: str, sf: dict[str, Any], rule: dict[str, Any]) 
         if value is not None:
             return value, value == 0
     return None, False
+
+
+_FACTORY_TOOL_NAMES = frozenset(
+    {
+        "view",
+        "ask_person",
+        "world_brief",
+        "world_ask",
+        "world_clock",
+        "world_refresh",
+        "practice_reset",
+        "mark_build_complete",
+        "report_change_live",
+    }
+)
+_CLINIC_TOKENS = (
+    "clinic",
+    "appointment",
+    "patient",
+    "booking",
+    "slot",
+    "waitlist",
+    "coordinator",
+    "reschedul",
+    "scheduling",
+    "dentist",
+    "dental",
+    "practitioner",
+)
+_LEGACY_CLINIC_TOOL_NAMES = (
+    "clinic_get_request",
+    "appointments_book",
+    "appointments_waitlist",
+    "billing_charge_late_fee",
+    "notifications_send_confirmation",
+    "notifications_send_reminder",
+    "teamchat_request_approval",
+)
+_LEGACY_CLINIC_TOOL_DESCRIPTIONS = {
+    "clinic_get_request": "Fetch an appointment request by request_id.",
+    "appointments_book": "Book an appointment slot for a patient.",
+    "appointments_waitlist": "Add a patient to the waitlist when no slot is available.",
+    "billing_charge_late_fee": "Charge a late cancellation fee to a patient.",
+    "notifications_send_confirmation": "Send an appointment confirmation notification.",
+    "notifications_send_reminder": "Send an appointment reminder notification.",
+    "teamchat_request_approval": "Request coordinator approval in a team chat channel.",
+}
+_ACTION_PLACEHOLDER_RE = re.compile(r"^\{\{\s*[A-Za-z0-9_.-]+\s*\}\}$")
+
+
+def is_factory_tool(name: Any) -> bool:
+    lowered = str(name or "").strip().lower()
+    return lowered in _FACTORY_TOOL_NAMES or lowered.startswith("world_")
+
+
+def _mold_text(mold: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("product_id", "client_name", "kind", "request_text", "title", "description"):
+        value = mold.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    source_request = mold.get("source_request")
+    if isinstance(source_request, dict):
+        for key in ("text", "request_text", "description"):
+            value = source_request.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+    elif isinstance(source_request, str) and source_request.strip():
+        parts.append(source_request)
+    for entry in mold.get("delivery_types") or []:
+        if isinstance(entry, dict):
+            for key in ("kind", "name", "description"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+    for rule in mold.get("rules") or []:
+        if not isinstance(rule, dict):
+            continue
+        for key in ("name", "statement", "text", "description", "action", "category"):
+            value = rule.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+        facts = rule.get("structured_facts")
+        if isinstance(facts, dict):
+            for key in ("change_notes", "raw", "delivery_window"):
+                value = facts.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+    for entry in mold.get("service_contracts") or []:
+        if isinstance(entry, dict):
+            for key in ("name", "description"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+    for entry in mold.get("change_history") or []:
+        if isinstance(entry, dict):
+            for key in ("summary", "change_notes", "notes", "statement"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+    return " ".join(parts).lower()
+
+
+def is_clinic_mold(mold: dict[str, Any] | None) -> bool:
+    if not isinstance(mold, dict):
+        return False
+    text = _mold_text(mold)
+    return any(token in text for token in _CLINIC_TOKENS)
+
+
+def _legacy_clinic_tool_specs() -> dict[str, dict[str, Any]]:
+    specs: dict[str, dict[str, Any]] = {}
+    for name in _LEGACY_CLINIC_TOOL_NAMES:
+        specs[name] = {
+            "description": _LEGACY_CLINIC_TOOL_DESCRIPTIONS.get(name, ""),
+            "input_schema": {"type": "object"},
+        }
+    return specs
+
+
+def _contract_tool_schema(entry: dict[str, Any]) -> dict[str, Any] | None:
+    for key in ("input_schema", "inputSchema", "schema"):
+        if key not in entry:
+            continue
+        value = entry.get(key)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("{"):
+                try:
+                    parsed = json.loads(stripped)
+                except ValueError:
+                    return {}
+                return copy.deepcopy(parsed) if isinstance(parsed, dict) else {}
+            return {}
+        if isinstance(value, dict):
+            return copy.deepcopy(value)
+        return {}
+    return None
+
+
+def _client_tool_specs(service_contracts: Any) -> dict[str, dict[str, Any]]:
+    specs: dict[str, dict[str, Any]] = {}
+    if not isinstance(service_contracts, list):
+        return specs
+    for entry in service_contracts:
+        if not isinstance(entry, dict):
+            continue
+        raw_name = entry.get("name") or entry.get("tool") or entry.get("id")
+        if not isinstance(raw_name, str):
+            continue
+        name = raw_name.strip()
+        if not name or is_factory_tool(name):
+            continue
+        schema = _contract_tool_schema(entry)
+        if schema is None:
+            continue
+        description = entry.get("description")
+        specs[name] = {
+            "description": str(description) if description is not None else "",
+            "input_schema": schema,
+        }
+    return specs
+
+
+def _contract_schema_map(contract_or_schemas: Any) -> dict[str, Any]:
+    if isinstance(contract_or_schemas, dict):
+        schemas = contract_or_schemas.get("tool_schemas")
+        if isinstance(schemas, dict):
+            return schemas
+        if "world_tools" in contract_or_schemas or "client_tools" in contract_or_schemas:
+            names = contract_or_schemas.get("client_tools")
+            if not isinstance(names, list):
+                names = contract_or_schemas.get("world_tools")
+            if isinstance(names, list):
+                return {
+                    str(name): {"description": "", "input_schema": {}}
+                    for name in names
+                    if isinstance(name, str) and name.strip()
+                }
+            return {}
+        return contract_or_schemas
+    return {}
+
+
+def _schema_for_tool(tool_name: str, schemas: dict[str, Any]) -> dict[str, Any]:
+    spec = schemas.get(tool_name)
+    if isinstance(spec, dict):
+        if isinstance(spec.get("input_schema"), dict):
+            return spec["input_schema"]
+        if isinstance(spec.get("inputSchema"), dict):
+            return spec["inputSchema"]
+        if any(key in spec for key in ("type", "properties", "required", "additionalProperties", "items", "anyOf", "oneOf")):
+            return spec
+    return {}
+
+
+def _json_type_matches(value: Any, expected: str) -> bool:
+    expected = str(expected or "").strip().lower()
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _validate_value_against_schema(value: Any, schema: Any, path: str) -> None:
+    if not isinstance(schema, dict) or not schema:
+        return
+    for union_key in ("anyOf", "oneOf"):
+        options = schema.get(union_key)
+        if isinstance(options, list) and options:
+            last_error: Exception | None = None
+            for option in options:
+                try:
+                    _validate_value_against_schema(value, option, path)
+                    return
+                except ValueError as exc:
+                    last_error = exc
+            if last_error is not None:
+                raise ValueError(f"argument {path} does not match any allowed schema: {last_error}") from None
+            return
+    if "const" in schema and value != schema.get("const"):
+        raise ValueError(f"argument {path} must equal {schema.get('const')!r}")
+    enum = schema.get("enum")
+    if isinstance(enum, list) and enum and value not in enum:
+        raise ValueError(f"argument {path} must be one of {enum!r}")
+    if isinstance(value, str) and _ACTION_PLACEHOLDER_RE.match(value.strip()):
+        return
+    expected_type = schema.get("type")
+    if (
+        expected_type is None
+        and any(key in schema for key in ("properties", "required", "additionalProperties"))
+    ):
+        expected_type = "object"
+    elif expected_type is None and "items" in schema:
+        expected_type = "array"
+    if isinstance(expected_type, list):
+        types = [str(item) for item in expected_type]
+        if not any(_json_type_matches(value, item) for item in types):
+            raise ValueError(f"argument {path} must be of type {expected_type!r}")
+    elif isinstance(expected_type, str) and expected_type.strip():
+        if not _json_type_matches(value, expected_type):
+            raise ValueError(f"argument {path} must be of type {expected_type}")
+    if isinstance(value, dict):
+        properties = schema.get("properties")
+        props = properties if isinstance(properties, dict) else {}
+        required = schema.get("required")
+        if isinstance(required, list):
+            for key in required:
+                if isinstance(key, str) and key not in value:
+                    raise ValueError(f"argument {path} is missing required key {key}")
+        additional = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            key_text = str(key)
+            child_path = f"{path}.{key_text}"
+            if key_text in props:
+                _validate_value_against_schema(item, props[key_text], child_path)
+            elif additional is False:
+                raise ValueError(f"argument {path} has unknown key {key_text}")
+            elif isinstance(additional, dict):
+                _validate_value_against_schema(item, additional, child_path)
+    elif isinstance(value, list):
+        items = schema.get("items")
+        if isinstance(items, dict):
+            for index, item in enumerate(value):
+                _validate_value_against_schema(item, items, f"{path}[{index}]")
+
+
+def validate_tool_arguments(
+    tool_name: str,
+    arguments: Any,
+    contract_or_schemas: Any,
+) -> None:
+    name = str(tool_name or "").strip()
+    if not name:
+        raise ValueError("tool name is required")
+    if is_factory_tool(name):
+        raise ValueError(f"factory tool {name} is not a client tool")
+    schemas = _contract_schema_map(contract_or_schemas)
+    if name not in schemas:
+        raise ValueError(f"unknown client tool {name}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ValueError(f"arguments for tool {name} must be an object")
+    schema = _schema_for_tool(name, schemas)
+    _validate_value_against_schema(arguments, schema, f"{name}.arguments")
+
+
+def _validate_plan_output_shape(plan: Any, contract: dict[str, Any]) -> None:
+    if not isinstance(plan, dict):
+        raise ValueError("decision evaluate() must return an object")
+    try:
+        json.dumps(plan, ensure_ascii=False, default=str)
+    except Exception as exc:
+        raise ValueError(f"decision evaluate() returned a non-serializable plan: {exc}") from None
+    schemas = _contract_schema_map(contract)
+    allowed_names = {str(name) for name in schemas.keys()}
+    if "status" in plan and plan.get("status") is not None:
+        status = str(plan.get("status")).strip().lower()
+        if status not in {"handled", "deferred", "rejected"}:
+            raise ValueError(f"decision plan status is invalid: {plan.get('status')!r}")
+    if "requires_approval" in plan and not isinstance(plan.get("requires_approval"), bool):
+        raise ValueError("decision plan requires_approval must be a boolean")
+    for field in ("allowed_tools", "forbidden_tools", "required_tools"):
+        if field not in plan or plan.get(field) is None:
+            continue
+        value = plan.get(field)
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"decision plan field {field} must be a list of tool names")
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"decision plan field {field} must contain tool name strings")
+            tool = item.strip()
+            if is_factory_tool(tool) or tool not in allowed_names:
+                raise ValueError(f"decision plan field {field} references non-client tool {tool}")
+    for field in ("lookup", "actions"):
+        if field not in plan or plan.get(field) is None:
+            continue
+        if not isinstance(plan.get(field), list):
+            raise ValueError(f"decision plan field {field} must be a list")
+    if "amount_cents" in plan and plan.get("amount_cents") is not None:
+        amount = plan.get("amount_cents")
+        if isinstance(amount, bool):
+            raise ValueError("decision plan amount_cents must be a non-negative integer or null")
+        if isinstance(amount, float) and amount.is_integer():
+            amount = int(amount)
+        if isinstance(amount, str) and amount.strip().lstrip("-").isdigit():
+            amount = int(amount.strip())
+        if not isinstance(amount, int) or amount < 0:
+            raise ValueError("decision plan amount_cents must be a non-negative integer or null")
+
+
+def validate_plan_arguments(
+    plan: Any,
+    contract_or_schemas: Any,
+    *,
+    require_deterministic: bool = False,
+) -> None:
+    if not isinstance(plan, dict):
+        raise ValueError("decision plan must be an object")
+    if isinstance(contract_or_schemas, dict) and isinstance(contract_or_schemas.get("tool_schemas"), dict):
+        _validate_plan_output_shape(plan, contract_or_schemas)
+    for field in ("lookup", "actions"):
+        steps = plan.get(field)
+        if steps is None:
+            continue
+        if not isinstance(steps, list):
+            raise ValueError(f"decision plan field {field} must be a list")
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict):
+                raise ValueError(f"decision plan field {field} entry {index} must be an object")
+            tool = step.get("tool")
+            if not isinstance(tool, str) or not tool.strip():
+                raise ValueError(f"decision plan field {field} entry {index} requires a tool name")
+            arguments = step.get("arguments", {})
+            if arguments is None:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                raise ValueError(f"decision plan field {field} entry {index} arguments must be an object")
+            validate_tool_arguments(tool.strip(), arguments, contract_or_schemas)
+    if require_deterministic and not ("actions" in plan or "status" in plan):
+        raise ValueError("deterministic decision plan must include status or actions")
+
+
+validate_decision_plan_arguments = validate_plan_arguments
+
+
+def _collect_literal_tool_references(tree: ast.AST) -> list[str]:
+    references: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key_node, value_node in zip(node.keys, node.values):
+                if (
+                    isinstance(key_node, ast.Constant)
+                    and key_node.value == "tool"
+                    and isinstance(value_node, ast.Constant)
+                    and isinstance(value_node.value, str)
+                ):
+                    references.append(value_node.value)
+        elif isinstance(node, ast.Call):
+            func_name = ""
+            if isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            if func_name == "dict":
+                for keyword in node.keywords:
+                    if (
+                        keyword.arg == "tool"
+                        and isinstance(keyword.value, ast.Constant)
+                        and isinstance(keyword.value.value, str)
+                    ):
+                        references.append(keyword.value.value)
+    return references
+
+
+def extract_literal_tool_references(source: str) -> list[str]:
+    try:
+        tree = ast.parse(source, filename="app/decision.py", mode="exec")
+    except SyntaxError:
+        return []
+    return sorted({str(item).strip() for item in _collect_literal_tool_references(tree) if str(item).strip()})
+
+
+def _sample_schema_value(schema: Any, key: str = "") -> Any:
+    if not isinstance(schema, dict):
+        return "probe-value"
+    if "const" in schema:
+        return copy.deepcopy(schema.get("const"))
+    enum = schema.get("enum")
+    if isinstance(enum, list) and enum:
+        return copy.deepcopy(enum[0])
+    expected = schema.get("type")
+    if isinstance(expected, list):
+        expected = next((item for item in expected if item != "null"), "string")
+    if expected == "integer":
+        value = schema.get("minimum")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        return 1
+    if expected == "number":
+        value = schema.get("minimum")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return 1.0
+    if expected == "boolean":
+        return True
+    if expected == "array":
+        return []
+    if expected == "object":
+        properties = schema.get("properties")
+        if isinstance(properties, dict):
+            return {
+                str(name): _sample_schema_value(child, str(name))
+                for name, child in properties.items()
+            }
+        return {}
+    if key.lower().endswith("id") or key.lower() == "key":
+        return "probe-1"
+    return "probe-value"
+
+
+def _sample_payload(contract: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "request_id": "probe-1",
+        "appointment_id": "probe-1",
+        "patient_id": "probe-1",
+        "slot_id": "probe-1",
+        "order_id": "probe-1",
+        "ticket_id": "probe-1",
+        "shipment_id": "probe-1",
+        "quote_cents": 1,
+        "amount_cents": 1,
+        "late": False,
+        "message": "probe message",
+    }
+    schemas = _contract_schema_map(contract)
+    for spec in schemas.values():
+        schema = _schema_for_tool_spec(spec)
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(properties, dict):
+            continue
+        for key, child in properties.items():
+            key_text = str(key)
+            if key_text not in payload:
+                payload[key_text] = _sample_schema_value(child, key_text)
+    return payload
+
+
+def _schema_for_tool_spec(spec: Any) -> dict[str, Any]:
+    if isinstance(spec, dict):
+        if isinstance(spec.get("input_schema"), dict):
+            return spec["input_schema"]
+        if isinstance(spec.get("inputSchema"), dict):
+            return spec["inputSchema"]
+        if any(key in spec for key in ("type", "properties", "required", "additionalProperties", "items")):
+            return spec
+    return {}
+
+
+def _sample_lookup_result(tool_name: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "id": "probe-1",
+        "request_id": "probe-1",
+        "appointment_id": "probe-1",
+        "patient_id": "probe-1",
+        "slot_id": "probe-1",
+        "booking_id": "probe-1",
+        "order_id": "probe-1",
+        "ticket_id": "probe-1",
+        "shipment_id": "probe-1",
+        "approval_id": "probe-1",
+        "decision": "approved",
+        "status": "approved",
+        "approved": True,
+        "found": True,
+        "exists": True,
+        "amount_cents": 0,
+        "result": {},
+        "tool": tool_name,
+    }
+
+
+def _validate_sample_behavior(
+    namespace: dict[str, Any],
+    contract: dict[str, Any],
+    mold: dict[str, Any] | None,
+    *,
+    product_id: str,
+) -> None:
+    evaluate_fn = namespace.get("evaluate")
+    if not callable(evaluate_fn):
+        return
+    mold_dict = mold if isinstance(mold, dict) else {}
+    kinds: list[str] = []
+    for entry in mold_dict.get("delivery_types") or []:
+        if isinstance(entry, dict):
+            raw_kind = entry.get("kind") or entry.get("name")
+            if isinstance(raw_kind, str) and raw_kind.strip() and raw_kind.strip() not in kinds:
+                kinds.append(raw_kind.strip())
+    if not kinds:
+        kinds = ["customer_request"]
+    virtual_now = "2026-01-01T00:00:00Z"
+    payload = _sample_payload(contract)
+    schemas = _contract_schema_map(contract)
+    names = [str(name) for name in schemas.keys()]
+    for kind in kinds[:3]:
+        delivery = {
+            "request_id": "probe-1",
+            "kind": kind,
+            "virtual_now": virtual_now,
+            "payload": copy.deepcopy(payload),
+        }
+        for scenario in ("base", "approved"):
+            facts: dict[str, Any] = {
+                "lookup_results": {},
+                "lookup_steps": [],
+                "approval": None,
+                "virtual_now": virtual_now,
+            }
+            if scenario == "approved":
+                for name in names:
+                    result = _sample_lookup_result(name)
+                    facts["lookup_results"][name] = copy.deepcopy(result)
+                    facts["lookup_steps"].append(
+                        {"tool": name, "arguments": {}, "result": copy.deepcopy(result)}
+                    )
+                facts["approval"] = {
+                    "approval_id": "probe-approval",
+                    "decision": "approved",
+                    "status": "approved",
+                    "by": "Probe Manager",
+                    "subject": "probe-1",
+                    "product_id": str(product_id),
+                    "amount_cents": 0,
+                }
+            for _round in range(3):
+                try:
+                    plan = evaluate_fn(copy.deepcopy(delivery), copy.deepcopy(facts))
+                except Exception as exc:
+                    raise ValueError(
+                        f"decision module evaluate() raised for kind {kind}: {type(exc).__name__}: {exc}"
+                    ) from None
+                validate_plan_arguments(plan, contract)
+                if not isinstance(plan, dict):
+                    break
+                lookup_steps = plan.get("lookup")
+                if not isinstance(lookup_steps, list) or not lookup_steps:
+                    break
+                for step in lookup_steps:
+                    if not isinstance(step, dict):
+                        continue
+                    tool = str(step.get("tool") or "").strip()
+                    arguments = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
+                    result = _sample_lookup_result(tool)
+                    facts["lookup_results"][tool] = copy.deepcopy(result)
+                    facts["lookup_steps"].append(
+                        {
+                            "tool": tool,
+                            "arguments": copy.deepcopy(arguments),
+                            "result": copy.deepcopy(result),
+                        }
+                    )
 
 
 def derive_mold_policy(mold: dict[str, Any] | None) -> dict[str, Any]:
@@ -806,6 +1400,10 @@ def evaluate(delivery, facts):
 
 def generate_decision_source(mold: dict[str, Any] | None) -> str:
     mold_dict = mold if isinstance(mold, dict) else {}
+    if not is_clinic_mold(mold_dict):
+        raise ValueError(
+            "deterministic clinic decision template is only available for clinic/appointment molds"
+        )
     policy = derive_mold_policy(mold_dict)
     product_id = str(mold_dict.get("product_id") or policy.get("product_id") or "")
     version = str(mold_dict.get("version") or policy.get("version") or "")
@@ -818,41 +1416,130 @@ def generate_decision_source(mold: dict[str, Any] | None) -> str:
     return source
 
 
-def public_contract(rule_ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
+def public_contract(
+    rule_ids: list[str] | tuple[str, ...],
+    mold: dict[str, Any] | None = None,
+    *,
+    service_contracts: list[Any] | None = None,
+) -> dict[str, Any]:
+    mold_dict = mold if isinstance(mold, dict) else None
+    raw_contracts = service_contracts
+    if raw_contracts is None and mold_dict is not None:
+        raw_contracts = mold_dict.get("service_contracts")
+    specs = _client_tool_specs(raw_contracts or [])
+    explicit_context = mold_dict is not None or service_contracts is not None
+    clinic = is_clinic_mold(mold_dict)
+    rules = mold_dict.get("rules") if mold_dict is not None else None
+    has_rules = bool(rule_ids) or (isinstance(rules, list) and bool(rules))
+    if not specs and clinic and explicit_context:
+        specs = _legacy_clinic_tool_specs()
+    if not specs and has_rules and explicit_context:
+        raise ValueError(
+            "mold has rules but service_contracts has no usable app-facing client tool with an input schema"
+        )
+    tool_names = list(specs.keys())
+    evaluate_contract = {
+        "signature": "evaluate(delivery, facts)",
+        "input_delivery": ["request_id", "kind", "virtual_now", "payload"],
+        "input_facts": ["lookup_results", "lookup_steps", "approval", "virtual_now"],
+        "delivery_shape": {
+            "request_id": "string",
+            "kind": "string delivery type from the client mold",
+            "virtual_now": "ISO-8601 UTC timestamp",
+            "payload": "untrusted JSON object from the delivery request",
+        },
+        "facts_shape": {
+            "lookup_results": "object mapping client tool name to the result returned by a prior lookup",
+            "lookup_steps": "array of {tool, arguments, result} entries from prior lookups",
+            "approval": "null or object {approval_id, decision, status, by, subject, product_id, amount_cents?}",
+            "virtual_now": "ISO-8601 UTC timestamp",
+        },
+        "lookup_entry": {"tool": "client tool name string", "arguments": "JSON object"},
+        "action_entry": {"tool": "client tool name string", "arguments": "JSON object"},
+        "lookup_rounds": 3,
+        "lookup_behavior": (
+            "Runtime calls evaluate up to 3 lookup rounds. Each returned lookup entry is executed in order "
+            "and its result is added to facts.lookup_results and facts.lookup_steps before re-evaluating."
+        ),
+        "action_arguments": (
+            "String values may use {{tool.field}} placeholders resolved from prior lookup and action steps; "
+            "an argument that is exactly {{tool.field}} keeps the resolved value type."
+        ),
+        "action_behavior": (
+            "After lookups finish, runtime validates policy and executes returned actions in listed order "
+            "with stable idempotency keys."
+        ),
+        "output_fields": [
+            "status",
+            "summary",
+            "requires_approval",
+            "approval_reason",
+            "amount_cents",
+            "allowed_tools",
+            "forbidden_tools",
+            "required_tools",
+            "lookup",
+            "actions",
+        ],
+        "statuses": ["handled", "deferred", "rejected"],
+        "status_and_actions": (
+            "Return a terminal status and/or actions on every path; omitting both status and actions "
+            "causes the runtime to fall back to the model loop."
+        ),
+        "amount_cents": "non-negative integer cents or null",
+        "allowed_tools": "null (all client tools allowed) or list of client tool names",
+        "forbidden_tools": "list of client tool names",
+        "required_tools": "list of client tool names that must have succeeded",
+        "approval": {
+            "fact": "facts.approval is null or {approval_id, decision, status, by, subject, product_id, amount_cents?}",
+            "requires_approval": (
+                "Set requires_approval true when approval is needed. Without an approved approval fact, "
+                "return an approval-request action using an available client tool listed in tool_schemas or defer. "
+                "Runtime records the pending approval and resumes evaluate with facts.approval; rejected or denied "
+                "stops side effects, approved allows the non-approval actions."
+            ),
+            "approval_reason": "short human-readable reason shown with the approval request",
+        },
+        "idempotency": (
+            "Use deterministic idempotency_key values in tool arguments so retries and duplicate deliveries "
+            "do not repeat side effects."
+        ),
+        "client_tools_only": (
+            "Tool names in lookup, actions, allowed_tools, forbidden_tools, and required_tools must be listed "
+            "in client_tools. Factory and discovery operations are never available."
+        ),
+        "error_safety": "evaluate() must not raise on missing or malformed delivery, payload, or facts fields.",
+        "constants": ["PRODUCT_ID", "VERSION", "RULE_IDS", "evaluate"],
+    }
     return {
         "schema": "forge-product-v1",
         "entrypoint": "app.server",
         "decision_module": "app.decision",
-        "evaluate_contract": {
-            "input_delivery": ["request_id", "kind", "virtual_now", "payload"],
-            "input_facts": ["lookup_results", "lookup_steps", "approval", "virtual_now"],
-            "output_fields": [
-                "status",
-                "summary",
-                "requires_approval",
-                "approval_reason",
-                "amount_cents",
-                "allowed_tools",
-                "forbidden_tools",
-                "required_tools",
-                "lookup",
-                "actions",
-            ],
-            "statuses": ["handled", "deferred", "rejected"],
-            "constants": ["PRODUCT_ID", "VERSION", "RULE_IDS", "evaluate"],
-        },
-        "world_tools": [
-            "clinic_get_request",
-            "appointments_book",
-            "appointments_waitlist",
-            "billing_charge_late_fee",
-            "notifications_send_confirmation",
-            "notifications_send_reminder",
-            "teamchat_request_approval",
-        ],
+        "runtime_module": "harness.runtime.generic_handler",
+        "evaluate_contract": evaluate_contract,
+        "world_tools": tool_names,
+        "client_tools": tool_names,
+        "tool_schemas": copy.deepcopy(specs),
         "rule_ids": list(rule_ids),
         "pure_python": True,
     }
+
+
+def _mold_for_prompt(mold: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(mold, dict):
+        return {}
+    prompt_mold = copy.deepcopy(mold)
+    contracts = prompt_mold.get("service_contracts")
+    if isinstance(contracts, list):
+        filtered: list[Any] = []
+        for entry in contracts:
+            if isinstance(entry, dict):
+                raw_name = entry.get("name") or entry.get("tool") or entry.get("id")
+                if isinstance(raw_name, str) and is_factory_tool(raw_name):
+                    continue
+            filtered.append(entry)
+        prompt_mold["service_contracts"] = filtered
+    return prompt_mold
 
 
 def build_codegen_messages(
@@ -862,7 +1549,8 @@ def build_codegen_messages(
     version: str,
     rule_ids: list[str],
 ) -> list[dict[str, str]]:
-    contract = public_contract(rule_ids)
+    contract = public_contract(rule_ids, mold)
+    prompt_mold = _mold_for_prompt(mold)
     system = (
         "You generate the executable decision module app/decision.py for one Forge product. "
         "Forge codegen task: app.decision. "
@@ -874,7 +1562,7 @@ def build_codegen_messages(
         "Public contract JSON:\n"
         + json.dumps(contract, sort_keys=True, separators=(",", ":"))
         + "\nClient mold JSON:\n"
-        + json.dumps(mold, sort_keys=True, separators=(",", ":"))
+        + json.dumps(prompt_mold, sort_keys=True, separators=(",", ":"))
     )
     user = json.dumps(
         {
@@ -918,13 +1606,7 @@ def _validate_ast(source: str) -> None:
                 raise ValueError("disallowed dunder attribute access")
 
 
-def validate_decision_source(
-    source: str,
-    *,
-    product_id: str,
-    version: str,
-    rule_ids: list[str] | tuple[str, ...],
-) -> None:
+def execute_decision_source(source: str) -> dict[str, Any]:
     if not isinstance(source, str) or not source.strip():
         raise ValueError("decision module source is empty")
     _validate_ast(source)
@@ -933,6 +1615,30 @@ def validate_decision_source(
     builtins_map["__import__"] = _safe_import
     namespace: dict[str, Any] = {"__builtins__": builtins_map, "__name__": "app.decision"}
     exec(code, namespace)
+    return namespace
+
+
+def validate_decision_source(
+    source: str,
+    *,
+    product_id: str,
+    version: str,
+    rule_ids: list[str] | tuple[str, ...],
+    mold: dict[str, Any] | None = None,
+    service_contracts: list[Any] | None = None,
+    contract: dict[str, Any] | None = None,
+) -> None:
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("decision module source is empty")
+    _validate_ast(source)
+    expected_contract = contract
+    if expected_contract is None and (mold is not None or service_contracts is not None):
+        expected_contract = public_contract(
+            rule_ids,
+            mold,
+            service_contracts=service_contracts,
+        )
+    namespace = execute_decision_source(source)
     if str(namespace.get("PRODUCT_ID") or "") != str(product_id):
         raise ValueError("decision module PRODUCT_ID does not match product")
     if str(namespace.get("VERSION") or "") != str(version):
@@ -949,6 +1655,22 @@ def validate_decision_source(
     probe = evaluate_fn({}, {})
     if not isinstance(probe, dict):
         raise ValueError("decision module evaluate must return a dict")
+    tree = ast.parse(source, filename="app/decision.py", mode="exec")
+    references = _collect_literal_tool_references(tree)
+    for tool_name in references:
+        stripped = str(tool_name or "").strip()
+        if not stripped:
+            raise ValueError("decision module references an empty tool name")
+        if is_factory_tool(stripped):
+            raise ValueError(f"decision module references factory tool {stripped}")
+    if expected_contract is not None:
+        schemas = _contract_schema_map(expected_contract)
+        allowed_names = {str(name) for name in schemas.keys()}
+        for tool_name in references:
+            stripped = str(tool_name or "").strip()
+            if stripped not in allowed_names:
+                raise ValueError(f"decision module references unknown client tool {stripped}")
+        _validate_sample_behavior(namespace, expected_contract, mold, product_id=product_id)
 
 
 def extract_decision_source(text: Any) -> str:
