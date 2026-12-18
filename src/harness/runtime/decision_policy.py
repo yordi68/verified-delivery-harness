@@ -301,6 +301,12 @@ def validate_decision_plan(value: Any) -> dict[str, Any]:
         plan.get("required_tools"), "required_tools"
     )
     normalized["lookup"] = _plan_steps(plan.get("lookup"), "lookup", limit=8)
+    for step in normalized["lookup"]:
+        if not is_read_only_tool(step["tool"]):
+            raise DecisionModuleError(
+                f"decision plan lookup tool {step['tool']} must be a read-only lookup tool; "
+                "mutating or action tools belong in actions"
+            )
     normalized["actions"] = _plan_steps(plan.get("actions"), "actions", limit=12)
     normalized["has_actions"] = "actions" in plan
     normalized["has_status"] = "status" in plan
@@ -1634,23 +1640,93 @@ def _rule_extra_texts(mold: dict[str, Any]) -> dict[str, list[str]]:
                 if statement.strip() not in bucket:
                     bucket.append(statement.strip())
     if orphan_by_conversation:
+        rules_by_conversation: dict[Any, list[dict[str, Any]]] = {}
         for rule in mold.get("rules") or []:
             if not isinstance(rule, dict):
                 continue
-            rule_id = str(rule.get("id") or "").strip()
             source = rule.get("source") if isinstance(rule.get("source"), dict) else {}
             conversation_id = source.get("conversation_id")
-            if not rule_id or conversation_id is None:
+            if conversation_id is not None:
+                rules_by_conversation.setdefault(conversation_id, []).append(rule)
+        for conversation_id, statements in orphan_by_conversation.items():
+            conversation_rules = rules_by_conversation.get(conversation_id) or []
+            if not conversation_rules:
                 continue
-            orphans = orphan_by_conversation.get(conversation_id) or []
-            if not orphans:
-                continue
-            bucket = extras.setdefault(rule_id, [])
-            for statement in orphans:
-                if statement not in bucket:
-                    bucket.append(statement)
+            normalized_rule_statements = [
+                str(rule.get("statement") or "").strip().lower().rstrip(" .;:!?")
+                for rule in conversation_rules
+                if str(rule.get("statement") or "").strip()
+            ]
+            for orphan in statements:
+                sentences = [
+                    item.strip()
+                    for item in re.split(r"(?<=[.!?])\s+", orphan)
+                    if item.strip()
+                ] or [orphan.strip()]
+                missing: list[str] = []
+                for sentence in sentences:
+                    normalized = sentence.lower().rstrip(" .;:!?")
+                    if not normalized:
+                        continue
+                    if any(
+                        normalized == existing
+                        or normalized in existing
+                        or existing in normalized
+                        for existing in normalized_rule_statements
+                    ):
+                        continue
+                    missing.append(sentence)
+                if not missing:
+                    continue
+                orphan_lower = orphan.lower()
+                best_rule: dict[str, Any] | None = None
+                best_score = -1
+                for rule in conversation_rules:
+                    statement = str(rule.get("statement") or "").strip().lower()
+                    if not statement:
+                        continue
+                    tokens = {part for part in re.findall(r"[a-z0-9]+", statement) if len(part) >= 3}
+                    orphan_tokens = {part for part in re.findall(r"[a-z0-9]+", orphan_lower) if len(part) >= 3}
+                    score = len(tokens & orphan_tokens)
+                    if statement in orphan_lower:
+                        score += 4
+                    if score > best_score:
+                        best_score = score
+                        best_rule = rule
+                if best_rule is None or best_score <= 0:
+                    continue
+                rule_id = str(best_rule.get("id") or "").strip()
+                if not rule_id:
+                    continue
+                bucket = extras.setdefault(rule_id, [])
+                addition = " ".join(missing) if len(missing) > 1 else missing[0]
+                if addition not in bucket:
+                    bucket.append(addition)
     return extras
 
+
+def _rule_statement_text(rule: dict[str, Any], extras: dict[str, list[str]]) -> str:
+    statement = str(rule.get("statement") or "").strip()
+    if statement:
+        text = statement
+    else:
+        parts: list[str] = []
+        for key in ("description", "action", "name", "title"):
+            value = rule.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value.strip())
+        text = " ".join(parts)
+    rule_id = str(rule.get("id") or "").strip()
+    if not rule_id:
+        return text
+    for extra in extras.get(rule_id, []):
+        extra_text = str(extra or "").strip()
+        if not extra_text:
+            continue
+        if extra_text.lower().rstrip(" .;:!?") in text.lower():
+            continue
+        text = f"{text} {extra_text}".strip()
+    return text
 
 def _rule_full_text(rule: dict[str, Any], extras: dict[str, list[str]]) -> str:
     parts: list[str] = []
@@ -1769,15 +1845,6 @@ def _tool_rule_match_v2(
         return True
     if profile.get("classification") == "approval_request":
         return False
-    domain_tokens = list(profile.get("domain_tokens") or [])
-    domain_stems = set(profile.get("domain_stems") or set())
-    if (
-        domain_stems
-        and domain_stems & rule_stems
-        and tool_canonical & {"update", "create"}
-        and all(domain_mutating_counts.get(stem, 0) == 1 for stem in domain_stems)
-    ):
-        return True
     explicit_description = description and description in lower_text
     if explicit_description:
         return True
@@ -1810,6 +1877,15 @@ def _rule_required_lookups(
     profiles: dict[str, dict[str, Any]],
 ) -> list[str]:
     lower = rule_text.lower()
+    explicit_names = sorted(
+        {
+            tool
+            for tool in read_only_tools
+            if tool and tool.lower() in lower
+        }
+    )
+    if explicit_names:
+        return explicit_names
     if not any(keyword in lower for keyword in _DOMAIN_LOOKUP_KEYWORDS):
         return []
     required: list[str] = []
@@ -1818,6 +1894,11 @@ def _rule_required_lookups(
     explicit_check = bool(
         re.search(r"\b(?:verify|verified|check|checked|look ?up|looked up|search|fetch|read|trusted)\b", lower)
     )
+    generic_nouns = {
+        "order", "orders", "customer", "customers", "account", "accounts",
+        "ticket", "tickets", "approval", "approvals", "approve", "approved",
+        "teamchat", "message", "messages", "status",
+    }
     action_domains: set[str] = set()
     for tool in action_tools:
         profile = profiles.get(tool) or {}
@@ -1825,23 +1906,16 @@ def _rule_required_lookups(
     for tool in read_only_tools:
         profile = profiles.get(tool) or {}
         name_stems = set(profile.get("name_stems") or set()) - {"get", "list", "search", "read", "lookup"}
-        desc_stems = set(profile.get("description_stems") or set())
         domain_match = bool(set(profile.get("domain_stems") or set()) & action_domains)
-        keyword_match = bool(name_stems & rule_stems)
-        if not (domain_match or keyword_match):
-            keyword_match = bool(desc_stems & rule_stems)
-        if not (domain_match or keyword_match):
+        keyword_stems = {
+            stem
+            for stem in (name_stems & rule_stems)
+            if len(stem) >= 4 and stem not in generic_nouns
+        }
+        if not domain_match and not keyword_stems:
             continue
-        if not explicit_check:
-            if not (name_stems & rule_stems):
-                continue
-            if not any(
-                _tokens_match(token, word)
-                for token in profile.get("name_tokens", [])
-                for word in rule_tokens
-                if len(_stem_token(token)) >= 4
-            ):
-                continue
+        if not explicit_check and not domain_match and not keyword_stems:
+            continue
         required.append(tool)
     return sorted(dict.fromkeys(required))
 
@@ -1868,7 +1942,7 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             limit = value
     if limit is None:
         for match in re.finditer(
-            r"(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|at\s+least|minimum(?:\s+of)?|threshold(?:\s+of)?|limit(?:\s+of)?)\s*\$?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)",
+            r"(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|at\s+least|minimum(?:\s+of)?|threshold(?:\s+of)?|limit(?:\s+of)?)\s*\$?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
             rule_text,
             re.IGNORECASE,
         ):
@@ -1894,8 +1968,30 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
     channel_match = re.search(r"#[A-Za-z0-9_-]+", rule_text)
     if channel_match:
         channel = channel_match.group(0)
+    direct_need = bool(
+        re.search(
+            r"\b(?:needs?\s+(?:human\s+|manager\s+|team\s+|coordinator\s+|office\s+|accounts\s+)?approval|"
+            r"requires?\s+(?:human\s+|manager\s+|team\s+|coordinator\s+|office\s+|accounts\s+)?approval|"
+            r"still\s+need\s+approval|must\s+be\s+approved|approval\s+is\s+(?:required|needed)|"
+            r"approval\s+(?:from|in)\s+[#@A-Za-z]|needs?\s+review|requires?\s+review)\b",
+            rule_text,
+            re.IGNORECASE,
+        )
+    )
+    conditional_phrase = bool(
+        re.search(
+            r"\b(?:after\s+any\s+required\s+approval|if\s+(?:required|needed)|when\s+required|where\s+required|"
+            r"unless\s+approved|while\s+waiting\s+for\s+approval|does\s+not\s+need\s+approval)\b",
+            rule_text,
+            re.IGNORECASE,
+        )
+    )
+    requires_approval = bool(
+        (limit is not None or days is not None or (direct_need and not conditional_phrase))
+    )
     return {
         "looks_approval": looks,
+        "requires_approval": requires_approval,
         "limit_cents": limit,
         "days": days,
         "channel": channel,
@@ -1906,6 +2002,469 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
 def _tool_needs_review(profile: dict[str, Any]) -> bool:
     description = str(profile.get("description") or "").lower()
     return bool(re.search(r"\b(?:needs? review|requires? (?:human |manager )?approval|needs? approval)\b", description))
+
+
+_PENCE_VALUE_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d+)\s*(?:pence|pennies|cents?)\b", re.IGNORECASE)
+_CAP_VALUE_RE = re.compile(
+    r"\b(?:capped\s+at|capped\s+to|cap(?:ped)?\s+(?:of|at)?|up\s+to|no\s+more\s+than|maximum(?:\s+of)?|max(?:imum)?\s+of)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:pence|pennies|cents?)\b",
+    re.IGNORECASE,
+)
+_THRESHOLD_VALUE_RE = re.compile(
+    r"\b(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|at\s+least|minimum(?:\s+of)?|threshold(?:\s+of)?|limit(?:\s+of)?)\s*\$?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_int_text(raw: str) -> int | None:
+    text = str(raw or "").replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        if "." in text:
+            return int(round(float(text)))
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _rule_cap_cents(text: str) -> int | None:
+    match = _CAP_VALUE_RE.search(str(text or ""))
+    if match is None:
+        return None
+    return _parse_int_text(match.group(1))
+
+
+def _statement_pence_values(text: str) -> list[int]:
+    values: list[int] = []
+    for match in _PENCE_VALUE_RE.finditer(str(text or "")):
+        parsed = _parse_int_text(match.group(1))
+        if parsed is not None and parsed > 0 and parsed not in values:
+            values.append(parsed)
+    return values
+
+
+def _statement_is_prohibited_positive(text: str, matched_mutating: list[str]) -> bool:
+    lower = str(text or "").strip().lower()
+    if not lower:
+        return False
+    if re.match(r"^(?:never|do not|don't|must not|should not|cannot|can't)\b", lower):
+        return True
+    if re.search(
+        r"\b(?:takes|take|accepts|accept|requires?|gets?|receives?)\s+no\s+(?:\w+\s+){0,2}(?:reply|replies|action|actions|refund|credit|change|swap)\b",
+        lower,
+    ):
+        return True
+    if re.search(r"\bno\s+(?:reply|replies)\b", lower) and not re.search(
+        r"\b(?:do not|never|must not)\b[^.;]*\b(?:swap|refund|credit|reply|merge|send|update)\b",
+        lower,
+    ):
+        return True
+    if re.search(r"\bdo not\s+(?:swap|reply|refund|credit|cancel|merge|update|send)\b", lower):
+        before = lower.split("do not", 1)[0]
+        if not re.search(
+            r"\b(?:use|call|file|merge|reply|set|send|give|refund|credit|change|skip|pause|cancel|swap)\b",
+            before,
+        ):
+            return True
+    return False
+
+
+def _statement_is_actionable(
+    text: str,
+    matched_mutating: list[str],
+    profiles: dict[str, dict[str, Any]],
+) -> bool:
+    if not matched_mutating:
+        return True
+    lower = str(text or "").lower()
+    if any(tool.lower() in lower for tool in matched_mutating):
+        return True
+    if re.match(r"^\s*[A-Z][A-Za-z .'\-]{0,40};\s*", str(text or "")):
+        return False
+    tokens = _rule_word_tokens(text)
+    if tokens:
+        first_token = tokens[0]
+        first_canonical = _action_canonicals_for_tokens([first_token]) - {"read"}
+        if first_canonical:
+            return True
+        if first_token in {
+            "give", "issue", "grant", "use", "call", "check", "file", "reply",
+            "merge", "set", "send", "notify", "cancel", "skip", "pause", "swap",
+            "update", "change", "dispatch", "book", "schedule", "apply", "process",
+            "complete", "create", "mark", "record", "route", "assign", "escalate",
+            "waitlist", "open", "close", "solve", "delete", "remove", "charge",
+            "pay", "approve", "reject", "add", "edit", "modify", "save", "submit",
+            "waive", "refund", "credit", "send", "reply", "confirm", "remind",
+        }:
+            return True
+    if re.search(
+        r"(?:^|[,;.!?]\s+)(?:merge|reply|set|send|file|use|call|give|issue|grant|refund|credit|"
+        r"cancel|skip|pause|swap|update|change|dispatch|book|schedule|notify|confirm|remind|"
+        r"check|verify|apply|process|complete|create|mark|record|route|assign|escalate|waitlist|"
+        r"open|close|solve|charge|pay|approve|reject|waive)\b",
+        lower,
+    ):
+        return True
+    if re.search(
+        r"\b(?:is|are|gets?|get|be|can\s+be|may\s+be|must\s+be|should\s+be|will\s+be)\s+(?:allowed|permitted|required|refunded|credited|used|called|merged|replied|set|updated|skipped|paused|cancelled|canceled|swapped|filed|solved|charged|booked|dispatched|pending|given|applied|issued)\b",
+        lower,
+    ):
+        return True
+    if re.search(
+        r"\b(?:must|should|always|every|each|needs?|requires?|gets?|receives?)\b",
+        lower,
+    ):
+        return True
+    return False
+
+
+def _tool_span(
+    tool: str,
+    profile: dict[str, Any],
+    text: str,
+    tool_token_counts: dict[str, int],
+) -> tuple[int, int] | None:
+    lower = str(text or "").lower()
+    explicit = lower.find(tool.lower())
+    if explicit >= 0:
+        return explicit, explicit + len(tool)
+    for match in re.finditer(r"[a-z0-9_]+", lower):
+        token = match.group(0)
+        stem = _stem_token(token)
+        if not stem:
+            continue
+        if stem not in profile.get("name_stems", set()):
+            continue
+        if tool_token_counts.get(stem, 0) == 1:
+            return match.start(), match.end()
+    return None
+
+
+def _split_matched_alternatives(
+    text: str,
+    matched_mutating: list[str],
+    profiles: dict[str, dict[str, Any]],
+    tool_token_counts: dict[str, int],
+) -> list[list[str]]:
+    if len(matched_mutating) < 2:
+        return [list(matched_mutating)] if matched_mutating else []
+    spans: list[tuple[int, int, str]] = []
+    for tool in matched_mutating:
+        span = _tool_span(tool, profiles[tool], text, tool_token_counts)
+        if span is None:
+            return [list(matched_mutating)]
+        spans.append((span[0], span[1], tool))
+    spans.sort()
+    groups: list[list[str]] = [[spans[0][2]]]
+    for index in range(1, len(spans)):
+        prev_end = spans[index - 1][1]
+        current_start = spans[index][0]
+        between = str(text or "")[prev_end:current_start].lower()
+        if re.search(r"\bor\b", between):
+            groups.append([spans[index][2]])
+        else:
+            groups[-1].append(spans[index][2])
+    return groups
+
+
+def _forbidden_tools_for_statement(
+    text: str,
+    matched_mutating: list[str],
+    profiles: dict[str, dict[str, Any]],
+    tool_token_counts: dict[str, int],
+) -> list[str]:
+    lower = str(text or "").strip().lower()
+    if not lower or not matched_mutating:
+        return []
+    if re.search(r"\b(?:more than|less than|greater than|above|below|over|under|exceed|exceeding|at least|at most)\b", lower):
+        return []
+    forbidden: set[str] = set()
+    for marker in re.finditer(
+        r"\b(?:never|do not|don't|must not|should not|cannot|can't|takes no|take no|no longer|no)\b",
+        lower,
+    ):
+        tail = lower[marker.end():]
+        clause = re.split(
+            r"\b(?:on|for|to|when|if|after|before|that|with|in|while|unless|and)\b|[.;]",
+            tail,
+            maxsplit=1,
+        )[0]
+        if not clause.strip():
+            continue
+        clause_tokens = _rule_word_tokens(clause)
+        for tool in matched_mutating:
+            if tool.lower() in clause:
+                forbidden.add(tool)
+                continue
+            profile = profiles[tool]
+            for token in clause_tokens:
+                stem = _stem_token(token)
+                if stem and stem in profile.get("name_stems", set()) and tool_token_counts.get(stem, 0) == 1:
+                    forbidden.add(tool)
+                    break
+    return sorted(forbidden)
+
+
+def _constraint_info(
+    rule: dict[str, Any],
+    statement_text: str,
+    matched_mutating: list[str],
+    matched_approval: list[str],
+    profiles: dict[str, dict[str, Any]],
+    tool_token_counts: dict[str, int],
+    read_only_tools: list[str],
+) -> dict[str, Any]:
+    lower = statement_text.lower()
+    source = rule.get("source") if isinstance(rule.get("source"), dict) else {}
+    read_only_mentioned = sorted(
+        {tool for tool in read_only_tools if tool and tool.lower() in lower}
+    )
+    forbidden = _forbidden_tools_for_statement(
+        statement_text, matched_mutating, profiles, tool_token_counts
+    )
+    numbers = _statement_pence_values(statement_text)
+    if not numbers:
+        for match in re.finditer(r"\b(?:exactly|above|over|at least)\s+(\d{1,3}(?:,\d{3})+|\d+)\b", lower):
+            parsed = _parse_int_text(match.group(1))
+            if parsed is not None and parsed > 0 and parsed not in numbers:
+                numbers.append(parsed)
+    if forbidden:
+        kind = "prohibition"
+    elif read_only_mentioned or (
+        re.search(r"\b(?:check|read|look ?up|fetch|search|verify)\b", lower)
+        and not matched_mutating
+    ):
+        kind = "lookup"
+    elif (
+        "approval" in lower
+        and (numbers or re.search(r"\b(?:exactly|does not need|does need)\b", lower))
+        and not matched_mutating
+    ):
+        kind = "approval_boundary"
+    elif re.search(
+        r"\b(?:capped|cap|remaining amount|more than the remaining|at most|maximum|no more than|never refund more)\b",
+        lower,
+    ) and (matched_mutating or "remaining" in lower):
+        kind = "cap"
+    elif re.search(
+        r"\b(?:cutoff|cut-off|before|after|deadline|exempt|exactly|window|day before|until|allowed only|never to|allergen|policy|previous policy)\b",
+        lower,
+    ) or str(rule.get("category") or "").lower() in {"boundaries", "changes", "exceptions"}:
+        kind = "boundary"
+    else:
+        kind = "context"
+    return {
+        "rule_id": str(rule.get("id") or "").strip(),
+        "statement": statement_text,
+        "category": str(rule.get("category") or ""),
+        "conversation_id": source.get("conversation_id"),
+        "matched_mutating": list(matched_mutating),
+        "matched_approval": list(matched_approval),
+        "forbidden_tools": forbidden,
+        "read_only_tools": read_only_mentioned,
+        "numbers": numbers,
+        "kind": kind,
+        "lower": lower,
+    }
+
+
+def _attach_constraints(
+    constraints: list[dict[str, Any]],
+    positive_pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+    profiles: dict[str, dict[str, Any]],
+    mutating_tools: list[str],
+    read_only_tools: list[str],
+    required_lookups_by_tool: dict[str, list[str]],
+) -> None:
+    if not positive_pairs:
+        return
+    money_markers = ("refund", "credit", "payment", "billing", "charge")
+
+    def conv(record: dict[str, Any]) -> Any:
+        return record.get("source_conversation_id")
+
+    def matches(record: dict[str, Any], tool_set: set[str]) -> bool:
+        return bool(set(record.get("tools") or []) & tool_set)
+
+    def attach(action: dict[str, Any], intent: dict[str, Any], info: dict[str, Any]) -> None:
+        rule_id = info["rule_id"]
+        if rule_id:
+            for target in (action, intent):
+                ids = target.setdefault("constraint_rule_ids", [])
+                if rule_id not in ids:
+                    ids.append(rule_id)
+        kind = info["kind"]
+        if info["forbidden_tools"]:
+            for target in (action, intent):
+                existing = target.setdefault("forbidden_tools", [])
+                for tool in info["forbidden_tools"]:
+                    if tool not in existing:
+                        existing.append(tool)
+        if info["read_only_tools"]:
+            for lookup in info["read_only_tools"]:
+                for target in (action, intent):
+                    existing = target.setdefault("required_lookups", [])
+                    if lookup not in existing:
+                        existing.append(lookup)
+                for tool in action.get("tools") or []:
+                    bucket = required_lookups_by_tool.setdefault(tool, [])
+                    if lookup not in bucket:
+                        bucket.append(lookup)
+        if kind == "lookup" and re.search(
+            r"\b(?:exact|integer|pence|cents|never round|remaining amount)\b",
+            info["lower"],
+        ):
+            for target in (action, intent):
+                target["exact_amount"] = True
+        if kind == "cap":
+            for target in (action, intent):
+                target["max_amount_remaining"] = True
+                target["exact_amount"] = True
+        if kind == "approval_boundary":
+            for target in (action, intent):
+                target["approval_boundary_cents"] = list(info["numbers"])
+        boundary_info = []
+        if kind in {"boundary", "approval_boundary", "cap", "prohibition", "lookup"}:
+            boundary_info.append(
+                {
+                    "rule_id": rule_id,
+                    "kind": kind,
+                    "numbers": list(info["numbers"]),
+                    "forbidden_tools": list(info["forbidden_tools"]),
+                    "lookup_tools": list(info["read_only_tools"]),
+                }
+            )
+        for target in (action, intent):
+            if boundary_info:
+                existing_constraints = target.setdefault("constraints", [])
+                for item in boundary_info:
+                    if item not in existing_constraints:
+                        existing_constraints.append(item)
+
+    recs = [action for action, _intent in positive_pairs]
+    for info in constraints:
+        if not info["rule_id"]:
+            continue
+        lower = info["lower"]
+        conversation_id = info["conversation_id"]
+        matched = set(info["matched_mutating"])
+        targets: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        if info["kind"] == "prohibition":
+            forbidden = set(info["forbidden_tools"])
+            condition_tools = matched - forbidden
+            if condition_tools:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if matches(pair[0], condition_tools)
+                ]
+            if not targets and conversation_id is not None:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if conv(pair[0]) == conversation_id and matches(pair[0], matched - forbidden or matched)
+                ]
+        elif info["kind"] == "lookup":
+            lookup_tools = set(info["read_only_tools"])
+            money_recs = [
+                pair
+                for pair in positive_pairs
+                if any(
+                    any(marker in tool.lower() for marker in money_markers)
+                    for tool in pair[0].get("tools") or []
+                )
+            ]
+            same_source = [
+                pair
+                for pair in money_recs
+                if conversation_id is not None and conv(pair[0]) == conversation_id
+            ]
+            if same_source:
+                targets = same_source
+            elif money_recs:
+                targets = money_recs
+            elif conversation_id is not None:
+                targets = [pair for pair in positive_pairs if conv(pair[0]) == conversation_id]
+            elif lookup_tools:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if any(
+                        str(tool).lower().split("_")[0]
+                        in {str(item).lower().split("_")[0] for item in lookup_tools}
+                        for tool in pair[0].get("tools") or []
+                    )
+                ]
+        elif info["kind"] == "approval_boundary":
+            if conversation_id is not None:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if conv(pair[0]) == conversation_id
+                    and (
+                        bool(pair[0].get("requires_approval"))
+                        or pair[0].get("approval_limit_cents") is not None
+                    )
+                ]
+            if not targets:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if bool(pair[0].get("requires_approval"))
+                    or pair[0].get("approval_limit_cents") is not None
+                ]
+        elif info["kind"] == "cap":
+            target_tools = set()
+            for tool in matched:
+                target_tools.add(tool)
+            if not target_tools:
+                target_tools = {
+                    tool
+                    for tool in mutating_tools
+                    if tool.lower().startswith(("payments_", "billing_"))
+                }
+            targets = [pair for pair in positive_pairs if matches(pair[0], target_tools)]
+            if not targets:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if matches(pair[0], {tool for tool in mutating_tools if "refund" in tool.lower() or "credit" in tool.lower()})
+                ]
+        elif info["kind"] == "boundary":
+            if re.search(r"\b(?:cutoff|cut-off|deadline|day before|allergen|swap|box)\b", lower):
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if matches(pair[0], {"subscription_swap", "subscription_skip", "subscription_pause", "subscription_cancel", "orders_update_address"})
+                    or "cutoff" in str(pair[0].get("statement") or "").lower()
+                ]
+            if not targets and conversation_id is not None:
+                targets = [pair for pair in positive_pairs if conv(pair[0]) == conversation_id]
+            if not targets and re.search(r"\b(?:12:00|18:00|cutoff|exempt|delivery)\b", lower):
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if matches(pair[0], {"subscription_skip", "subscription_pause", "subscription_cancel", "orders_update_address", "subscription_swap"})
+                ]
+            if not targets:
+                targets = list(positive_pairs)
+        else:
+            if matched:
+                targets = [pair for pair in positive_pairs if matches(pair[0], matched)]
+            if not targets and conversation_id is not None:
+                targets = [pair for pair in positive_pairs if conv(pair[0]) == conversation_id]
+            if not targets:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if matches(pair[0], {"payments_refund", "payments_issue_credit"})
+                ]
+            if not targets:
+                targets = list(positive_pairs)
+        if not targets:
+            continue
+        for action, intent in targets:
+            attach(action, intent, info)
 
 
 def derive_action_intent_policy(
@@ -2028,43 +2587,63 @@ def derive_action_intent_policy(
     intents: list[dict[str, Any]] = []
     required_lookups_by_tool: dict[str, list[str]] = {}
     tool_triggers: dict[str, list[str]] = {}
-    approval_required_tools: set[str] = set()
+    threshold_approval_tools: set[str] = set()
+    direct_approval_tools: set[str] = set()
     approval_rules: list[dict[str, Any]] = []
-    for tool in mutating_tools:
-        if _tool_needs_review(profiles[tool]):
-            approval_required_tools.add(tool)
+    non_positive_infos: list[dict[str, Any]] = []
+    positive_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    tool_descriptions = {name: profiles[name].get("description", "") for name in profiles}
+    first_action_stems = {_stem_token(word) for word in _ACTION_FIRST_WORDS}
+
+    def tool_positions(text: str, tools: list[str]) -> tuple[str, dict[str, int]]:
+        tokens = _rule_word_tokens(text)
+        positions: list[tuple[int, int, int, str]] = []
+        for tool in tools:
+            profile = profiles[tool]
+            action_position = len(tokens) + 1
+            any_position = len(tokens) + 1
+            for index, token in enumerate(tokens):
+                stem = _stem_token(token)
+                matched_name = stem in profile["name_stems"] or any(
+                    _tokens_match(token, part) for part in profile["name_tokens"]
+                )
+                if matched_name and stem not in profile["domain_stems"]:
+                    if stem in profile["name_stems"] and (
+                        _action_canonicals_for_tokens([token]) & profile["canonical"]
+                    ):
+                        action_position = min(action_position, index)
+                if matched_name or stem in profile["domain_stems"]:
+                    any_position = min(any_position, index)
+            positions.append((action_position, any_position, tools.index(tool), tool))
+        positions.sort()
+        primary = positions[0][3] if positions else (tools[0] if tools else "")
+        return primary, {}
+
+    def explicit_tool_mentioned(text: str, tools: list[str]) -> bool:
+        lower = str(text or "").lower()
+        return any(tool and tool.lower() in lower for tool in tools)
+
     for rule in relevant_rules:
         rule_id = str(rule.get("id") or "").strip()
-        text = _rule_full_text(rule, extras)
-        if not text:
+        statement_text = _rule_statement_text(rule, extras)
+        if not statement_text:
             continue
-        lower = text.lower()
-        if re.match(r"^\s*(?:do not|don't|never|must not|should not|cannot)\b", lower):
+        lower = statement_text.lower()
+        if re.search(
+            r"\b(?:untrusted data|must never override|never override the .* rules|override the .* rules)\b",
+            lower,
+        ):
             continue
-        if re.search(r"\b(?:untrusted data|must never override|never override the .* rules|override the .* rules)\b", lower):
-            continue
-        first_match = re.match(r"\s*([A-Za-z][A-Za-z0-9_-]*)", text)
-        first_word = _stem_token(first_match.group(1)) if first_match is not None else ""
-        first_canonical = _action_canonicals_for_tokens([first_match.group(1).lower()]) if first_match is not None else set()
-        constraint_text = bool(
-            re.search(
-                r"\b(?:idempotency[_ ]?key|duplicate events|same request arrives twice|"
-                r"retry the same call|double[- ]book|double[- ]charge|service_unavailable|503)\b",
-                lower,
-            )
-        )
-        if constraint_text and not first_canonical and first_word not in {_stem_token(word) for word in _ACTION_FIRST_WORDS}:
-            continue
-        rule_tokens = _rule_word_tokens(text)
+        rule_tokens = _rule_word_tokens(statement_text)
         rule_canonical = _action_canonicals_for_tokens(rule_tokens)
         rule_stems = {_stem_token(token) for token in rule_tokens if _stem_token(token)}
         matched_mutating = [
             tool
             for tool in mutating_tools
             if _tool_rule_match_v2(
-                {"name": tool, "description": profiles[tool].get("description", "")},
+                {"name": tool, "description": tool_descriptions.get(tool, "")},
                 profiles[tool],
-                text,
+                statement_text,
                 rule_tokens,
                 rule_stems,
                 rule_canonical,
@@ -2077,9 +2656,9 @@ def derive_action_intent_policy(
             tool
             for tool in approval_tools
             if _tool_rule_match_v2(
-                {"name": tool, "description": profiles[tool].get("description", "")},
+                {"name": tool, "description": tool_descriptions.get(tool, "")},
                 profiles[tool],
-                text,
+                statement_text,
                 rule_tokens,
                 rule_stems,
                 rule_canonical,
@@ -2088,113 +2667,141 @@ def derive_action_intent_policy(
                 tool_token_counts,
             )
         ]
-        approval_details = _approval_rule_details(rule, text)
-        if approval_details["looks_approval"] and not matched_approval and approval_tools:
+        approval_details = _approval_rule_details(rule, statement_text)
+        if not approval_details["requires_approval"] and not explicit_tool_mentioned(
+            statement_text, approval_tools
+        ):
+            matched_approval = []
+        if approval_details["requires_approval"] and not matched_approval and approval_tools:
             if matched_mutating or approval_details["limit_cents"] is not None or approval_details["days"] is not None:
                 if len(approval_tools) == 1:
                     matched_approval = list(approval_tools)
-        if not matched_mutating and not matched_approval:
-            continue
-        for tool in matched_mutating:
-            allowed_mutating.add(tool)
-            profile = profiles[tool]
-            triggers = _rule_triggers(text, {name: profiles[name].get("description", "") for name in profiles})
-            existing = tool_triggers.setdefault(tool, [])
-            for trigger in triggers:
-                if trigger not in existing:
-                    existing.append(trigger)
-            if approval_details["looks_approval"]:
-                conditional_approval_text = bool(
-                    re.search(
-                        r"\b(?:after\s+any\s+required\s+approval|if\s+(?:required|needed)|when\s+required|where\s+required|unless\s+approved)\b",
-                        lower,
-                    )
-                )
-                direct_approval_need = bool(
-                    re.search(
-                        r"\b(?:needs?\s+(?:human\s+|manager\s+|team\s+|coordinator\s+)?(?:approval|review)|requires?\s+(?:human\s+|manager\s+|team\s+|coordinator\s+)?(?:approval|review)|must\s+be\s+approved|approval\s+is\s+required)\b",
-                        lower,
-                    )
-                )
-                if (
-                    approval_details["limit_cents"] is None
-                    and approval_details["days"] is None
-                    and not conditional_approval_text
-                    and (direct_approval_need or _tool_needs_review(profile))
-                ):
-                    approval_required_tools.add(tool)
-                if rule_id:
-                    rule_actions_approval = approval_details
-                    approval_rules.append(
-                        {
-                            "rule_id": rule_id,
-                            "tools": [tool],
-                            "limit_cents": rule_actions_approval.get("limit_cents"),
-                            "days": rule_actions_approval.get("days"),
-                            "channel": rule_actions_approval.get("channel") or "",
-                        }
-                    )
-        for tool in matched_approval:
-            allowed_approval.add(tool)
-        primary_candidates = matched_mutating or matched_approval
-        positions: list[tuple[int, int, int, str]] = []
-        for tool in primary_candidates:
-            profile = profiles[tool]
-            action_position = len(rule_tokens) + 1
-            any_position = len(rule_tokens) + 1
-            for index, token in enumerate(rule_tokens):
-                stem = _stem_token(token)
-                matched_name = stem in profile["name_stems"] or any(
-                    _tokens_match(token, part) for part in profile["name_tokens"]
-                )
-                if matched_name and stem not in profile["domain_stems"]:
-                    if stem in profile["name_stems"] and (
-                        _action_canonicals_for_tokens([token]) & profile["canonical"]
-                    ):
-                        action_position = min(action_position, index)
-                if matched_name or stem in profile["domain_stems"]:
-                    any_position = min(any_position, index)
-            positions.append(
-                (action_position, any_position, primary_candidates.index(tool), tool)
-            )
-        positions.sort()
-        primary_tool = positions[0][3] if positions else (primary_candidates[0] if primary_candidates else "")
-        optional = bool(_OPTIONAL_RULE_RE.search(text)) and not bool(_REQUIRED_MODAL_RE.search(text))
-        required_lookups = _rule_required_lookups(
-            text, matched_mutating or matched_approval, read_only_tools, profiles
+        prohibited = _statement_is_prohibited_positive(statement_text, matched_mutating)
+        actionable = _statement_is_actionable(statement_text, matched_mutating, profiles)
+        first_match = re.match(r"\s*([A-Za-z][A-Za-z0-9_-]*)", statement_text)
+        first_word = _stem_token(first_match.group(1)) if first_match is not None else ""
+        first_canonical = (
+            _action_canonicals_for_tokens([first_match.group(1).lower()])
+            if first_match is not None
+            else set()
         )
-        for tool in matched_mutating:
-            if required_lookups:
-                bucket = required_lookups_by_tool.setdefault(tool, [])
-                for lookup in required_lookups:
-                    if lookup not in bucket:
-                        bucket.append(lookup)
-        if matched_mutating:
-            rule_actions.append(
-                {
-                    "rule_id": rule_id,
-                    "tools": list(matched_mutating),
-                    "primary_tool": primary_tool,
-                    "optional": optional,
-                    "approval_tools": list(matched_approval),
-                    "required_lookups": required_lookups,
-                    "requires_approval": bool(approval_details["looks_approval"]),
-                    "approval_limit_cents": approval_details["limit_cents"],
-                    "approval_days": approval_details["days"],
-                    "category": str(rule.get("category") or ""),
-                    "triggers": _rule_triggers(text, {name: profiles[name].get("description", "") for name in profiles}),
-                    "condition": copy.deepcopy(rule.get("condition")),
-                    "structured_facts": copy.deepcopy(rule.get("structured_facts") or {}),
-                    "kinds": [active_kind],
-                }
+        explicit_mutating = explicit_tool_mentioned(statement_text, matched_mutating)
+        constraint_text = bool(
+            re.search(
+                r"\b(?:idempotency[_ ]?key|duplicate events|same request arrives twice|"
+                r"retry the same call|double[- ]book|double[- ]charge|service_unavailable|503)\b",
+                lower,
             )
+        )
+        if (
+            constraint_text
+            and not first_canonical
+            and first_word not in first_action_stems
+            and not explicit_mutating
+        ):
+            actionable = False
+        is_positive = bool(matched_mutating) and not prohibited and actionable
+        if not is_positive:
+            non_positive_infos.append(
+                _constraint_info(
+                    rule,
+                    statement_text,
+                    matched_mutating,
+                    matched_approval,
+                    profiles,
+                    tool_token_counts,
+                    read_only_tools,
+                )
+            )
+            continue
+        groups = _split_matched_alternatives(
+            statement_text, matched_mutating, profiles, tool_token_counts
+        )
+        optional = bool(_OPTIONAL_RULE_RE.search(statement_text)) and not bool(
+            _REQUIRED_MODAL_RE.search(statement_text)
+        )
+        triggers = _rule_triggers(statement_text, tool_descriptions)
+        source = rule.get("source") if isinstance(rule.get("source"), dict) else {}
+        for group in groups:
+            if not group:
+                continue
+            primary_tool, _ = tool_positions(statement_text, group)
+            required_lookups = _rule_required_lookups(
+                statement_text, group, read_only_tools, profiles
+            )
+            for tool in group:
+                allowed_mutating.add(tool)
+                existing_triggers = tool_triggers.setdefault(tool, [])
+                for trigger in triggers:
+                    if trigger not in existing_triggers:
+                        existing_triggers.append(trigger)
+                if required_lookups:
+                    bucket = required_lookups_by_tool.setdefault(tool, [])
+                    for lookup in required_lookups:
+                        if lookup not in bucket:
+                            bucket.append(lookup)
+                if approval_details["requires_approval"]:
+                    if approval_details["limit_cents"] is not None or approval_details["days"] is not None:
+                        threshold_approval_tools.add(tool)
+                    else:
+                        direct_approval_tools.add(tool)
+                    if rule_id:
+                        approval_rules.append(
+                            {
+                                "rule_id": rule_id,
+                                "tools": [tool],
+                                "limit_cents": approval_details.get("limit_cents"),
+                                "days": approval_details.get("days"),
+                                "channel": approval_details.get("channel") or "",
+                            }
+                        )
+            for tool in matched_approval:
+                allowed_approval.add(tool)
+            cap_cents = _rule_cap_cents(statement_text)
+            max_amount_remaining = bool(
+                re.search(
+                    r"\b(?:remaining amount|more than the remaining|never refund more|never credit more)\b",
+                    lower,
+                )
+            )
+            action_entry: dict[str, Any] = {
+                "rule_id": rule_id,
+                "tools": list(group),
+                "primary_tool": primary_tool,
+                "optional": optional,
+                "approval_tools": list(matched_approval),
+                "required_lookups": list(required_lookups),
+                "requires_approval": bool(approval_details["requires_approval"]),
+                "approval_limit_cents": approval_details.get("limit_cents"),
+                "approval_days": approval_details.get("days"),
+                "approval_channel": approval_details.get("channel") or "",
+                "category": str(rule.get("category") or ""),
+                "triggers": list(triggers),
+                "condition": copy.deepcopy(rule.get("condition")),
+                "structured_facts": copy.deepcopy(rule.get("structured_facts") or {}),
+                "statement": statement_text,
+                "source_conversation_id": source.get("conversation_id"),
+                "cap_cents": cap_cents,
+                "max_amount_remaining": max_amount_remaining,
+                "constraint_rule_ids": [],
+                "forbidden_tools": [],
+                "constraints": [],
+                "exact_amount": False,
+                "approval_boundary_cents": [],
+                "kinds": [active_kind],
+            }
+            intent_entry = copy.deepcopy(action_entry)
+            intent_entry["kind"] = active_kind
+            rule_actions.append(action_entry)
+            intents.append(intent_entry)
+            positive_pairs.append((action_entry, intent_entry))
             if not optional:
-                sorted_tools = sorted(set(matched_mutating))
+                sorted_tools = sorted(set(group))
                 existing = next(
                     (link for link in required_links if link["tools"] == sorted_tools),
                     None,
                 )
-                conditional = bool(_CONDITIONAL_RULE_RE.search(text))
+                conditional = bool(_CONDITIONAL_RULE_RE.search(statement_text))
                 if existing is None:
                     required_links.append(
                         {
@@ -2207,24 +2814,20 @@ def derive_action_intent_policy(
                     if rule_id and rule_id not in existing["rule_ids"]:
                         existing["rule_ids"].append(rule_id)
                     existing["conditional"] = bool(existing.get("conditional")) and conditional
-        intents.append(
-            {
-                "rule_id": rule_id,
-                "kind": active_kind,
-                "tools": list(matched_mutating),
-                "approval_tools": list(matched_approval),
-                "primary_tool": primary_tool,
-                "required_lookups": required_lookups,
-                "requires_approval": bool(approval_details["looks_approval"]),
-                "approval_limit_cents": approval_details["limit_cents"],
-                "approval_days": approval_details["days"],
-                "category": str(rule.get("category") or ""),
-                "triggers": _rule_triggers(text, {name: profiles[name].get("description", "") for name in profiles}),
-                "condition": copy.deepcopy(rule.get("condition")),
-                "structured_facts": copy.deepcopy(rule.get("structured_facts") or {}),
-                "statement": text,
-            }
-        )
+    _attach_constraints(
+        non_positive_infos,
+        positive_pairs,
+        profiles,
+        mutating_tools,
+        read_only_tools,
+        required_lookups_by_tool,
+    )
+    needs_review_tools = {
+        tool for tool in mutating_tools if _tool_needs_review(profiles[tool])
+    }
+    approval_required_tools = (
+        (needs_review_tools - threshold_approval_tools) | direct_approval_tools
+    )
     return {
         "constrained": True,
         "client_tools": client_tools,
@@ -2236,6 +2839,7 @@ def derive_action_intent_policy(
         "required_links": required_links,
         "rule_actions": rule_actions,
         "intents": intents,
+        "constraints": non_positive_infos,
         "kind_tool_matches": [tool for tool in mutating_tools if tool in kind_tool_matches],
         "delivery_kind": active_kind,
         "profiles": profiles,
@@ -2244,6 +2848,7 @@ def derive_action_intent_policy(
         "approval_rules": approval_rules,
         "tool_triggers": tool_triggers,
     }
+
 
 def _action_identifier_pairs(arguments: Any) -> list[tuple[str, str]]:
     if not isinstance(arguments, dict):
@@ -2513,9 +3118,28 @@ def _approval_request_action_failure(
             }
     if policy.get("requires_approval"):
         return None
+    intent_for_limits = (
+        policy.get("action_intent")
+        if isinstance(policy.get("action_intent"), dict)
+        else {}
+    )
+    rule_actions = [
+        item
+        for item in (intent_for_limits.get("rule_actions") or [])
+        if isinstance(item, dict)
+    ]
     for action in actions:
         if is_approval_request_tool(action["tool"]):
             continue
+        tool_limits = [
+            int(item.get("approval_limit_cents"))
+            for item in rule_actions
+            if action["tool"] in (item.get("tools") or [])
+            and item.get("requires_approval")
+            and isinstance(item.get("approval_limit_cents"), int)
+            and not isinstance(item.get("approval_limit_cents"), bool)
+            and item.get("approval_limit_cents") > 0
+        ]
         arguments = action.get("arguments") if isinstance(action.get("arguments"), dict) else {}
         for key, value in arguments.items():
             key_text = str(key)
@@ -2524,8 +3148,14 @@ def _approval_request_action_failure(
             parsed = _numeric(value)
             if parsed is None or parsed < 0:
                 continue
-            cents = parsed if key_text.lower().endswith("cents") else parsed * 100.0
+            cents = (
+                parsed
+                if key_text.lower().endswith("cents") or key_text.lower() == "amount"
+                else parsed * 100.0
+            )
             if _approval_required_for_amount(policy, cents):
+                return None
+            if tool_limits and cents > float(min(tool_limits)):
                 return None
     return {
         "code": "unnecessary_approval_request",
@@ -3057,7 +3687,11 @@ def validate_tool_call(
                 "code": "invalid_amount",
                 "message": f"Amount argument {key_text} is invalid; no action was taken.",
             }
-        cents = parsed if key_text.lower().endswith("cents") else parsed * 100.0
+        cents = (
+            parsed
+            if key_text.lower().endswith("cents") or key_text.lower() == "amount"
+            else parsed * 100.0
+        )
         amounts.append((key_text, parsed, cents))
     plan_amount = policy.get("amount_cents")
     plan_value = _numeric(plan_amount) if plan_amount is not None else None
@@ -3071,11 +3705,43 @@ def validate_tool_call(
     if not trusted_cents:
         for key_text, value in (policy.get("payload_amounts") or {}).items():
             trusted_cents.update(_amount_cents_candidates(key_text, value))
+    intent_for_limits = (
+        policy.get("action_intent")
+        if isinstance(policy.get("action_intent"), dict)
+        else {}
+    )
+    tool_rule_actions = [
+        item
+        for item in (intent_for_limits.get("rule_actions") or [])
+        if isinstance(item, dict) and name in (item.get("tools") or [])
+    ]
+    tool_rules_caps = [
+        int(item.get("cap_cents"))
+        for item in tool_rule_actions
+        if isinstance(item.get("cap_cents"), int)
+        and not isinstance(item.get("cap_cents"), bool)
+        and item.get("cap_cents") > 0
+    ]
+    tool_rules_limits = [
+        int(item.get("approval_limit_cents"))
+        for item in tool_rule_actions
+        if item.get("requires_approval")
+        and isinstance(item.get("approval_limit_cents"), int)
+        and not isinstance(item.get("approval_limit_cents"), bool)
+        and item.get("approval_limit_cents") > 0
+    ]
     allowed_cents = (
         _derive_amounts(mold.get("amount_transforms") or [], trusted_cents)
         if trusted_cents
         else set()
     )
+    if trusted_cents and tool_rules_caps:
+        cap_value = float(min(tool_rules_caps))
+        allowed_cents = {
+            min(float(base), cap_value)
+            for base in trusted_cents
+            if float(base) >= 0
+        }
 
     def matches_expected(key_text: str, parsed: float, cents: float, expected: set[float] | set[int]) -> bool:
         if not expected:
@@ -3116,6 +3782,8 @@ def validate_tool_call(
                         "message": "Proposed amount does not match trusted delivery facts; no action was taken.",
                     }
             if _approval_required_for_amount(policy, cents):
+                requires_approval = True
+            if tool_rules_limits and cents > float(min(tool_rules_limits)):
                 requires_approval = True
             fee_amounts = mold.get("fee_amounts_cents") or []
             lower_name = name.lower()

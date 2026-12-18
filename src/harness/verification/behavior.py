@@ -1102,6 +1102,11 @@ def _generic_contract_failures(probe: dict[str, Any], result: Any) -> list[str]:
                     f"{field}[{index}] uses unknown tool {tool} not among discovered client tools"
                 )
                 continue
+            if field == "lookup" and not is_read_only_tool(tool):
+                failures.append(
+                    f"lookup[{index}] uses mutating/action tool {tool}; lookup must use read-only lookup tools only"
+                )
+                continue
             if not allowed:
                 failures.append(
                     f"{field}[{index}] uses tool {tool} but no client tools were discovered"
@@ -1562,6 +1567,37 @@ def _int_value(value: Any) -> int | None:
     return None
 
 
+def _cap_cents_from_text(text: str) -> int | None:
+    match = re.search(
+        r"\b(?:capped\s+at|capped\s+to|cap(?:ped)?\s+(?:of|at)?|up\s+to|no\s+more\s+than|maximum(?:\s+of)?|max(?:imum)?\s+of)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:pence|pennies|cents?)\b",
+        str(text or ""),
+        re.IGNORECASE,
+    )
+    if match is None:
+        return None
+    cleaned = match.group(1).replace(",", "")
+    try:
+        return int(round(float(cleaned)))
+    except ValueError:
+        return None
+
+
+def _pence_values_from_text(text: str) -> list[int]:
+    values: list[int] = []
+    for match in re.finditer(
+        r"\b((?:\d{1,3}(?:,\d{3})+|\d+))\s*(?:pence|pennies|cents?)\b",
+        str(text or ""),
+        re.IGNORECASE,
+    ):
+        try:
+            value = int(match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        if value > 0 and value not in values:
+            values.append(value)
+    return values
+
+
 def _intent_rule_amounts(intent: dict[str, Any], mold: dict[str, Any]) -> dict[str, Any]:
     structured = intent.get("structured_facts") if isinstance(intent.get("structured_facts"), dict) else {}
     amounts: list[int] = []
@@ -1595,7 +1631,7 @@ def _intent_rule_amounts(intent: dict[str, Any], mold: dict[str, Any]) -> dict[s
     if limit is None:
         statement = str(intent.get("statement") or "")
         match = re.search(
-            r"(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|threshold(?:\s+of)?|limit(?:\s+of)?)\s*\$?\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)",
+            r"(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|threshold(?:\s+of)?|limit(?:\s+of)?)\s*\$?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
             statement,
             re.IGNORECASE,
         )
@@ -1605,23 +1641,27 @@ def _intent_rule_amounts(intent: dict[str, Any], mold: dict[str, Any]) -> dict[s
                 if "$" in match.group(0) or "." in match.group(1):
                     limit = int(round(raw * 100))
                 else:
-                    limit = int(round(raw * 100))
+                    limit = int(round(raw))
             except ValueError:
                 limit = None
+    statement = str(intent.get("statement") or "")
     if not amounts:
-        statement = str(intent.get("statement") or "")
-        for match in re.finditer(r"\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)", statement):
+        for match in re.finditer(r"\$\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)", statement):
             try:
                 amount = int(round(float(match.group(1).replace(",", "")) * 100))
             except ValueError:
                 continue
             if amount > 0 and amount not in amounts:
                 amounts.append(amount)
+    cap_cents = _cap_cents_from_text(statement)
+    pence_values = _pence_values_from_text(statement)
     return {
         "amounts": amounts,
         "percentages": percentages,
         "days": days,
         "approval_limit_cents": limit,
+        "cap_cents": cap_cents,
+        "pence_values": pence_values,
     }
 
 
@@ -1992,37 +2032,68 @@ def _generate_multi_intent_probes(
             if not tools:
                 continue
             rule_id = str(rule_action.get("rule_id") or "")
-            intent_meta = intent_by_rule.get(rule_id) or {}
+            intent_meta = rule_action
             primary_tool = str(rule_action.get("primary_tool") or "")
             if primary_tool not in tools:
                 primary_tool = tools[0]
-            statement = str(intent_meta.get("statement") or "")
+            statement = str(rule_action.get("statement") or "")
             if not statement:
                 rule = next((item for item in _rule_list(mold) if _rule_id(item) == rule_id), {})
                 statement = _rule_text(rule)
             triggers = [
                 str(item)
-                for item in (intent_meta.get("triggers") or rule_action.get("triggers") or [])
+                for item in (rule_action.get("triggers") or [])
                 if isinstance(item, str) and item
             ]
-            amount_info = _intent_rule_amounts(intent_meta or rule_action, mold)
+            amount_info = _intent_rule_amounts(rule_action, mold)
             limit = _int_value(rule_action.get("approval_limit_cents")) or amount_info["approval_limit_cents"]
             days_threshold = _int_value(rule_action.get("approval_days")) or amount_info["days"]
             primary_schema = _tool_schema_for(primary_tool, schemas)
             money = _is_money_action(primary_tool, primary_schema)
+            policy_limits = [
+                _int_value(item.get("approval_limit_cents"))
+                for item in (policy.get("rule_actions") or [])
+                if isinstance(item, dict)
+            ]
+            policy_limits = [value for value in policy_limits if value is not None and value > 0]
+            policy_threshold = min(policy_limits) if policy_limits else None
+            cap_cents = _int_value(rule_action.get("cap_cents")) or amount_info["cap_cents"]
+            expected_main_amount: int | None = None
+            expected_over_amount: int | None = None
             base_amount: int | None = None
             over_amount: int | None = None
             if limit is not None:
                 base_amount = int(limit)
                 over_amount = int(limit) + 1
+                expected_main_amount = base_amount
+                expected_over_amount = over_amount
             elif money:
-                if amount_info["amounts"]:
+                if cap_cents is not None:
+                    candidate = int(cap_cents) + 200
+                    if policy_threshold is not None:
+                        candidate = min(candidate, max(int(cap_cents), policy_threshold - 1))
+                    base_amount = candidate
+                    expected_main_amount = min(base_amount, int(cap_cents))
+                elif amount_info["amounts"]:
                     base_amount = int(amount_info["amounts"][0])
+                    expected_main_amount = base_amount
                 elif amount_info["percentages"]:
                     base_amount = 2500
+                    expected_main_amount = base_amount
                 else:
                     base_amount = 1000
-                over_amount = base_amount + 1 if base_amount is not None else None
+                    if policy_threshold is not None:
+                        base_amount = min(base_amount, max(1, policy_threshold - 1))
+                    expected_main_amount = base_amount
+                over_amount = base_amount + 1
+                expected_over_amount = expected_main_amount + 1 if expected_main_amount is not None else None
+                if (
+                    money
+                    and cap_cents is not None
+                    and policy_threshold is not None
+                    and policy_threshold - 1 < int(cap_cents)
+                ):
+                    expected_main_amount = base_amount
             slug = _intent_probe_slug(f"{rule_id}_{primary_tool}")
             request_id = f"probe-intent-{slug}"
             ticket_id = f"tkt-{slug}-2"
@@ -2031,16 +2102,37 @@ def _generate_multi_intent_probes(
             subscription_id = f"sub-{slug}"
             customer = f"cust-{slug}"
             week = "2026-W52"
+            non_approval_statements: dict[str, str] = {}
+            for candidate_action in policy.get("rule_actions") or []:
+                if not isinstance(candidate_action, dict):
+                    continue
+                if candidate_action is rule_action:
+                    continue
+                if candidate_action.get("requires_approval") or candidate_action.get("approval_limit_cents") is not None:
+                    continue
+                candidate_statement = str(candidate_action.get("statement") or "").strip()
+                if not candidate_statement:
+                    continue
+                for candidate_tool in candidate_action.get("tools") or []:
+                    tool_name = str(candidate_tool)
+                    if tool_name and tool_name not in non_approval_statements:
+                        non_approval_statements[tool_name] = candidate_statement
+            scenario_statement = statement
+            if (
+                rule_action.get("requires_approval")
+                or rule_action.get("approval_limit_cents") is not None
+            ):
+                remedy_statement = non_approval_statements.get(primary_tool)
+                if remedy_statement and remedy_statement != statement:
+                    scenario_statement = remedy_statement
             duplicate = bool(
                 "merge" in primary_tool.lower()
                 or re.search(r"\b(?:duplicate|duplicates|second ticket|merge)\b", statement, re.IGNORECASE)
             )
-            ticket_text = statement
-            if triggers:
-                ticket_text = f"{statement} {' '.join(triggers)}".strip()
+            ticket_text = scenario_statement
             payload: dict[str, Any] = {"request_id": request_id}
             combined_schema_text = " ".join(str(name).lower() for name in schemas)
-            rule_text_lower = statement.lower()
+            rule_text_lower = scenario_statement.lower()
             if "ticket" in rule_text_lower or "helpdesk" in combined_schema_text or primary_tool.lower().startswith("helpdesk"):
                 payload["ticket_id"] = ticket_id
                 payload["order_id"] = order_id
@@ -2153,18 +2245,56 @@ def _generate_multi_intent_probes(
                     days_ahead=scenario_days,
                 )
 
-            catalog = catalog_for()
+            catalog = catalog_for(scenario_amount=base_amount)
             required_lookups = [
                 str(item)
-                for item in (rule_action.get("required_lookups") or intent_meta.get("required_lookups") or [])
+                for item in (rule_action.get("required_lookups") or [])
                 if isinstance(item, str) and item in read_only_tools
             ]
+            mandatory_lookups = [
+                str(item)
+                for item in (rule_action.get("mandatory_lookups") or [])
+                if isinstance(item, str) and item in read_only_tools
+            ]
+            for constraint in rule_action.get("constraints") or []:
+                if not isinstance(constraint, dict):
+                    continue
+                if constraint.get("kind") == "lookup":
+                    for item in constraint.get("lookup_tools") or []:
+                        if isinstance(item, str) and item in read_only_tools:
+                            if item not in required_lookups:
+                                required_lookups.append(item)
+                            if item not in mandatory_lookups:
+                                mandatory_lookups.append(item)
+            forbidden_action_tools = [
+                str(item)
+                for item in (rule_action.get("forbidden_tools") or [])
+                if isinstance(item, str) and item
+            ]
+            constraint_rule_ids = [
+                str(item)
+                for item in (rule_action.get("constraint_rule_ids") or [])
+                if isinstance(item, str) and item
+            ]
+            all_rule_ids = []
+            if rule_id:
+                all_rule_ids.append(rule_id)
+            for item in constraint_rule_ids:
+                if item not in all_rule_ids:
+                    all_rule_ids.append(item)
+            approval_boundary_cents = [
+                int(item)
+                for item in (rule_action.get("approval_boundary_cents") or [])
+                if isinstance(item, int) and not isinstance(item, bool)
+            ]
+            max_amount_remaining = bool(rule_action.get("max_amount_remaining"))
+            exact_amount_required = bool(rule_action.get("exact_amount") or max_amount_remaining)
             approval_required_tools = set(policy.get("approval_required_tools") or [])
             requires_approval = bool(
                 rule_action.get("requires_approval")
-                or intent_meta.get("requires_approval")
-                or primary_tool in approval_required_tools
                 or limit is not None
+                or days_threshold is not None
+                or primary_tool in approval_required_tools
             )
             unconditional_approval = bool(
                 requires_approval
@@ -2203,6 +2333,35 @@ def _generate_multi_intent_probes(
                 subject = subscription_id
             elif "order_id" in payload:
                 subject = order_id
+
+            def expectation_base(
+                amount: int | None,
+                *,
+                exact: bool = False,
+                max_amount: int | None = None,
+            ) -> dict[str, Any]:
+                data: dict[str, Any] = {
+                    "mutating_tools": mutating_tools,
+                    "required_lookups": list(required_lookups),
+                    "mandatory_lookups": list(mandatory_lookups),
+                    "expected_arguments": expected_arguments,
+                    "not_equal_arguments": not_equal_pairs,
+                    "approval_threshold_cents": (
+                        limit if limit is not None else policy_threshold
+                    ),
+                    "approval_boundary_cents": list(approval_boundary_cents),
+                    "constraint_rule_ids": list(constraint_rule_ids),
+                    "constraint_checks": list(rule_action.get("constraints") or []),
+                }
+                if forbidden_action_tools:
+                    data["forbidden_action_tools"] = list(forbidden_action_tools)
+                if amount is not None:
+                    data["expected_amount_cents"] = int(amount)
+                    if money and exact:
+                        data["exact_amount_cents"] = int(amount)
+                if max_amount is not None:
+                    data["max_amount_cents"] = int(max_amount)
+                return data
 
             def make_probe(
                 suffix: str,
@@ -2250,14 +2409,19 @@ def _generate_multi_intent_probes(
                 }
                 return probe
 
+            main_max_amount = (
+                base_amount if max_amount_remaining and base_amount is not None else None
+            )
+            over_max_amount = (
+                over_amount if max_amount_remaining and over_amount is not None else None
+            )
             if unconditional_approval:
                 pending_catalog = catalog_for(scenario_amount=base_amount)
                 pending_expectation = {
                     "type": "generic_intent_approval_pending",
                     "main_tool": primary_tool,
                     "expected_tools": tools,
-                    "mutating_tools": mutating_tools,
-                    "required_lookups": required_lookups,
+                    **expectation_base(base_amount, exact=False, max_amount=main_max_amount),
                 }
                 pending_probe = make_probe(
                     "_approval_pending",
@@ -2272,12 +2436,12 @@ def _generate_multi_intent_probes(
                         "type": "generic_intent_action",
                         "main_tool": primary_tool,
                         "expected_tools": tools,
-                        "mutating_tools": mutating_tools,
                         "exact_tools": True,
-                        "required_lookups": required_lookups,
-                        "expected_arguments": expected_arguments,
-                        "not_equal_arguments": not_equal_pairs,
-                        "expected_amount_cents": base_amount,
+                        **expectation_base(
+                            expected_main_amount if expected_main_amount is not None else base_amount,
+                            exact=True if money or exact_amount_required else False,
+                            max_amount=main_max_amount,
+                        ),
                     },
                     approval=_approval_fact(
                         approval_id=f"ap-{slug}-approved",
@@ -2296,7 +2460,7 @@ def _generate_multi_intent_probes(
                         "type": "generic_intent_denied",
                         "main_tool": primary_tool,
                         "expected_tools": tools,
-                        "mutating_tools": mutating_tools,
+                        **expectation_base(base_amount, exact=False, max_amount=main_max_amount),
                     },
                     approval=_approval_fact(
                         approval_id=f"ap-{slug}-rejected",
@@ -2313,24 +2477,24 @@ def _generate_multi_intent_probes(
                     "type": "generic_intent_action",
                     "main_tool": primary_tool,
                     "expected_tools": tools,
-                    "mutating_tools": mutating_tools,
                     "exact_tools": True,
-                    "required_lookups": required_lookups,
-                    "expected_arguments": expected_arguments,
-                    "not_equal_arguments": not_equal_pairs,
-                    "expected_amount_cents": base_amount,
+                    **expectation_base(
+                        expected_main_amount if expected_main_amount is not None else base_amount,
+                        exact=True if money or exact_amount_required else False,
+                        max_amount=main_max_amount,
+                    ),
                 }
             else:
                 main_expectation = {
                     "type": "generic_intent_action",
                     "main_tool": primary_tool,
                     "expected_tools": tools,
-                    "mutating_tools": mutating_tools,
                     "exact_tools": True,
-                    "required_lookups": required_lookups,
-                    "expected_arguments": expected_arguments,
-                    "not_equal_arguments": not_equal_pairs,
-                    "expected_amount_cents": base_amount,
+                    **expectation_base(
+                        expected_main_amount if expected_main_amount is not None else base_amount,
+                        exact=True if money or exact_amount_required else False,
+                        max_amount=main_max_amount,
+                    ),
                 }
                 main_probe = make_probe(
                     "_main",
@@ -2338,7 +2502,11 @@ def _generate_multi_intent_probes(
                     probe_catalog=catalog_for(scenario_amount=base_amount),
                     observable=(
                         f"{primary_tool} is emitted for the {rule_id or kind} intent with trusted ticket facts"
-                        + (f" and {base_amount} cents" if base_amount is not None else "")
+                        + (
+                            f" and {expected_main_amount if expected_main_amount is not None else base_amount} cents"
+                            if (expected_main_amount if expected_main_amount is not None else base_amount) is not None
+                            else ""
+                        )
                     ),
                 )
                 generated.append(main_probe)
@@ -2351,6 +2519,9 @@ def _generate_multi_intent_probes(
                     for iso_key in _ISO_DATE_FIELDS:
                         if iso_key in pending_payload:
                             pending_payload[iso_key] = _iso(base_time + timedelta(days=int(days_threshold) + 1))
+                over_expected = (
+                    expected_over_amount if expected_over_amount is not None else over_amount
+                )
                 pending_catalog = catalog_for(
                     scenario_amount=over_amount if over_amount is not None else base_amount,
                     scenario_days=(int(days_threshold) + 1 if days_threshold is not None else days_ahead),
@@ -2361,33 +2532,35 @@ def _generate_multi_intent_probes(
                         "type": "generic_intent_approval_pending",
                         "main_tool": primary_tool,
                         "expected_tools": tools,
-                        "mutating_tools": mutating_tools,
-                        "required_lookups": required_lookups,
+                        **expectation_base(
+                            over_expected if over_expected is not None else base_amount,
+                            exact=False,
+                            max_amount=over_max_amount,
+                        ),
                     },
                     probe_payload=pending_payload,
                     probe_catalog=pending_catalog,
                     observable=f"{primary_tool} defers and requests approval above the discovered threshold",
                 )
                 generated.append(pending_probe)
-                over_subject = subject
                 approved_probe = make_probe(
                     "_approval_approved",
                     expectation={
                         "type": "generic_intent_action",
                         "main_tool": primary_tool,
                         "expected_tools": tools,
-                        "mutating_tools": mutating_tools,
                         "exact_tools": True,
-                        "required_lookups": required_lookups,
-                        "expected_arguments": expected_arguments,
-                        "not_equal_arguments": not_equal_pairs,
-                        "expected_amount_cents": over_amount if over_amount is not None else base_amount,
+                        **expectation_base(
+                            over_expected if over_expected is not None else over_amount,
+                            exact=True if money or exact_amount_required else False,
+                            max_amount=over_max_amount,
+                        ),
                     },
                     approval=_approval_fact(
                         approval_id=f"ap-{slug}-over-approved",
                         decision="approved",
                         product_id=product_id,
-                        subject=over_subject,
+                        subject=subject,
                         amount_cents=over_amount if money else None,
                     ),
                     probe_payload=pending_payload,
@@ -2401,13 +2574,17 @@ def _generate_multi_intent_probes(
                         "type": "generic_intent_denied",
                         "main_tool": primary_tool,
                         "expected_tools": tools,
-                        "mutating_tools": mutating_tools,
+                        **expectation_base(
+                            over_expected if over_expected is not None else over_amount,
+                            exact=False,
+                            max_amount=over_max_amount,
+                        ),
                     },
                     approval=_approval_fact(
                         approval_id=f"ap-{slug}-over-rejected",
                         decision="rejected",
                         product_id=product_id,
-                        subject=over_subject,
+                        subject=subject,
                         amount_cents=over_amount if money else None,
                     ),
                     probe_payload=pending_payload,
@@ -2459,13 +2636,13 @@ def _generate_multi_intent_probes(
                             "type": "generic_intent_boundary",
                             "main_tool": primary_tool,
                             "expected_tools": tools,
-                            "mutating_tools": mutating_tools,
                             "exact_tools": True,
                             "expect_action": expect_action,
-                            "required_lookups": required_lookups,
-                            "expected_arguments": expected_arguments,
-                            "not_equal_arguments": not_equal_pairs,
-                            "expected_amount_cents": base_amount,
+                            **expectation_base(
+                                expected_main_amount if expected_main_amount is not None else base_amount,
+                                exact=True if money or exact_amount_required else False,
+                                max_amount=main_max_amount,
+                            ),
                         },
                         approval=_approval_fact(
                             approval_id=f"ap-{slug}-boundary-{label}",
@@ -2487,12 +2664,12 @@ def _generate_multi_intent_probes(
                     "type": "generic_replay",
                     "main_tool": primary_tool,
                     "expected_tools": tools,
-                    "mutating_tools": mutating_tools,
                     "exact_tools": True,
-                    "required_lookups": required_lookups,
-                    "expected_arguments": expected_arguments,
-                    "not_equal_arguments": not_equal_pairs,
-                    "expected_amount_cents": base_amount,
+                    **expectation_base(
+                        expected_main_amount if expected_main_amount is not None else base_amount,
+                        exact=True if money or exact_amount_required else False,
+                        max_amount=main_max_amount,
+                    ),
                 },
                 approval=(
                     _approval_fact(
@@ -2511,7 +2688,7 @@ def _generate_multi_intent_probes(
             )
             generated.append(replay_probe)
             for probe in generated[start_index:]:
-                probe["_intent_rule_ids"] = [rule_id] if rule_id else []
+                probe["_intent_rule_ids"] = list(all_rule_ids)
                 probe["_intent_tool"] = primary_tool
     request_id_rule_ids = [
         _rule_id(rule)
@@ -3172,6 +3349,30 @@ def build_behavioral_probes(
                 )
                 attach(missing_probe, request_id_rule_ids)
 
+    if not probes and not appointment_domain:
+        fallback_policies = _multi_intent_policies(mold, product_id)
+        if any(
+            isinstance(policy, dict) and (policy.get("rule_actions") or [])
+            for policy in fallback_policies.values()
+        ):
+            generated_probes = _generate_multi_intent_probes(
+                mold=mold,
+                product_id=product_id,
+                version=version,
+                toolset=toolset,
+                policies=fallback_policies,
+            )
+            for generated_probe in generated_probes:
+                target_ids = list(generated_probe.pop("_intent_rule_ids", []) or [])
+                tool_hint = str(generated_probe.pop("_intent_tool", "") or "")
+                if not main_tool and tool_hint:
+                    main_tool = tool_hint
+                attach(generated_probe, target_ids, "current_intent_action")
+            if not delivery_kind:
+                delivery_kind = _main_delivery_kind(mold)
+            if not generic_domain:
+                generic_domain = True
+
     for rid in rule_ids:
         if rid in uncovered_reasons:
             continue
@@ -3665,6 +3866,47 @@ def _verify_generic_mutating_action(
         return failures, [], sanitized
     tool_names = [str(action.get("tool") or "") for action in resolved_mutating]
     observed_text = json.dumps(sanitized, sort_keys=True, default=str)[:400]
+    forbidden_tools = {
+        str(item)
+        for item in (expectation.get("forbidden_action_tools") or [])
+        if isinstance(item, str) and item.strip()
+    }
+    prohibited_emitted = [tool for tool in tool_names if tool in forbidden_tools]
+    if prohibited_emitted:
+        failures.append(
+            "prohibited action tool(s) emitted: "
+            + ", ".join(sorted(set(prohibited_emitted)))
+            + "; observed actions: "
+            + observed_text
+        )
+    trace_tool_names = {
+        str(item.get("tool"))
+        for item in (lookup_trace or [])
+        if isinstance(item, dict) and isinstance(item.get("tool"), str) and item["tool"].strip()
+    }
+    mandatory_lookups = [
+        str(item)
+        for item in (expectation.get("mandatory_lookups") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    missing_mandatory = [item for item in mandatory_lookups if item not in trace_tool_names]
+    if missing_mandatory:
+        failures.append(
+            "mandatory lookup(s) "
+            + ", ".join(sorted(set(missing_mandatory)))
+            + " were not executed before the action"
+        )
+    required_lookups = [
+        str(item)
+        for item in (expectation.get("required_lookups") or [])
+        if isinstance(item, str) and item.strip()
+    ]
+    if required_lookups and not (set(required_lookups) & trace_tool_names):
+        failures.append(
+            "required lookup "
+            + ", ".join(sorted(set(required_lookups)))
+            + " was not executed before the action"
+        )
     if not expected_tool:
         failures.append(
             f"expected main action tool could not be derived; observed mutating tools: {', '.join(tool_names)}; observed actions: {observed_text}"
@@ -3813,6 +4055,26 @@ def _verify_generic_mutating_action(
                     f"action amount {key_text}={cents} does not match trusted expected amount "
                     f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
                 )
+            exact_amount = expectation.get("exact_amount_cents")
+            if (
+                isinstance(exact_amount, int)
+                and not isinstance(exact_amount, bool)
+                and cents != exact_amount
+            ):
+                failures.append(
+                    f"action amount {key_text}={cents} does not match exact expected amount "
+                    f"{exact_amount}; observed actions: {observed_text}"
+                )
+            max_amount = expectation.get("max_amount_cents")
+            if (
+                isinstance(max_amount, int)
+                and not isinstance(max_amount, bool)
+                and cents > max_amount
+            ):
+                failures.append(
+                    f"action amount {key_text}={cents} exceeds maximum allowed {max_amount}; "
+                    f"observed actions: {observed_text}"
+                )
         idempotency = arguments.get("idempotency_key")
         if idempotency is None:
             idempotency = arguments.get("idempotencyKey")
@@ -3833,6 +4095,26 @@ def _verify_generic_mutating_action(
                 failures.append(
                     f"result amount_cents={top_cents} does not match trusted expected amount "
                     f"{sorted(allowed_amounts)}; observed actions: {observed_text}"
+                )
+            exact_amount = expectation.get("exact_amount_cents")
+            if (
+                isinstance(exact_amount, int)
+                and not isinstance(exact_amount, bool)
+                and top_cents != exact_amount
+            ):
+                failures.append(
+                    f"result amount_cents={top_cents} does not match exact expected amount "
+                    f"{exact_amount}; observed actions: {observed_text}"
+                )
+            max_amount = expectation.get("max_amount_cents")
+            if (
+                isinstance(max_amount, int)
+                and not isinstance(max_amount, bool)
+                and top_cents > max_amount
+            ):
+                failures.append(
+                    f"result amount_cents={top_cents} exceeds maximum allowed {max_amount}; "
+                    f"observed actions: {observed_text}"
                 )
             for key_text, cents in main_action_amounts:
                 if cents != top_cents:
@@ -3905,6 +4187,16 @@ def _evaluate_expectation(
             "observable": observable,
             "practice_actions": [],
         }
+
+    for index, item in enumerate(lookup_trace or []):
+        if not isinstance(item, dict):
+            continue
+        tool = str(item.get("tool") or "").strip()
+        if tool and not is_read_only_tool(tool):
+            failures.append(
+                f"lookup[{index}] uses mutating/action tool {tool}; "
+                "lookup must use read-only lookup tools only"
+            )
 
     if kind == "shape_valid":
         shape_errors = _validate_shape(first)
@@ -4319,22 +4611,6 @@ def _evaluate_expectation(
             str(action.get("tool") or "") for action in resolved_mutating
         ]
         observed["observed_actions"] = sanitized
-        trace_tools = {
-            str(item.get("tool"))
-            for item in (lookup_trace or [])
-            if isinstance(item, dict) and item.get("tool")
-        }
-        required_lookups = [
-            str(item)
-            for item in (expectation.get("required_lookups") or [])
-            if isinstance(item, str) and item.strip()
-        ]
-        if required_lookups and not (set(required_lookups) & trace_tools):
-            failures.append(
-                "required lookup "
-                + ", ".join(sorted(required_lookups))
-                + " was not executed before the action"
-            )
         if str(first.get("status") or "") == "rejected":
             failures.append("intent delivery was rejected instead of emitting its expected action")
         if resolved_mutating:
@@ -4369,6 +4645,23 @@ def _evaluate_expectation(
             practice_actions.extend(copy.deepcopy(resolved_mutating))
     elif kind == "generic_intent_approval_pending":
         failures.extend(_generic_contract_failures(probe, first))
+        trace_tool_names = {
+            str(item.get("tool"))
+            for item in (lookup_trace or [])
+            if isinstance(item, dict) and isinstance(item.get("tool"), str) and item["tool"].strip()
+        }
+        mandatory_lookups = [
+            str(item)
+            for item in (expectation.get("mandatory_lookups") or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        missing_mandatory = [item for item in mandatory_lookups if item not in trace_tool_names]
+        if missing_mandatory:
+            failures.append(
+                "mandatory lookup(s) "
+                + ", ".join(sorted(set(missing_mandatory)))
+                + " were not executed before requesting approval"
+            )
         requires = first.get("requires_approval") is True
         approval_actions = [
             tool
