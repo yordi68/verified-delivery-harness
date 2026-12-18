@@ -78,6 +78,7 @@ _ALLOWED_DECISION_IMPORTS = frozenset(
         "math",
         "re",
         "typing",
+        "zoneinfo",
     }
 )
 _DISALLOWED_DECISION_CALLS = frozenset(
