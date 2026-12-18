@@ -3489,16 +3489,18 @@ def public_contract(
             "to another existing related record (for example merging a duplicate ticket) and the "
             "delivery payload or ticket lookup has no other target id, call "
             + ticket_search_guidance
-            + " from lookup_tools with the trusted order id, customer id, or query. Read the "
-            "returned id list from either a JSON array or an object envelope containing ticket_ids, "
-            "ids, tickets, or results arrays, and use another returned record id (never the same record id) as "
-            "the target argument (for example "
+            + " from lookup_tools with the trusted order id, customer id, or query before acting on the "
+            "ticket. Read the returned id list from either a JSON array or an object envelope containing "
+            "ticket_ids, ids, tickets, or results arrays. If search returns another existing record id "
+            "different from the active ticket id (for example an earlier ticket for the same order or "
+            "customer), treat the active ticket as a duplicate and use that other record id as the target "
+            "argument (for example "
             + merge_into_guidance
             + " via "
             + merge_action_guidance
-            + "). Only leave the ticket pending or handled with no action when the search "
-            "returns no other record id. Never guess the target id or reuse the current record id "
-            "as into_ticket_id."
+            + ") instead of acting on the new ticket; do not rely only on literal words in the ticket text. "
+            "Only leave the ticket pending or handled with no action when the search returns no other record "
+            "id. Never guess the target id or reuse the current record id as into_ticket_id."
         ),
         "companion_action_links": (
             "delivery_kind_action_policy[kind].required_links lists required companion action "
