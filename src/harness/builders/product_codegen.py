@@ -2536,6 +2536,21 @@ def _validate_sample_behavior(
                     f"decision module evaluate() raised for kind {kind}: {type(exc).__name__}: {exc}"
                 ) from None
             validate_plan_arguments(plan, contract)
+            if (
+                round_index == 0
+                and kind == "ticket.created"
+                and "helpdesk_get_ticket" in (contract.get("client_tools") or [])
+            ):
+                initial_lookups = {
+                    str(step.get("tool") or "")
+                    for step in (plan.get("lookup") or [])
+                    if isinstance(step, dict)
+                }
+                if "helpdesk_get_ticket" not in initial_lookups:
+                    raise ValueError(
+                        "decision module for kind ticket.created must request the helpdesk_get_ticket "
+                        "lookup first using payload ticket_id before classifying or acting"
+                    )
             if not isinstance(plan, dict):
                 raise ValueError("decision module evaluate() must return an object")
             plan_allowed = plan.get("allowed_tools")
@@ -3240,6 +3255,37 @@ def public_contract(
         mold_dict,
         {"tool_schemas": specs, "client_tools": tool_names},
     )
+    read_only_names: set[str] = set()
+    allowed_mutating_names: set[str] = set()
+    for kind_policy in action_policy.values():
+        if not isinstance(kind_policy, dict):
+            continue
+        read_only_names.update(str(item) for item in kind_policy.get("allowed_tools") or [])
+        allowed_mutating_names.update(str(item) for item in kind_policy.get("allowed_mutating_tools") or [])
+    read_only_names -= allowed_mutating_names
+    identifier_lookup_tools: dict[str, str] = {}
+    identifier_keys = ("ticket_id", "order_id", "subscription_id", "request_id", "page_id", "approval_id", "shipment_id")
+    candidates: dict[str, list[str]] = {}
+    for tool_name in sorted(read_only_names):
+        spec = specs.get(tool_name)
+        schema = _schema_for_tool_spec(spec)
+        required = schema.get("required") if isinstance(schema, dict) else None
+        if not isinstance(required, list) or len(required) != 1:
+            continue
+        key = str(required[0])
+        if key not in identifier_keys:
+            continue
+        candidates.setdefault(key, []).append(tool_name)
+    for key, names in candidates.items():
+        names_sorted = sorted(
+            names,
+            key=lambda item: (
+                0 if any(marker in item.lower() for marker in ("_get", "_read", "_subscription")) else 1,
+                0 if "search" not in item.lower() else 1,
+                item,
+            ),
+        )
+        identifier_lookup_tools[key] = names_sorted[0]
     evaluate_contract = {
         "signature": "evaluate(delivery, facts)",
         "input_delivery": ["request_id", "kind", "virtual_now", "payload"],
@@ -3276,12 +3322,23 @@ def public_contract(
             "contain only read-only lookup tools; never place a mutating or action tool in lookup; every "
             "mutating or action tool call belongs in actions."
         ),
+        "identifier_lookup_tools": identifier_lookup_tools,
         "record_resolution": (
-            "If delivery.payload carries an identifier such as ticket_id, order_id or subscription_id and the "
-            "client exposes a read-only get/lookup tool for that record, return that lookup first and classify "
-            "the intent from the fetched record fields (for example ticket text, status, merged_into, order "
-            "packed or flags, subscription allergens, meals and delivery date). Never assume record fields are "
-            "echoed in the payload. Also execute every read-only lookup listed for the matching rule in "
+            "At the very start of evaluate() for a delivery kind with actions, check "
+            "evaluate_contract.identifier_lookup_tools for identifiers present in delivery.payload. If a mapped "
+            "read-only tool is allowed for this kind and is missing from facts.lookup_results and "
+            "facts.lookup_steps, return a deferred plan whose lookup array calls that tool with the identifier "
+            "argument before classifying intent or returning any actions."
+            + (
+                " For example payload ticket_id maps to "
+                + str(identifier_lookup_tools["ticket_id"])
+                + " and must be loaded first whenever that tool is allowed for the kind."
+                if "ticket_id" in identifier_lookup_tools
+                else ""
+            )
+            + " Classify the intent from the fetched record fields (status flags, text, allergens, dates, "
+            "amounts); never assume record fields are echoed in the payload. Also execute every read-only "
+            "lookup listed for the matching rule in "
             "delivery_kind_action_policy[kind].required_lookups_by_rule before emitting its action or approval "
             "request."
         ),
@@ -3511,10 +3568,12 @@ def build_codegen_messages(
         "together with cancel/delete/void) unless the discovered rules explicitly require that sequence, and "
         "preserve legitimate companion actions that a rule explicitly requires. lookup may contain only "
         "read-only lookup tools; never place a mutating or action tool in lookup; every mutating or action "
-        "tool call belongs in actions. Before classifying an intent or emitting an action, resolve any payload "
-        "identifier through its read-only record lookup tool (such as ticket_id through helpdesk_get_ticket) and "
-        "classify from the fetched record fields, never from the payload alone. Before emitting an action for a "
-        "rule, execute every read-only lookup "
+        "tool call belongs in actions. At the start of a handler, use "
+        "evaluate_contract.identifier_lookup_tools: for every identifier present in the payload whose mapped "
+        "read-only tool is allowed for that kind and absent from facts.lookup_results/lookup_steps, return a "
+        "deferred plan containing only that lookup before classifying intent or emitting any action; repeat "
+        "until all relevant record lookups are resolved, then classify from fetched record fields, never from "
+        "payload alone. Before emitting an action for a rule, execute every read-only lookup "
         "listed for that rule in evaluate_contract.delivery_kind_action_policy[kind].required_lookups_by_rule, "
         "and treat evaluate_contract.delivery_kind_action_policy[kind].approval_required_tools as needing approval "
         "before the action. Respect discovered service "

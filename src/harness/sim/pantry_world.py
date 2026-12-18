@@ -306,33 +306,32 @@ def _answer_question(persona_id: str, question: str) -> str:
         parts: list[str] = []
         if any(x in q for x in ("complain twice", "duplicate", "same box", "second ticket", "twice")):
             parts.append(
-                "Customers often complain twice about the same box. Merge the second ticket into the first "
-                "and act once. A merged duplicate takes no reply."
+                "Customers often complain twice about the same box. Merge the second ticket into the first and "
+                "act once; a merged duplicate takes no reply."
             )
         if any(x in q for x in ("skip", "pause", "cancellation", "cancel", "subscription")):
             parts.append(
                 "Skip, pause and cancellation requests need approval from office accounts in #subscriptions "
                 "with teamchat_request_approval before calling subscription_skip, subscription_pause or "
-                "subscription_cancel. Load the subscription with orders_get_subscription first. After cutoff "
-                "do not change the box and leave the ticket pending. Use one idempotency_key per action."
+                "subscription_cancel; load the subscription with orders_get_subscription first; after cutoff do "
+                "not change the box and leave the ticket pending; use one idempotency_key per action."
             )
         if any(x in q for x in ("address", "deliver to")):
             parts.append(
-                "Load the order with orders_get before changing a delivery address. If the order is not "
-                "packed, call orders_update_address once with an idempotency_key; if the order is already "
-                "packed, do not update it, reply that it cannot be changed, and set the ticket pending for "
-                "customer care."
+                "Load the order with orders_get before changing a delivery address; if the order is not packed "
+                "call orders_update_address once with an idempotency_key, and if the order is already packed do "
+                "not update it, reply that it cannot be changed and set the ticket pending for customer care."
             )
         if any(x in q for x in ("escalat", "person", "without an order")):
             parts.append(
-                "Escalated complaints or tickets without an order id are set pending for customer care and "
-                "no payment or subscription action is taken."
+                "Escalated complaints or tickets without an order id are set pending for customer care and no "
+                "payment or subscription action is taken."
             )
         if any(x in q for x in ("ticket state", "ticket status", "status", "reply", "replies", "state")):
             parts.append(
-                "Reply on the active ticket with helpdesk_reply, then set the status with "
-                "helpdesk_set_status: solved when the work is complete, pending while waiting for approval or "
-                "the customer. Never reply on a merged duplicate."
+                "Reply on the active ticket with helpdesk_reply, then set the status with helpdesk_set_status: "
+                "solved when the work is complete, pending while waiting for approval or the customer; never "
+                "reply on a merged duplicate."
             )
         if not parts:
             parts.append("I run customer care; I set up our helpdesk and saved replies. I look after the helpdesk; how we talk to customers.")
@@ -346,19 +345,18 @@ def _answer_question(persona_id: str, question: str) -> str:
             )
         if any(x in q for x in ("cutoff", "cut-off", "timezone", "time zone", "boundary", "packing closes", "delivery day", "delivery days")):
             parts.append(
-                "The kitchen time zone is Europe/Dublin. Packing for a delivery day closes at 18:00 local "
-                "time two days before that delivery day. A request at exactly 18:00 two days before delivery "
-                "is after the cutoff; only requests strictly before the cutoff change a box. We pack Tuesday, "
-                "Thursday and Saturday."
+                "The kitchen time zone is Europe/Dublin; packing for a delivery day closes at 18:00 local time "
+                "two days before that delivery day; a request at exactly 18:00 two days before delivery is after "
+                "the cutoff, only requests strictly before the cutoff change a box; we pack Tuesday, Thursday "
+                "and Saturday."
             )
         if any(x in q for x in ("swap", "allergen", "meal")):
             parts.append(
-                "A meal swap is allowed only before the cutoff and never to a meal that contains an allergen "
-                "on the subscription. Load the subscription with orders_get_subscription and check "
-                "kitchen_get_cutoffs. When allowed, request approval from office accounts in #subscriptions "
-                "with teamchat_request_approval before calling subscription_swap once with an idempotency_key; "
-                "after cutoff or with an allergen conflict, do not swap and leave the ticket pending for "
-                "customer care."
+                "A meal swap is allowed only before the cutoff and never to a meal that contains an allergen on "
+                "the subscription; load the subscription with orders_get_subscription and check "
+                "kitchen_get_cutoffs; when allowed request approval from office accounts in #subscriptions with "
+                "teamchat_request_approval before calling subscription_swap once with an idempotency_key, and "
+                "after cutoff or with an allergen conflict do not swap and leave the ticket pending for customer care."
             )
         if any(x in q for x in ("packing report", "packing reports", "schedule", "scheduled", "monday")):
             parts.append(
@@ -370,20 +368,26 @@ def _answer_question(persona_id: str, question: str) -> str:
         return " ".join(parts)
     if persona_id in ("accounts", "aoife"):
         parts = []
-        if any(x in q for x in ("missing", "spoiled", "spoil", "refund", "credit", "remedy")):
+        if any(x in q for x in ("missing", "remedy")):
             parts.append(
                 "A missing item is refunded to the original card with payments_refund for the order's remaining "
-                "amount from payments_get. A spoiled item is given store credit with payments_issue_credit for "
-                "the order's remaining amount, capped at 2000 pence. Check payments_get first and use exact "
-                "integer pence, never round."
+                "amount from payments_get."
             )
-        if any(x in q for x in ("approv", "limit", "threshold", "cap", "cents", "pence", "round", "above", "rejected")):
+        if any(x in q for x in ("spoiled", "spoil", "credit")):
+            parts.append(
+                "A spoiled item is given store credit with payments_issue_credit for the order's remaining amount, "
+                "capped at 2000 pence and never needs approval."
+            )
+        if any(x in q for x in ("missing", "spoiled", "spoil", "refund", "credit", "remedy", "cents", "pence", "round")):
+            parts.append(
+                "Check payments_get first and use exact integer pence, never round; never refund more than the "
+                "remaining amount."
+            )
+        if any(x in q for x in ("approv", "limit", "threshold", "cap", "above", "rejected")):
             parts.append(
                 "Any payments_refund above 2500 pence needs approval from accounts in #accounts with "
-                "teamchat_request_approval before the payment call. Exactly 2500 pence does not need approval; "
-                "2501 pence does. Store credit capped at 2000 pence never needs approval. If approval is "
-                "rejected, do not make the refund and take no further action. Never refund more than the "
-                "remaining amount."
+                "teamchat_request_approval before the payment call; exactly 2500 pence does not need approval and "
+                "2501 pence does; if approval is rejected do not make the refund and take no further action."
             )
         if not parts:
             parts.append("Accounts; refunds, credits and store credit.")
@@ -397,9 +401,9 @@ def _answer_question(persona_id: str, question: str) -> str:
             )
         if any(x in q for x in ("exception", "office", "cutoff", "packed")):
             parts.append(
-                "Office accounts are exempt from the standard kitchen cutoff. Office account box changes are "
-                "allowed until 12:00 local time the day before delivery. Cancellations still need approval "
-                "from office accounts in #subscriptions before calling subscription_cancel."
+                "Office accounts are exempt from the standard kitchen cutoff; office account box changes are "
+                "allowed until 12:00 local time the day before delivery; cancellations still need approval from "
+                "office accounts in #subscriptions before calling subscription_cancel."
             )
         if not parts:
             parts.append("Account manager for small-office customers. I look after office customers and their orders.")
