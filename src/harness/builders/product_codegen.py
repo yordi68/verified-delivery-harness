@@ -723,6 +723,28 @@ def extract_literal_tool_references(source: str) -> list[str]:
     return sorted({str(item).strip() for item in _collect_literal_tool_references(tree) if str(item).strip()})
 
 
+_SAMPLE_MONEY_FIELDS = (
+    "amount_cents",
+    "quote_cents",
+    "shipping_charge_cents",
+    "declared_value_cents",
+    "charge_cents",
+    "price_cents",
+    "cost_cents",
+    "fee_cents",
+    "total_cents",
+)
+_APPROVAL_REQUEST_TOOL_MARKERS = ("request_approval", "approval_request")
+
+
+def _sample_identifier_value(name: str, request_id: str = "probe-1") -> str:
+    lowered = str(name or "").strip().lower()
+    if not lowered or lowered in {"request_id", "id"}:
+        return request_id
+    base = re.sub(r"[_-]?(?:id|number|ref)$", "", lowered) or "item"
+    return f"{base}-{request_id}"
+
+
 def _sample_schema_value(schema: Any, key: str = "") -> Any:
     if not isinstance(schema, dict):
         return "probe-value"
@@ -756,22 +778,31 @@ def _sample_schema_value(schema: Any, key: str = "") -> Any:
                 for name, child in properties.items()
             }
         return {}
-    if key.lower().endswith("id") or key.lower() == "key":
+    lowered = key.lower()
+    if lowered.endswith(("_id", "_ref", "_number")) or lowered in {"id", "ref", "number"}:
+        return _sample_identifier_value(key)
+    if lowered == "key" or lowered.endswith("_key"):
         return "probe-1"
     return "probe-value"
 
 
-def _sample_payload(contract: dict[str, Any]) -> dict[str, Any]:
+def _sample_payload(
+    contract: dict[str, Any],
+    *,
+    amount_cents: int | None = None,
+) -> dict[str, Any]:
+    request_id = "probe-1"
+    amount = 1 if amount_cents is None else int(amount_cents)
     payload: dict[str, Any] = {
-        "request_id": "probe-1",
-        "appointment_id": "probe-1",
-        "patient_id": "probe-1",
-        "slot_id": "probe-1",
-        "order_id": "probe-1",
-        "ticket_id": "probe-1",
-        "shipment_id": "probe-1",
-        "quote_cents": 1,
-        "amount_cents": 1,
+        "request_id": request_id,
+        "appointment_id": _sample_identifier_value("appointment_id", request_id),
+        "patient_id": _sample_identifier_value("patient_id", request_id),
+        "slot_id": _sample_identifier_value("slot_id", request_id),
+        "order_id": _sample_identifier_value("order_id", request_id),
+        "ticket_id": _sample_identifier_value("ticket_id", request_id),
+        "shipment_id": _sample_identifier_value("shipment_id", request_id),
+        "quote_cents": amount,
+        "amount_cents": amount,
         "late": False,
         "message": "probe message",
     }
@@ -785,6 +816,13 @@ def _sample_payload(contract: dict[str, Any]) -> dict[str, Any]:
             key_text = str(key)
             if key_text not in payload:
                 payload[key_text] = _sample_schema_value(child, key_text)
+    if amount_cents is not None:
+        for key in list(payload.keys()):
+            lowered = str(key).lower()
+            if (lowered in _SAMPLE_MONEY_FIELDS or lowered.endswith("_cents")) and not isinstance(
+                payload[key], bool
+            ):
+                payload[key] = int(amount_cents)
     return payload
 
 
@@ -799,28 +837,220 @@ def _schema_for_tool_spec(spec: Any) -> dict[str, Any]:
     return {}
 
 
-def _sample_lookup_result(tool_name: str) -> dict[str, Any]:
-    return {
+def _sample_lookup_fields(
+    mold: dict[str, Any],
+    contract: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    parts: list[str] = []
+    if isinstance(mold, dict):
+        for key in ("request_text", "title", "description", "kind"):
+            value = mold.get(key)
+            if isinstance(value, str) and value.strip():
+                parts.append(value)
+        source_request = mold.get("source_request")
+        if isinstance(source_request, dict):
+            for key in ("text", "request_text", "description"):
+                value = source_request.get(key)
+                if isinstance(value, str) and value.strip():
+                    parts.append(value)
+        for entry in mold.get("delivery_types") or []:
+            if isinstance(entry, dict):
+                for key in ("kind", "name", "description"):
+                    value = entry.get(key)
+                    if isinstance(value, str) and value.strip():
+                        parts.append(value)
+        for rule in mold.get("rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            parts.append(_rule_text(rule))
+            structured = rule.get("structured_facts")
+            if isinstance(structured, dict):
+                for key, value in structured.items():
+                    if isinstance(key, str):
+                        parts.append(key)
+                    if isinstance(value, str):
+                        parts.append(value)
+                    elif isinstance(value, list):
+                        parts.extend(item for item in value if isinstance(item, str))
+        for entry in mold.get("service_contracts") or []:
+            if isinstance(entry, dict):
+                for key in ("name", "description"):
+                    value = entry.get(key)
+                    if isinstance(value, str) and value.strip():
+                        parts.append(value)
+    schemas = _contract_schema_map(contract or {})
+    for name, spec in schemas.items():
+        parts.append(str(name))
+        if not isinstance(spec, dict):
+            continue
+        description = spec.get("description")
+        if isinstance(description, str) and description.strip():
+            parts.append(description)
+        schema = _schema_for_tool_spec(spec)
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(properties, dict):
+            for prop_name, prop in properties.items():
+                parts.append(str(prop_name))
+                if isinstance(prop, dict):
+                    prop_description = prop.get("description")
+                    if isinstance(prop_description, str) and prop_description.strip():
+                        parts.append(prop_description)
+    text = " ".join(parts).lower()
+    money_fields: list[str] = []
+
+    def add_money(name: str) -> None:
+        normalized = str(name or "").strip().lower()
+        if not normalized or normalized in money_fields:
+            return
+        if normalized.endswith("_cents") or normalized in _SAMPLE_MONEY_FIELDS:
+            money_fields.append(normalized)
+
+    for match in re.finditer(r"\b([a-z][a-z0-9_]*(?:_cents|_amount|_charge|_value|_price|_cost))\b", text):
+        add_money(match.group(1))
+    for phrase, field_name in (
+        ("shipping charge", "shipping_charge_cents"),
+        ("shipping fee", "shipping_charge_cents"),
+        ("declared value", "declared_value_cents"),
+        ("quote", "quote_cents"),
+        ("amount", "amount_cents"),
+        ("price", "price_cents"),
+        ("cost", "cost_cents"),
+        ("fee", "fee_cents"),
+        ("total", "total_cents"),
+        ("charge", "charge_cents"),
+        ("value", "value_cents"),
+    ):
+        if phrase in text:
+            add_money(field_name)
+    identifier_fields: list[str] = []
+
+    def add_identifier(name: str) -> None:
+        normalized = str(name or "").strip().lower()
+        if not normalized or normalized in identifier_fields:
+            return
+        if normalized.endswith(("_id", "_ref", "_number")) or normalized in {"id", "request_id"}:
+            identifier_fields.append(normalized)
+
+    for match in re.finditer(r"\b([a-z][a-z0-9_]*(?:_id|_ref|_number))\b", text):
+        add_identifier(match.group(1))
+    for spec in schemas.values():
+        if not isinstance(spec, dict):
+            continue
+        schema = _schema_for_tool_spec(spec)
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(properties, dict):
+            for prop_name in properties:
+                add_identifier(str(prop_name))
+    return money_fields, identifier_fields
+
+
+def _sample_lookup_result(
+    tool_name: str,
+    *,
+    mold: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+    amount_cents: int | None = None,
+    request_id: str = "probe-1",
+) -> dict[str, Any]:
+    mold_dict = mold if isinstance(mold, dict) else {}
+    contract_dict = contract if isinstance(contract, dict) else {}
+    payload_dict = payload if isinstance(payload, dict) else {}
+    money_fields, identifier_fields = _sample_lookup_fields(mold_dict, contract_dict)
+    result: dict[str, Any] = {
         "ok": True,
-        "id": "probe-1",
-        "request_id": "probe-1",
-        "appointment_id": "probe-1",
-        "patient_id": "probe-1",
-        "slot_id": "probe-1",
-        "booking_id": "probe-1",
-        "order_id": "probe-1",
-        "ticket_id": "probe-1",
-        "shipment_id": "probe-1",
-        "approval_id": "probe-1",
+        "id": request_id,
+        "request_id": request_id,
+        "appointment_id": _sample_identifier_value("appointment_id", request_id),
+        "patient_id": _sample_identifier_value("patient_id", request_id),
+        "slot_id": _sample_identifier_value("slot_id", request_id),
+        "booking_id": _sample_identifier_value("booking_id", request_id),
+        "order_id": _sample_identifier_value("order_id", request_id),
+        "ticket_id": _sample_identifier_value("ticket_id", request_id),
+        "shipment_id": _sample_identifier_value("shipment_id", request_id),
+        "approval_id": "probe-approval",
         "decision": "approved",
         "status": "approved",
         "approved": True,
         "found": True,
         "exists": True,
-        "amount_cents": 0,
+        "amount_cents": 0 if amount_cents is None else int(amount_cents),
         "result": {},
         "tool": tool_name,
     }
+    for key, value in payload_dict.items():
+        key_text = str(key)
+        if key_text.lower().endswith("_id") and isinstance(value, (str, int, float)) and not isinstance(
+            value, bool
+        ):
+            result[key_text] = copy.deepcopy(value)
+    for name in identifier_fields:
+        if name in result:
+            continue
+        if name in payload_dict and isinstance(payload_dict.get(name), (str, int, float)) and not isinstance(
+            payload_dict.get(name), bool
+        ):
+            result[name] = copy.deepcopy(payload_dict.get(name))
+        else:
+            result[name] = _sample_identifier_value(name, request_id)
+    for name in money_fields:
+        if amount_cents is not None:
+            result[name] = int(amount_cents)
+        elif isinstance(payload_dict.get(name), (int, float)) and not isinstance(payload_dict.get(name), bool):
+            result[name] = int(round(float(payload_dict.get(name))))
+        elif name not in result:
+            result[name] = 0
+    if amount_cents is not None:
+        result["amount_cents"] = int(amount_cents)
+    return result
+
+
+def _is_approval_request_tool_name(name: Any) -> bool:
+    lowered = str(name or "").strip().lower()
+    return any(marker in lowered for marker in _APPROVAL_REQUEST_TOOL_MARKERS)
+
+
+def _approval_subject(payload: dict[str, Any], request_id: str) -> str:
+    for key in (
+        "shipment_id",
+        "order_id",
+        "ticket_id",
+        "booking_id",
+        "appointment_id",
+        "slot_id",
+        "patient_id",
+        "customer_id",
+    ):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for key, value in payload.items():
+        lowered = str(key).lower()
+        if lowered == "request_id" or not lowered.endswith("_id"):
+            continue
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return request_id
+
+
+def _runtime_approval_fact(
+    decision: str,
+    *,
+    product_id: str,
+    subject: str,
+    amount_cents: int | None,
+) -> dict[str, Any]:
+    fact: dict[str, Any] = {
+        "approval_id": "probe-approval-" + decision,
+        "decision": decision,
+        "status": decision,
+        "by": "Probe Manager",
+        "subject": subject,
+        "product_id": str(product_id),
+    }
+    if amount_cents is not None:
+        fact["amount_cents"] = int(amount_cents)
+    return fact
 
 
 def _validate_sample_behavior(
@@ -843,66 +1073,179 @@ def _validate_sample_behavior(
     if not kinds:
         kinds = ["customer_request"]
     virtual_now = "2026-01-01T00:00:00Z"
-    payload = _sample_payload(contract)
-    schemas = _contract_schema_map(contract)
-    names = [str(name) for name in schemas.keys()]
-    for kind in kinds[:3]:
+    request_id = "probe-1"
+    policy = derive_mold_policy(mold_dict)
+    raw_threshold = policy.get("approval_amount_cents")
+    amount_threshold: int | None = None
+    if isinstance(raw_threshold, int) and not isinstance(raw_threshold, bool) and raw_threshold > 0:
+        amount_threshold = raw_threshold
+    under_amount = amount_threshold if amount_threshold is not None else 1
+    over_amount = amount_threshold + 1 if amount_threshold is not None else under_amount
+    strict_kind = ""
+    if amount_threshold is not None:
+        for kind in kinds:
+            lowered = kind.lower()
+            if not any(
+                token in lowered
+                for token in ("approval", "decision", "schedule", "pickup", "reminder", "cancel")
+            ):
+                strict_kind = kind
+                break
+
+    def run_scenario(
+        kind: str,
+        amount: int,
+        approval_fact: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        payload = _sample_payload(contract, amount_cents=amount)
         delivery = {
-            "request_id": "probe-1",
+            "request_id": request_id,
             "kind": kind,
             "virtual_now": virtual_now,
-            "payload": copy.deepcopy(payload),
+            "payload": payload,
         }
-        for scenario in ("base", "approved"):
-            facts: dict[str, Any] = {
-                "lookup_results": {},
-                "lookup_steps": [],
-                "approval": None,
-                "virtual_now": virtual_now,
-            }
-            if scenario == "approved":
-                for name in names:
-                    result = _sample_lookup_result(name)
-                    facts["lookup_results"][name] = copy.deepcopy(result)
-                    facts["lookup_steps"].append(
-                        {"tool": name, "arguments": {}, "result": copy.deepcopy(result)}
-                    )
-                facts["approval"] = {
-                    "approval_id": "probe-approval",
-                    "decision": "approved",
-                    "status": "approved",
-                    "by": "Probe Manager",
-                    "subject": "probe-1",
-                    "product_id": str(product_id),
-                    "amount_cents": 0,
-                }
-            for _round in range(3):
-                try:
-                    plan = evaluate_fn(copy.deepcopy(delivery), copy.deepcopy(facts))
-                except Exception as exc:
-                    raise ValueError(
-                        f"decision module evaluate() raised for kind {kind}: {type(exc).__name__}: {exc}"
-                    ) from None
-                validate_plan_arguments(plan, contract)
-                if not isinstance(plan, dict):
-                    break
-                lookup_steps = plan.get("lookup")
-                if not isinstance(lookup_steps, list) or not lookup_steps:
-                    break
-                for step in lookup_steps:
-                    if not isinstance(step, dict):
-                        continue
-                    tool = str(step.get("tool") or "").strip()
-                    arguments = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
-                    result = _sample_lookup_result(tool)
-                    facts["lookup_results"][tool] = copy.deepcopy(result)
-                    facts["lookup_steps"].append(
-                        {
-                            "tool": tool,
-                            "arguments": copy.deepcopy(arguments),
-                            "result": copy.deepcopy(result),
-                        }
-                    )
+        facts: dict[str, Any] = {
+            "lookup_results": {},
+            "lookup_steps": [],
+            "approval": copy.deepcopy(approval_fact),
+            "virtual_now": virtual_now,
+        }
+        for round_index in range(3):
+            try:
+                plan = evaluate_fn(copy.deepcopy(delivery), copy.deepcopy(facts))
+            except Exception as exc:
+                raise ValueError(
+                    f"decision module evaluate() raised for kind {kind}: {type(exc).__name__}: {exc}"
+                ) from None
+            validate_plan_arguments(plan, contract)
+            if not isinstance(plan, dict):
+                raise ValueError("decision module evaluate() must return an object")
+            lookup_steps = plan.get("lookup")
+            if not isinstance(lookup_steps, list) or not lookup_steps:
+                return plan, payload
+            if round_index >= 2:
+                raise ValueError(f"decision module exceeded lookup rounds for kind {kind}")
+            for step in lookup_steps:
+                if not isinstance(step, dict):
+                    continue
+                tool = str(step.get("tool") or "").strip()
+                arguments = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
+                result = _sample_lookup_result(
+                    tool,
+                    mold=mold_dict,
+                    contract=contract,
+                    payload=payload,
+                    amount_cents=amount,
+                    request_id=request_id,
+                )
+                facts["lookup_results"][tool] = copy.deepcopy(result)
+                facts["lookup_steps"].append(
+                    {
+                        "tool": tool,
+                        "arguments": copy.deepcopy(arguments),
+                        "result": copy.deepcopy(result),
+                    }
+                )
+        raise ValueError(f"decision module did not produce a terminal plan for kind {kind}")
+
+    for kind in kinds[:3]:
+        base_plan, base_payload = run_scenario(kind, under_amount, None)
+        subject = _approval_subject(base_payload, request_id)
+        if amount_threshold is not None and kind == strict_kind:
+            if base_plan.get("requires_approval") is True:
+                raise ValueError(
+                    f"decision module requires approval at or below amount threshold for kind {kind}"
+                )
+            base_actions = [
+                action for action in (base_plan.get("actions") or []) if isinstance(action, dict)
+            ]
+            if any(_is_approval_request_tool_name(action.get("tool")) for action in base_actions):
+                raise ValueError(
+                    f"decision module requests approval at or below amount threshold for kind {kind}"
+                )
+            over_plan, _ = run_scenario(kind, over_amount, None)
+            over_actions = [
+                action for action in (over_plan.get("actions") or []) if isinstance(action, dict)
+            ]
+            approval_actions = [
+                action
+                for action in over_actions
+                if _is_approval_request_tool_name(action.get("tool"))
+            ]
+            if any(
+                not _is_approval_request_tool_name(action.get("tool"))
+                for action in over_actions
+            ):
+                raise ValueError(
+                    f"decision module emits a non-approval action above amount threshold before approval "
+                    f"for kind {kind}"
+                )
+            pending_amount = over_plan.get("amount_cents")
+            approval_amount: int | None = None
+            if (
+                isinstance(pending_amount, int)
+                and not isinstance(pending_amount, bool)
+                and pending_amount >= 0
+            ):
+                approval_amount = pending_amount
+            approved_fact = _runtime_approval_fact(
+                "approved",
+                product_id=product_id,
+                subject=subject,
+                amount_cents=approval_amount,
+            )
+            approved_plan, _ = run_scenario(kind, over_amount, approved_fact)
+            approved_actions = [
+                action
+                for action in (approved_plan.get("actions") or [])
+                if isinstance(action, dict)
+            ]
+            if approved_plan.get("requires_approval") is True:
+                raise ValueError(
+                    f"decision module still requires approval after approved fact for kind {kind}"
+                )
+            if any(_is_approval_request_tool_name(action.get("tool")) for action in approved_actions):
+                raise ValueError(
+                    f"decision module requests approval after approved fact for kind {kind}"
+                )
+            if str(approved_plan.get("status") or "").strip().lower() in {"deferred", "rejected"}:
+                raise ValueError(
+                    f"decision module defers or rejects after approved fact for kind {kind}"
+                )
+            rejected_fact = _runtime_approval_fact(
+                "rejected",
+                product_id=product_id,
+                subject=subject,
+                amount_cents=approval_amount,
+            )
+            rejected_plan, _ = run_scenario(kind, over_amount, rejected_fact)
+            rejected_actions = [
+                action
+                for action in (rejected_plan.get("actions") or [])
+                if isinstance(action, dict)
+            ]
+            if any(
+                not _is_approval_request_tool_name(action.get("tool"))
+                for action in rejected_actions
+            ):
+                raise ValueError(
+                    f"decision module emits a non-approval action after rejected approval for kind {kind}"
+                )
+        else:
+            approved_fact = _runtime_approval_fact(
+                "approved",
+                product_id=product_id,
+                subject=subject,
+                amount_cents=None,
+            )
+            run_scenario(kind, under_amount, approved_fact)
+            rejected_fact = _runtime_approval_fact(
+                "rejected",
+                product_id=product_id,
+                subject=subject,
+                amount_cents=None,
+            )
+            run_scenario(kind, under_amount, rejected_fact)
 
 
 def derive_mold_policy(mold: dict[str, Any] | None) -> dict[str, Any]:
@@ -1452,9 +1795,18 @@ def public_contract(
             "payload": "untrusted JSON object from the delivery request",
         },
         "facts_shape": {
-            "lookup_results": "object mapping client tool name to the result returned by a prior lookup",
-            "lookup_steps": "array of {tool, arguments, result} entries from prior lookups",
-            "approval": "null or object {approval_id, decision, status, by, subject, product_id, amount_cents?}",
+            "lookup_results": (
+                "object mapping client tool name to the actual JSON result returned by that tool in the "
+                "world (for example shipment_id, carrier, shipping_charge_cents, declared_value_cents, "
+                "status); these are real world result fields, not an echo of the delivery payload"
+            ),
+            "lookup_steps": "array of {tool, arguments, result} entries from prior lookups with actual world result payloads",
+            "approval": (
+                "null or runtime-shaped object {approval_id, decision, status, by, subject, product_id, "
+                "amount_cents?}; runtime always includes product_id and includes amount_cents when the "
+                "pending plan provided one; subject is the trusted subject identifier from the approval "
+                "event and may identify the shipment, order, or resource instead of the delivery request_id"
+            ),
             "virtual_now": "ISO-8601 UTC timestamp",
         },
         "lookup_entry": {"tool": "client tool name string", "arguments": "JSON object"},
@@ -1462,7 +1814,9 @@ def public_contract(
         "lookup_rounds": 3,
         "lookup_behavior": (
             "Runtime calls evaluate up to 3 lookup rounds. Each returned lookup entry is executed in order "
-            "and its result is added to facts.lookup_results and facts.lookup_steps before re-evaluating."
+            "and its actual world result is added to facts.lookup_results and facts.lookup_steps before "
+            "re-evaluating. Read rule-relevant values such as shipping_charge_cents or declared_value_cents "
+            "from those lookup results rather than assuming the delivery payload echoes them."
         ),
         "action_arguments": (
             "String values may use {{tool.field}} placeholders resolved from prior lookup and action steps; "
@@ -1494,12 +1848,18 @@ def public_contract(
         "forbidden_tools": "list of client tool names",
         "required_tools": "list of client tool names that must have succeeded",
         "approval": {
-            "fact": "facts.approval is null or {approval_id, decision, status, by, subject, product_id, amount_cents?}",
+            "fact": (
+                "facts.approval is null or a runtime-shaped object {approval_id, decision, status, by, "
+                "subject, product_id, amount_cents?}. Runtime always includes product_id and includes "
+                "amount_cents when a pending plan provided one; do not require an `approved` boolean and "
+                "do not assume subject equals delivery.request_id."
+            ),
             "requires_approval": (
                 "Set requires_approval true when approval is needed. Without an approved approval fact, "
                 "return an approval-request action using an available client tool listed in tool_schemas or defer. "
-                "Runtime records the pending approval and resumes evaluate with facts.approval; rejected or denied "
-                "stops side effects, approved allows the non-approval actions."
+                "Runtime records the pending approval and resumes evaluate with facts.approval containing "
+                "product_id and any pending amount_cents; rejected or denied stops side effects, approved allows "
+                "the non-approval actions."
             ),
             "approval_reason": "short human-readable reason shown with the approval request",
         },
@@ -1562,6 +1922,8 @@ def build_codegen_messages(
         "and must not contain secrets or examiner data. "
         "It must define PRODUCT_ID, VERSION, RULE_IDS and evaluate(delivery, facts) exactly as described "
         "by the public contract, using only the supplied client mold and the public contract. "
+        "facts.approval always includes product_id, includes amount_cents when the pending plan provided one, "
+        "and facts.lookup_results contain actual world result fields rather than an echo of the delivery payload. "
         "In every returned plan, lookup and actions must be JSON arrays of entry objects (or omitted/null), "
         "never single objects or strings.\n"
         "Public contract JSON:\n"
