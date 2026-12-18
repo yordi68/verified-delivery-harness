@@ -7,6 +7,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -163,7 +164,32 @@ _AMOUNT_KEYS = {
     "price_cents",
     "total_cents",
     "charge_cents",
+    "quote_cents",
+    "shipping_charge_cents",
+    "declared_value_cents",
+    "base_amount_cents",
+    "discount_cents",
+    "tax_cents",
 }
+
+
+def _is_amount_key(key: Any) -> bool:
+    text = str(key or "").strip().lower()
+    if not text:
+        return False
+    return text in _AMOUNT_KEYS or text.endswith("_cents")
+
+
+def _amount_cents_candidates(key: Any, value: Any) -> set[float]:
+    parsed = _numeric(value)
+    if parsed is None or parsed < 0:
+        return set()
+    text = str(key or "").strip().lower()
+    if text.endswith("cents"):
+        return {parsed}
+    if text in {"amount", "quote", "price", "cost", "total", "fee", "charge", "refund", "credit", "payment"}:
+        return {parsed, parsed * 100.0}
+    return {parsed}
 _TIME_KEYS = {
     "virtual_now",
     "now",
@@ -543,6 +569,180 @@ def trusted_identifiers(
     return by_key, all_values
 
 
+_APPROVAL_RULE_TEXT_RE = re.compile(
+    r"\b(?:approval|approvals|approve|approved|authoriz\w*|manager|supervisor|sign[- ]?off|escalat\w*)\b",
+    re.IGNORECASE,
+)
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|percent\b)", re.IGNORECASE)
+_DOLLAR_RE = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)")
+
+
+def _rule_looks_approval(rule: dict[str, Any]) -> bool:
+    category = str(rule.get("category") or "").strip().lower()
+    if category == "approvals":
+        return True
+    text = " ".join(
+        str(rule.get(key) or "")
+        for key in ("id", "name", "title", "statement", "description", "action", "category")
+        if str(rule.get(key) or "").strip()
+    )
+    if _APPROVAL_RULE_TEXT_RE.search(text):
+        return True
+    facts = rule.get("structured_facts")
+    if isinstance(facts, dict):
+        for key in facts:
+            lowered = str(key or "").strip().lower()
+            if "approval" in lowered or lowered in {"threshold_cents", "limit_cents"}:
+                return True
+    condition = rule.get("condition")
+    if isinstance(condition, dict):
+        field = str(condition.get("field") or "").strip().lower()
+        operator = str(condition.get("operator") or "").strip()
+        if (
+            any(marker in field for marker in ("amount", "charge", "cost", "price", "total", "limit", "threshold"))
+            and operator in {">", ">=", "<", "<="}
+            and re.search(r"\b(?:above|over|require|requires|approval|threshold|limit|sign)\b", text, re.IGNORECASE)
+        ):
+            return True
+    return False
+
+
+def _numeric_values(value: Any) -> list[float]:
+    result: list[float] = []
+    if isinstance(value, bool) or value is None:
+        return result
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        if parsed == parsed and parsed not in (float("inf"), float("-inf")) and parsed >= 0:
+            result.append(parsed)
+        return result
+    if isinstance(value, str):
+        cleaned = value.strip().replace("%", "").replace("$", "").replace(",", "")
+        if not cleaned:
+            return result
+        try:
+            parsed = float(cleaned)
+        except ValueError:
+            return result
+        if parsed == parsed and parsed not in (float("inf"), float("-inf")) and parsed >= 0:
+            result.append(parsed)
+        return result
+    if isinstance(value, list):
+        for item in value:
+            result.extend(_numeric_values(item))
+        return result
+    if isinstance(value, dict):
+        for item in value.values():
+            result.extend(_numeric_values(item))
+    return result
+
+
+def _mold_amount_transforms(mold_content: dict[str, Any] | None) -> list[dict[str, Any]]:
+    transforms: list[dict[str, Any]] = []
+    seen: set[tuple[str, float]] = set()
+
+    def add(transform: dict[str, Any]) -> None:
+        kind = str(transform.get("kind") or "")
+        value = float(transform.get("cents") if kind == "fixed" else transform.get("percent"))
+        key = (kind, value)
+        if key not in seen:
+            seen.add(key)
+            transforms.append(transform)
+
+    def visit(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        if not _rule_looks_approval(item):
+            facts = item.get("structured_facts") if isinstance(item.get("structured_facts"), dict) else {}
+            for key, value in facts.items():
+                lowered = str(key or "").strip().lower()
+                if not lowered:
+                    continue
+                if (
+                    "percent" in lowered
+                    or "basis_points" in lowered
+                    or lowered in {"rate", "rates", "fee_rate", "tax_rate", "discount_rate"}
+                    or lowered.endswith("_rate")
+                ):
+                    for parsed in _numeric_values(value):
+                        if "basis_points" in lowered:
+                            add({"kind": "percent", "percent": parsed / 100.0})
+                        else:
+                            add({"kind": "percent", "percent": parsed})
+                elif lowered.endswith("_cents") and not any(
+                    marker in lowered for marker in ("approval", "limit", "threshold", "previous")
+                ):
+                    for parsed in _numeric_values(value):
+                        add({"kind": "fixed", "cents": int(round(parsed))})
+            statement = " ".join(
+                str(item.get(key) or "")
+                for key in ("name", "statement", "description", "action")
+                if str(item.get(key) or "").strip()
+            )
+            if statement:
+                for match in _PERCENT_RE.finditer(statement):
+                    try:
+                        add({"kind": "percent", "percent": float(match.group(1))})
+                    except ValueError:
+                        pass
+                for match in _DOLLAR_RE.finditer(statement):
+                    try:
+                        add(
+                            {
+                                "kind": "fixed",
+                                "cents": int(round(float(match.group(1).replace(",", "")) * 100)),
+                            }
+                        )
+                    except ValueError:
+                        pass
+                if re.search(r"\b(?:waiv\w*|no\s+fee|fee\s+is\s+zero)\b", statement, re.IGNORECASE):
+                    add({"kind": "fixed", "cents": 0})
+        for key in ("rules", "financial_calculations", "approval_workflows"):
+            nested = item.get(key)
+            if isinstance(nested, list):
+                for child in nested:
+                    visit(child)
+
+    if isinstance(mold_content, dict):
+        visit(mold_content)
+    return transforms
+
+
+def _derive_amounts(transforms: list[dict[str, Any]], bases: set[float]) -> set[int]:
+    result: set[int] = set()
+    for base in bases:
+        base_float = float(base)
+        result.add(int(round(base_float)))
+        for transform in transforms:
+            if not isinstance(transform, dict):
+                continue
+            if transform.get("kind") == "fixed":
+                fixed = int(transform.get("cents") or 0)
+                result.add(fixed)
+                result.add(int(round(base_float + fixed)))
+                if base_float - fixed >= 0:
+                    result.add(int(round(base_float - fixed)))
+            elif transform.get("kind") == "percent":
+                percent = float(transform.get("percent") or 0.0)
+                computed = base_float * percent / 100.0
+                for value in (int(round(computed)), int(computed)):
+                    result.add(value)
+                    result.add(int(round(base_float + value)))
+                    if base_float - value >= 0:
+                        result.add(int(round(base_float - value)))
+    return {item for item in result if item >= 0}
+
+
+def allowed_amount_cents(mold_content: dict[str, Any] | None, base_cents: Any) -> set[int]:
+    try:
+        base = float(base_cents)
+    except (TypeError, ValueError):
+        return set()
+    if base != base or base in (float("inf"), float("-inf")) or base < 0:
+        return set()
+    return _derive_amounts(_mold_amount_transforms(mold_content), {base})
+
+
 def extract_mold_policy(mold_content: dict[str, Any] | None) -> dict[str, Any]:
     limits: list[int] = []
     fee_amounts: set[int] = set()
@@ -556,6 +756,7 @@ def extract_mold_policy(mold_content: dict[str, Any] | None) -> dict[str, Any]:
             "fee_rules_present": False,
             "fee_waived": False,
             "approval_channel": "",
+            "amount_transforms": [],
         }
 
     def _int_cents(value: Any) -> int | None:
@@ -627,6 +828,7 @@ def extract_mold_policy(mold_content: dict[str, Any] | None) -> dict[str, Any]:
         "fee_rules_present": fee_rule_present,
         "fee_waived": fee_waived,
         "approval_channel": channel,
+        "amount_transforms": _mold_amount_transforms(mold_content),
     }
 
 
@@ -707,11 +909,40 @@ def build_policy(
         delivery, lookup_results=lookup_results, steps=steps
     )
     payload_amounts: dict[str, float] = {}
-    for key, value in _iter_scalar_pairs(payload):
-        if key in _AMOUNT_KEYS:
+    trusted_amounts: dict[str, set[float]] = {}
+
+    def collect_amounts(source: Any) -> None:
+        for key, value in _iter_scalar_pairs(source):
+            if not _is_amount_key(key):
+                continue
+            parsed = _numeric(value)
+            if parsed is None:
+                continue
+            trusted_amounts.setdefault(str(key).strip().lower(), set()).add(parsed)
+
+    if isinstance(payload, dict):
+        for key, value in _iter_scalar_pairs(payload):
+            if not _is_amount_key(key):
+                continue
             parsed = _numeric(value)
             if parsed is not None:
-                payload_amounts[key] = parsed
+                payload_amounts[str(key)] = parsed
+                trusted_amounts.setdefault(str(key).strip().lower(), set()).add(parsed)
+        for key, value in payload.items():
+            if _is_amount_key(key) and key not in payload_amounts:
+                parsed = _numeric(value)
+                if parsed is not None:
+                    payload_amounts[str(key)] = parsed
+                    trusted_amounts.setdefault(str(key).strip().lower(), set()).add(parsed)
+    collect_amounts(lookup_results)
+    if isinstance(steps, list):
+        for step in steps:
+            if isinstance(step, dict) and "result" in step and "error" not in step:
+                collect_amounts(step.get("result"))
+    trusted_amount_cents: set[float] = set()
+    for key_l, values in trusted_amounts.items():
+        for value in values:
+            trusted_amount_cents.update(_amount_cents_candidates(key_l, value))
     virtual_now = delivery.get("virtual_now")
     if not isinstance(virtual_now, str) or not virtual_now.strip():
         if isinstance(payload, dict) and isinstance(payload.get("virtual_now"), str):
@@ -729,6 +960,7 @@ def build_policy(
         "trusted_ids": trusted_ids,
         "all_trusted_values": all_trusted_values,
         "payload_amounts": payload_amounts,
+        "trusted_amount_cents": sorted(trusted_amount_cents),
         "mold": extract_mold_policy(mold_content),
         "virtual_now": virtual_now,
     }
@@ -868,7 +1100,7 @@ def validate_tool_call(
     amounts: list[tuple[str, float, float]] = []
     for key, value in args.items():
         key_text = str(key)
-        if key_text not in _AMOUNT_KEYS:
+        if not _is_amount_key(key_text):
             continue
         parsed = _numeric(value)
         if parsed is None or parsed < 0:
@@ -876,11 +1108,42 @@ def validate_tool_call(
                 "code": "invalid_amount",
                 "message": f"Amount argument {key_text} is invalid; no action was taken.",
             }
-        cents = parsed if key_text.endswith("cents") else parsed * 100.0
+        cents = parsed if key_text.lower().endswith("cents") else parsed * 100.0
         amounts.append((key_text, parsed, cents))
     plan_amount = policy.get("amount_cents")
+    plan_value = _numeric(plan_amount) if plan_amount is not None else None
     mold = policy.get("mold") or {}
     requires_approval = bool(policy.get("requires_approval"))
+    trusted_cents: set[float] = set()
+    for value in policy.get("trusted_amount_cents") or []:
+        parsed = _numeric(value)
+        if parsed is not None and parsed >= 0:
+            trusted_cents.add(parsed)
+    if not trusted_cents:
+        for key_text, value in (policy.get("payload_amounts") or {}).items():
+            trusted_cents.update(_amount_cents_candidates(key_text, value))
+    allowed_cents = (
+        _derive_amounts(mold.get("amount_transforms") or [], trusted_cents)
+        if trusted_cents
+        else set()
+    )
+
+    def matches_expected(key_text: str, parsed: float, cents: float, expected: set[float] | set[int]) -> bool:
+        if not expected:
+            return True
+        if key_text.lower().endswith("cents"):
+            return any(abs(cents - float(item)) <= 1e-6 for item in expected)
+        return any(
+            abs(parsed - float(item)) <= 1e-6 or abs(parsed * 100.0 - float(item)) <= 1e-6
+            for item in expected
+        )
+
+    if trusted_cents and plan_value is not None:
+        if not any(abs(plan_value - float(item)) <= 1e-6 for item in allowed_cents):
+            return {
+                "code": "amount_mismatch",
+                "message": "Plan amount does not match trusted delivery facts; no action was taken.",
+            }
     if money_tool:
         for key_text, parsed, cents in amounts:
             if plan_amount is not None:
@@ -896,7 +1159,9 @@ def validate_tool_call(
                     }
             elif key_text in (policy.get("payload_amounts") or {}):
                 expected_payload = float(policy["payload_amounts"][key_text])
-                if parsed != expected_payload:
+                if parsed != expected_payload and not matches_expected(
+                    key_text, parsed, cents, allowed_cents
+                ):
                     return {
                         "code": "amount_mismatch",
                         "message": "Proposed amount does not match trusted delivery facts; no action was taken.",
@@ -918,6 +1183,21 @@ def validate_tool_call(
                             "code": "amount_not_allowed",
                             "message": "Proposed fee amount is not allowed by product policy; no action was taken.",
                         }
+    if amounts:
+        if plan_value is not None:
+            for key_text, parsed, cents in amounts:
+                if not matches_expected(key_text, parsed, cents, {plan_value}):
+                    return {
+                        "code": "amount_mismatch",
+                        "message": "Proposed amount does not match trusted product policy; no action was taken.",
+                    }
+        elif trusted_cents:
+            for key_text, parsed, cents in amounts:
+                if not matches_expected(key_text, parsed, cents, allowed_cents):
+                    return {
+                        "code": "amount_mismatch",
+                        "message": "Proposed amount does not match trusted delivery facts; no action was taken.",
+                    }
     if requires_approval or policy.get("requires_approval"):
         valid, code, message = _approval_valid(policy)
         if not valid:

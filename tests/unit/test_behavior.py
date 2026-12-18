@@ -130,6 +130,7 @@ def evaluate(delivery, facts):
     facts = facts if isinstance(facts, dict) else {}
     payload = delivery.get('payload') if isinstance(delivery.get('payload'), dict) else {}
     request_id = str(delivery.get('request_id') or '')
+    shipment_id = str(payload.get('shipment_id') or ('shipment-' + request_id))
     amount = int(payload.get('amount_cents') or 0)
     approval = facts.get('approval') if isinstance(facts.get('approval'), dict) else {}
     decision = str(approval.get('decision') or '').strip().lower()
@@ -159,6 +160,8 @@ def evaluate(delivery, facts):
             {
                 'tool': 'freight_dispatch',
                 'arguments': {
+                    'shipment_id': shipment_id,
+                    'amount_cents': amount,
                     'request_id': request_id,
                     'idempotency_key': 'dispatch:' + request_id,
                 },
@@ -381,6 +384,270 @@ def evaluate(delivery, facts):
     assert result["meaningful_coverage"] is False
     assert "behavioral checks exercised no business rules" in result["errors"]
     assert result["uncovered_rule_ids"] == ["R9"]
+
+
+def test_v11_freight_mutations_fail_generic_behavior(tmp_path):
+    schema = {
+        "type": "object",
+        "required": ["shipment_id", "amount_cents", "idempotency_key"],
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    mold = freight_mold(
+        service_contracts=[
+            {"name": "freight_dispatch", "input_schema": schema},
+            {"name": "freight_cancel", "input_schema": schema},
+        ]
+    )
+    source = freight_decision_source()
+
+    correct, correct_sha = _evaluate(tmp_path / "v11-correct", mold, source)
+    assert correct["passed"] is True
+    assert correct["candidate_sha"] == correct_sha
+    assert correct["covered_rule_ids"] == ["R1", "R2"]
+    assert correct["failed_rule_ids"] == []
+    assert correct["errors"] == []
+
+    cases = [
+        (
+            "wrong-amount",
+            source.replace('"amount_cents": amount,', '"amount_cents": amount + 1,'),
+            ["R1", "R2"],
+            "does not match trusted expected amount",
+        ),
+        (
+            "cancel",
+            freight_decision_source(tool_name="freight_cancel"),
+            ["R1", "R2"],
+            "expected main action tool freight_dispatch",
+        ),
+        (
+            "wrong-shipment",
+            source.replace('"shipment_id": shipment_id,', '"shipment_id": "other",'),
+            ["R1", "R2"],
+            "does not match requested identifier",
+        ),
+        (
+            "threshold",
+            freight_decision_source(threshold_cents=7000),
+            ["R1"],
+            "approval_over",
+        ),
+    ]
+    for name, mutated_source, expected_rules, expected_error in cases:
+        result, sha = _evaluate(tmp_path / f"v11-{name}", mold, mutated_source)
+        assert result["passed"] is False, name
+        assert result["candidate_sha"] == sha
+        assert set(expected_rules) <= set(result["failed_rule_ids"]), name
+        assert any(expected_error in message for message in result["errors"]), name
+        assert all(check["candidate_sha"] == sha for check in result["rule_checks"])
+        if name == "cancel":
+            assert any("freight_cancel" in message for message in result["errors"])
+        if name == "wrong-shipment":
+            assert any("'other'" in message for message in result["errors"])
+
+
+def test_generic_probes_align_runtime_approval_facts_and_lookup_catalog():
+    schema = {
+        "type": "object",
+        "required": ["shipment_id", "amount_cents", "idempotency_key"],
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    mold = freight_mold(
+        service_contracts=[
+            {
+                "name": "freight_get_shipment",
+                "input_schema": {
+                    "type": "object",
+                    "required": ["shipment_id"],
+                    "properties": {"shipment_id": {"type": "string"}},
+                },
+            },
+            {"name": "freight_dispatch", "input_schema": schema},
+        ]
+    )
+    bundle = build_behavioral_probes(mold, product_id="freight", version="1.0.0")
+    approved = bundle["probes"]["approval_over_approved"]
+    rejected = bundle["probes"]["approval_over_rejected"]
+    for probe, decision, approval_id in (
+        (approved, "approved", "ap-probe-approved"),
+        (rejected, "rejected", "ap-probe-rejected"),
+    ):
+        payload = probe["delivery"]["payload"]
+        shipment_id = payload["shipment_id"]
+        assert probe["delivery"]["request_id"] == payload["request_id"]
+        approval = probe["facts"]["approval"]
+        assert approval["approval_id"] == approval_id
+        assert approval["decision"] == decision
+        assert approval["status"] == decision
+        assert approval["product_id"] == "freight"
+        assert approval["amount_cents"] == 5001
+        assert approval["subject"] == shipment_id
+        assert approval["by"] == "Probe Manager"
+    payload = bundle["probes"]["main_action"]["delivery"]["payload"]
+    shipment_id = payload["shipment_id"]
+    catalog = bundle["probes"]["main_action"]["lookup_catalog"]["freight_get_shipment"]
+    detail = catalog["default"]
+    assert detail["ok"] is True
+    assert detail["request_id"] == payload["request_id"]
+    assert detail["id"] == shipment_id
+    assert detail["shipment_id"] == shipment_id
+    assert detail["shipping_charge_cents"] == 4999
+    assert detail["declared_value_cents"] == 4999
+    assert detail["quote_cents"] == 4999
+    assert detail["carrier"] == "Probe Carrier"
+
+
+def test_candidate_requiring_runtime_approval_subject_product_and_amount_passes(tmp_path):
+    schema = {
+        "type": "object",
+        "required": ["shipment_id", "amount_cents", "idempotency_key"],
+        "properties": {
+            "shipment_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    mold = freight_mold(service_contracts=[{"name": "freight_dispatch", "input_schema": schema}])
+    source = """PRODUCT_ID = 'freight'
+VERSION = '1.0.0'
+RULE_IDS = ['R1', 'R2']
+
+
+def evaluate(delivery, facts):
+    delivery = delivery if isinstance(delivery, dict) else {}
+    facts = facts if isinstance(facts, dict) else {}
+    payload = delivery.get('payload') if isinstance(delivery.get('payload'), dict) else {}
+    request_id = str(delivery.get('request_id') or '')
+    shipment_id = str(payload.get('shipment_id') or ('shipment-' + request_id))
+    amount = int(payload.get('amount_cents') or 0)
+    approval = facts.get('approval') if isinstance(facts.get('approval'), dict) else {}
+    decision = str(approval.get('decision') or '').strip().lower()
+    if amount > 5000:
+        if decision == 'rejected':
+            return {
+                'status': 'handled',
+                'summary': 'Rejected',
+                'requires_approval': False,
+                'amount_cents': amount,
+                'actions': [],
+            }
+        if (
+            decision != 'approved'
+            or approval.get('product_id') != PRODUCT_ID
+            or approval.get('amount_cents') != amount
+            or approval.get('subject') != shipment_id
+        ):
+            return {
+                'status': 'deferred',
+                'summary': 'Approval needed',
+                'requires_approval': True,
+                'approval_reason': 'above threshold',
+                'amount_cents': amount,
+                'actions': [],
+            }
+    return {
+        'status': 'handled',
+        'summary': 'Dispatched',
+        'requires_approval': False,
+        'amount_cents': amount,
+        'actions': [
+            {
+                'tool': 'freight_dispatch',
+                'arguments': {
+                    'shipment_id': shipment_id,
+                    'amount_cents': amount,
+                    'idempotency_key': 'dispatch:' + PRODUCT_ID + ':' + request_id,
+                },
+            }
+        ],
+    }
+"""
+    result, sha = _evaluate(tmp_path / "runtime-facts", mold, source)
+    assert result["passed"] is True
+    assert result["candidate_sha"] == sha
+    assert result["failed_rule_ids"] == []
+    assert result["errors"] == []
+
+
+def test_generic_behavior_accepts_rule_derived_fee_and_rejects_self_asserted_wrong_amount(tmp_path):
+    schema = {
+        "type": "object",
+        "required": ["order_id", "amount_cents", "idempotency_key"],
+        "properties": {
+            "order_id": {"type": "string"},
+            "amount_cents": {"type": "integer"},
+            "idempotency_key": {"type": "string"},
+        },
+    }
+    mold = {
+        "product_id": "ledger",
+        "version": "1.0.0",
+        "rules": [
+            {
+                "id": "R1",
+                "category": "financial_rules",
+                "statement": "Charge a 10% processing fee on each order.",
+                "structured_facts": {"percentages": [10]},
+            }
+        ],
+        "service_contracts": [{"name": "ledger_process", "input_schema": schema}],
+    }
+    template = """PRODUCT_ID = 'ledger'
+VERSION = '1.0.0'
+RULE_IDS = ['R1']
+
+
+def evaluate(delivery, facts):
+    delivery = delivery if isinstance(delivery, dict) else {}
+    payload = delivery.get('payload') if isinstance(delivery.get('payload'), dict) else {}
+    request_id = str(delivery.get('request_id') or '')
+    amount = int(payload.get('amount_cents') or 0)
+    fee = __FEE_EXPR__
+    return {
+        'status': 'handled',
+        'summary': 'Processed',
+        'requires_approval': False,
+        'amount_cents': fee,
+        'actions': [
+            {
+                'tool': 'ledger_process',
+                'arguments': {
+                    'order_id': str(payload.get('order_id') or ''),
+                    'amount_cents': fee,
+                    'idempotency_key': 'process:' + PRODUCT_ID + ':' + request_id,
+                },
+            }
+        ],
+    }
+"""
+    correct, correct_sha = _evaluate(
+        tmp_path / "derived-correct",
+        mold,
+        template.replace("__FEE_EXPR__", "int(round(amount * 0.1))"),
+        product_id="ledger",
+    )
+    assert correct["passed"] is True
+    assert correct["candidate_sha"] == correct_sha
+    assert correct["failed_rule_ids"] == []
+
+    wrong, wrong_sha = _evaluate(
+        tmp_path / "derived-wrong",
+        mold,
+        template.replace("__FEE_EXPR__", "int(round(amount * 0.1)) + 1"),
+        product_id="ledger",
+    )
+    assert wrong["passed"] is False
+    assert wrong["candidate_sha"] == wrong_sha
+    assert "R1" in wrong["failed_rule_ids"]
+    assert any("does not match trusted expected amount" in message for message in wrong["errors"])
 
 
 def test_uncovered_critical_money_rule_fails(tmp_path):
