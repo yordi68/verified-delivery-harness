@@ -143,7 +143,8 @@ def _expect_ticket_status(state: dict[str, Any], ticket_id: str, status: str) ->
 
 
 def _behavior_report(workdir: Path, product_id: str, version: str, sha: str) -> dict[str, Any]:
-    path = workdir / "reports" / "gate" / f"{product_id}-v{version}-{sha}.json"
+    short_sha = "".join(ch for ch in sha if ch.isalnum())[:12] or "unknown"
+    path = workdir / "reports" / "gate" / f"{product_id}-v{version}-{short_sha}.json"
     if not path.is_file():
         raise AssertionError(f"missing behavioral report {path}")
     report = json.loads(path.read_text(encoding="utf-8"))
