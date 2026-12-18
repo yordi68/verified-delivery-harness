@@ -1319,6 +1319,44 @@ class DiscoveryEngine:
             delivery_texts.append(
                 (request_text, copy.deepcopy(brief_source), request_reason)
             )
+        if isinstance(brief, dict):
+            scenario = brief.get("scenario") if isinstance(brief.get("scenario"), dict) else {}
+            instruction = (
+                brief.get("instruction_md")
+                or scenario.get("instruction_md")
+                or scenario.get("instructionMd")
+                or ""
+            )
+            if isinstance(instruction, str) and instruction.strip():
+                delivery_texts.append(
+                    (
+                        instruction,
+                        copy.deepcopy(brief_source),
+                        f"Scenario instruction recorded in conversation #{brief_cid}",
+                    )
+                )
+            declared = brief.get("delivery_types")
+            if isinstance(declared, list):
+                for entry in declared:
+                    if isinstance(entry, dict):
+                        kind = str(entry.get("kind") or entry.get("name") or "").strip()
+                        description = str(entry.get("description") or "").strip()
+                    elif isinstance(entry, str):
+                        kind = entry.strip()
+                        description = ""
+                    else:
+                        continue
+                    if kind:
+                        text = f"The event kind is {kind}."
+                        if description:
+                            text += f" {description}"
+                        delivery_texts.append(
+                            (
+                                text,
+                                copy.deepcopy(brief_source),
+                                f"Declared delivery kind in conversation #{brief_cid}",
+                            )
+                        )
         for answer in answers:
             if is_refusal(answer["answer"]):
                 continue

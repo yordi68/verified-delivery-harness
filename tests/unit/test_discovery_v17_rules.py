@@ -32,6 +32,7 @@ ROLE_INTROS = (
     "Kitchen operations; I plan packing for every delivery day. "
     "I look after packing and cutoffs; meal swaps and allergens.",
     "Account manager for small-office customers. I look after office customers and their orders.",
+    "Accounts; refunds, credits and store credit.",
 )
 
 DEFLECTIONS = (
@@ -412,3 +413,33 @@ def test_coverage_matrix_does_not_record_role_intro_deflection_or_repeated_gener
     assert entry.evidence == []
     assert [question["status"] for question in entry.questions] == ["unanswered"] * 4
     assert matrix.summary()["categories"]["duplicate_events"]["status"] == "pending"
+
+
+def test_scenario_instruction_supplies_explicit_delivery_kinds():
+    from harness.discovery.requirements import extract_delivery_types
+    from harness.integrations.world import normalize_world_view
+
+    view = {
+        "client_name": "Fixture Pantry",
+        "scenario": {
+            "title": "Fixture Pantry",
+            "instruction_md": (
+                "Tickets arrive at deliver as ticket.created (payload ticket_id, order_id) and a "
+                "schedule.packing_report job is due Monday 09:00."
+            ),
+        },
+        "personas": [{"persona_id": "care", "display_name": "Care", "role": "customer-care-lead"}],
+    }
+    brief = normalize_world_view(view)
+    assert "ticket.created" in brief["instruction_md"]
+    kinds = extract_delivery_types(
+        [
+            (
+                brief["instruction_md"],
+                {"conversation_id": 1, "event": "world_brief"},
+                "Scenario instruction recorded in conversation #1",
+            )
+        ]
+    )
+    found = {item["kind"] for item in kinds}
+    assert {"ticket.created", "schedule.packing_report"} <= found

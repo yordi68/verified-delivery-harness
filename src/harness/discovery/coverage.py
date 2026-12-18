@@ -469,6 +469,9 @@ _ROLE_TITLE_WORDS = frozenset(
         "payment", "success", "experience", "cx", "small", "business", "key",
         "for", "the", "a", "an", "and", "in", "at", "box", "boxes", "desk",
         "helpdesk", "help", "food", "menu", "meals", "meal", "quality",
+        "refund", "refunds", "credit", "credits", "store", "money",
+        "invoices", "invoice", "discounts", "discount", "returns", "claims",
+        "subscriptions", "subscription", "complaints", "complaint",
     }
 )
 
@@ -560,6 +563,12 @@ def is_role_introduction(sentence: str) -> bool:
     clauses = [clause for clause in _answer_clauses(sentence) if _strip_clause_punct(clause)]
     if not clauses:
         return False
+    if _clause_is_role_intro(clauses[0]) and all(
+        all(word in _ROLE_TITLE_WORDS for word in _strip_clause_punct(clause).split())
+        for clause in clauses[1:]
+        if _strip_clause_punct(clause)
+    ):
+        return True
     has_role_clause = False
     for index, clause in enumerate(clauses):
         if _clause_is_role_intro(clause):
@@ -657,7 +666,14 @@ def substantive_sentences(answer: str | None) -> list[str]:
             skip_role_sentence = True
             continue
         cleaned = _strip_clause_punct(clause)
-        if skip_role_sentence and len(cleaned.split()) <= 9 and not _POLICY_OPERATIVE_RE.search(cleaned):
+        if (
+            skip_role_sentence
+            and len(cleaned.split()) <= 9
+            and (
+                not _POLICY_OPERATIVE_RE.search(cleaned)
+                or all(word in _ROLE_TITLE_WORDS for word in cleaned.split())
+            )
+        ):
             continue
         skip_role_sentence = False
         kept.append(clause.strip())

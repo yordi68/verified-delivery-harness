@@ -373,6 +373,10 @@ def normalize_world_view(view: Any) -> dict[str, Any]:
         "run": copy.deepcopy(run),
         "scenario": copy.deepcopy(scenario),
     }
+    if instruction:
+        normalized_view["instruction_md"] = str(instruction)
+    if view.get("delivery_types") is not None:
+        normalized_view["delivery_types"] = copy.deepcopy(view.get("delivery_types"))
     if clock.get("virtual_now"):
         normalized_view["virtual_now"] = clock["virtual_now"]
     if clock.get("phase"):
