@@ -778,3 +778,96 @@ def test_builder_validation_models_lookup_fields_and_over_threshold_approval_fac
             contract=contract,
         )
     assert derive_mold_policy(mold)["approval_amount_cents"] == 5000
+
+
+def test_existing_freight_decision_source_passes_builder_validation_and_preserves_change_threshold():
+    mold = _freight_mold()
+    source = _freight_source()
+    validate_decision_source(
+        source,
+        product_id="freight",
+        version="1.0.0",
+        rule_ids=["R1", "R2"],
+        mold=mold,
+    )
+    namespace = execute_decision_source(source)
+    delivery = {
+        "request_id": "req-1",
+        "kind": "freight.shipment_requested",
+        "virtual_now": "2026-12-17T09:10:00Z",
+        "payload": {"shipment_id": "shp-1"},
+    }
+    lookup = {
+        "ok": True,
+        "shipment_id": "shp-1",
+        "shipping_charge_cents": 6000,
+        "declared_value_cents": 12000,
+    }
+    base_facts = {
+        "lookup_results": {"freight_get_shipment": lookup},
+        "lookup_steps": [
+            {
+                "tool": "freight_get_shipment",
+                "arguments": {"shipment_id": "shp-1"},
+                "result": lookup,
+            }
+        ],
+        "approval": None,
+        "virtual_now": "2026-12-17T09:10:00Z",
+    }
+    pending = namespace["evaluate"](copy.deepcopy(delivery), copy.deepcopy(base_facts))
+    assert pending["requires_approval"] is True
+    assert [action["tool"] for action in pending["actions"]] == ["freight_request_approval"]
+    approved_facts = copy.deepcopy(base_facts)
+    approved_facts["approval"] = {
+        "approval_id": "probe-approval-approved",
+        "decision": "approved",
+        "status": "approved",
+        "by": "Probe Manager",
+        "subject": "shp-1",
+        "product_id": "freight",
+        "amount_cents": 6000,
+    }
+    approved = namespace["evaluate"](copy.deepcopy(delivery), approved_facts)
+    assert [action["tool"] for action in approved["actions"]] == ["freight_dispatch"]
+    rejected_facts = copy.deepcopy(approved_facts)
+    rejected_facts["approval"] = {
+        **approved_facts["approval"],
+        "approval_id": "probe-approval-rejected",
+        "decision": "rejected",
+        "status": "rejected",
+    }
+    rejected = namespace["evaluate"](copy.deepcopy(delivery), rejected_facts)
+    assert rejected["actions"] == []
+    changed_mold = copy.deepcopy(mold)
+    changed_mold["rules"][0]["statement"] = (
+        "Shipping charges above $75 or declared values above $500 require manager approval."
+    )
+    changed_mold["rules"][0]["structured_facts"]["approval_limit_cents"] = 7500
+    changed_source = source.replace("SHIPPING_THRESHOLD_CENTS = 5000", "SHIPPING_THRESHOLD_CENTS = 7500")
+    validate_decision_source(
+        changed_source,
+        product_id="freight",
+        version="1.0.0",
+        rule_ids=["R1", "R2"],
+        mold=changed_mold,
+    )
+    changed_namespace = execute_decision_source(changed_source)
+    changed_over = copy.deepcopy(base_facts)
+    changed_over["lookup_results"]["freight_get_shipment"] = {
+        **lookup,
+        "shipping_charge_cents": 8000,
+    }
+    changed_over["lookup_steps"][0]["result"] = changed_over["lookup_results"]["freight_get_shipment"]
+    changed_pending = changed_namespace["evaluate"](
+        copy.deepcopy(delivery), changed_over
+    )
+    assert changed_pending["requires_approval"] is True
+    changed_low = copy.deepcopy(base_facts)
+    changed_low["lookup_results"]["freight_get_shipment"] = {
+        **lookup,
+        "shipping_charge_cents": 7000,
+    }
+    changed_low["lookup_steps"][0]["result"] = changed_low["lookup_results"]["freight_get_shipment"]
+    changed_dispatch = changed_namespace["evaluate"](copy.deepcopy(delivery), changed_low)
+    assert [action["tool"] for action in changed_dispatch["actions"]] == ["freight_dispatch"]

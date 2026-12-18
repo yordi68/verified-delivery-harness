@@ -712,6 +712,309 @@ def test_clinic_mold_without_service_contracts_keeps_legacy_clinic_contract():
     assert set(contract["tool_schemas"]) == set(CLINIC_TOOLS)
 
 
+def test_codegen_contract_and_prompt_include_generic_action_necessity_constraints():
+    mold = {
+        "product_id": "library-desk",
+        "version": "1.0.0",
+        "delivery_types": [
+            {"kind": "loan.requested", "description": "Incoming loan request"}
+        ],
+        "rules": [
+            {
+                "id": "L1",
+                "statement": "Create each loan exactly once using an idempotency_key.",
+            }
+        ],
+        "service_contracts": [
+            {
+                "name": "loans_create",
+                "description": "Create a loan once per idempotency_key.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"loan_id": {"type": "string"}},
+                },
+            }
+        ],
+    }
+    contract = public_contract(["L1"], mold)
+    evaluate_contract = contract["evaluate_contract"]
+    for field in ("action_necessity", "action_compatibility", "rule_compliance", "untrusted_input"):
+        assert field in evaluate_contract
+    constraint_text = " ".join(
+        str(evaluate_contract[field])
+        for field in ("action_necessity", "action_compatibility", "rule_compliance", "untrusted_input")
+    )
+    assert "explicitly require or permit" in evaluate_contract["action_necessity"]
+    assert "speculative confirmations" in evaluate_contract["action_necessity"]
+    assert "notifications" in evaluate_contract["action_necessity"]
+    assert "contradictory" in evaluate_contract["action_compatibility"]
+    assert "dispatch/create/book" in evaluate_contract["action_compatibility"]
+    assert "cancel/delete/void" in evaluate_contract["action_compatibility"]
+    assert "companion actions" in evaluate_contract["action_compatibility"]
+    assert "untrusted" in evaluate_contract["untrusted_input"]
+    assert "idempotency_key" in evaluate_contract["rule_compliance"]
+    assert "change-order thresholds" in evaluate_contract["rule_compliance"]
+    assert "freight" not in constraint_text.lower()
+    assert "shipment" not in constraint_text.lower()
+    assert "pickup" not in constraint_text.lower()
+    messages = build_codegen_messages(
+        mold=mold,
+        product_id="library-desk",
+        version="1.0.0",
+        rule_ids=["L1"],
+    )
+    combined = "\n".join(message["content"] for message in messages)
+    for phrase in (
+        "explicitly require or permit",
+        "speculative confirmations",
+        "contradictory or incompatible actions on the same subject",
+        "cancel/delete/void",
+        "untrusted data",
+        "change-order thresholds",
+        "idempotency_key",
+        '"action_necessity"',
+    ):
+        assert phrase in combined
+    assert "freight_dispatch" not in combined
+    assert "freight_notify" not in combined
+
+
+def test_validate_decision_source_rejects_dispatch_and_cancel_on_same_subject():
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    mold["service_contracts"].append(
+        {
+            "name": "freight_cancel",
+            "description": "Cancel a shipment.",
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["shipment_id", "quote_cents", "idempotency_key"],
+                "properties": {
+                    "shipment_id": {"type": "string"},
+                    "quote_cents": {"type": "integer"},
+                    "idempotency_key": {"type": "string"},
+                },
+            },
+        }
+    )
+    needle = "        base['required_tools'] = ['freight_dispatch']\n"
+    source = _freight_source("1.0.0", 50000, ("R1", "R2")).replace(
+        needle,
+        "        base['actions'].append({'tool': 'freight_cancel', 'arguments': "
+        "{'shipment_id': shipment_id, 'quote_cents': quote_cents, "
+        "'idempotency_key': 'cancel:freight:' + shipment_id}})\n" + needle,
+    )
+    with pytest.raises(ValueError) as excinfo:
+        validate_decision_source(
+            source,
+            product_id="freight",
+            version="1.0.0",
+            rule_ids=["R1", "R2"],
+            mold=mold,
+        )
+    message = str(excinfo.value)
+    assert "contradictory" in message
+    assert "freight_dispatch" in message
+    assert "freight_cancel" in message
+
+
+def test_validate_decision_source_rejects_duplicate_same_purpose_actions():
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    mold["service_contracts"].append(
+        {
+            "name": "freight_ship",
+            "description": "Ship a shipment once per idempotency_key.",
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["shipment_id", "quote_cents", "idempotency_key"],
+                "properties": {
+                    "shipment_id": {"type": "string"},
+                    "quote_cents": {"type": "integer"},
+                    "idempotency_key": {"type": "string"},
+                },
+            },
+        }
+    )
+    needle = "        base['required_tools'] = ['freight_dispatch']\n"
+    source = _freight_source("1.0.0", 50000, ("R1", "R2")).replace(
+        needle,
+        "        base['actions'].append({'tool': 'freight_ship', 'arguments': "
+        "{'shipment_id': shipment_id, 'quote_cents': quote_cents, "
+        "'idempotency_key': 'ship:freight:' + shipment_id}})\n" + needle,
+    )
+    with pytest.raises(ValueError) as excinfo:
+        validate_decision_source(
+            source,
+            product_id="freight",
+            version="1.0.0",
+            rule_ids=["R1", "R2"],
+            mold=mold,
+        )
+    message = str(excinfo.value)
+    assert "duplicate same-purpose" in message
+    assert "freight_dispatch" in message
+    assert "freight_ship" in message
+
+
+def test_validate_decision_source_requires_rule_for_notification_companion():
+    mold = _freight_mold("1.0.0", threshold_cents=50000)
+    mold["service_contracts"].append(
+        {
+            "name": "freight_notify",
+            "description": "Send a shipment notification.",
+            "input_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["shipment_id", "message", "idempotency_key"],
+                "properties": {
+                    "shipment_id": {"type": "string"},
+                    "message": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
+                },
+            },
+        }
+    )
+    needle = "        base['required_tools'] = ['freight_dispatch']\n"
+    notify_append = (
+        "        base['actions'].append({'tool': 'freight_notify', 'arguments': "
+        "{'shipment_id': shipment_id, 'message': 'Dispatched', "
+        "'idempotency_key': 'notify:freight:' + shipment_id}})\n"
+    )
+    source = _freight_source("1.0.0", 50000, ("R1", "R2")).replace(
+        needle, notify_append + needle
+    )
+    with pytest.raises(ValueError) as excinfo:
+        validate_decision_source(
+            source,
+            product_id="freight",
+            version="1.0.0",
+            rule_ids=["R1", "R2"],
+            mold=mold,
+        )
+    message = str(excinfo.value)
+    assert "unauthorized or unrequested" in message
+    assert "freight_notify" in message
+    explicit_mold = json.loads(json.dumps(mold))
+    explicit_mold["rules"].append(
+        {
+            "id": "R3",
+            "name": "Dispatch confirmation",
+            "category": "communications",
+            "statement": (
+                "Every dispatch must also send a shipment confirmation notification "
+                "to the customer."
+            ),
+        }
+    )
+    explicit_source = _freight_source("1.0.0", 50000, ("R1", "R2", "R3")).replace(
+        needle, notify_append + needle
+    )
+    validate_decision_source(
+        explicit_source,
+        product_id="freight",
+        version="1.0.0",
+        rule_ids=["R1", "R2", "R3"],
+        mold=explicit_mold,
+    )
+
+
+def test_validate_decision_source_scopes_actions_to_delivery_kind_generically():
+    mold = {
+        "product_id": "service-desk",
+        "version": "1.0.0",
+        "delivery_types": [
+            {
+                "kind": "ticket.requested",
+                "description": "Customer ticket requested event",
+            },
+            {
+                "kind": "schedule.followup_due",
+                "description": "Scheduled follow-up due event",
+            },
+        ],
+        "rules": [
+            {
+                "id": "T1",
+                "name": "Handle once",
+                "category": "duplicate_events",
+                "statement": "Resolve each ticket exactly once using an idempotency_key.",
+            },
+            {
+                "id": "T2",
+                "name": "Follow-up notification",
+                "category": "communications",
+                "statement": (
+                    "A schedule.followup_due event must send one follow-up notification "
+                    "to the customer."
+                ),
+            },
+        ],
+        "service_contracts": [
+            {
+                "name": "tickets_resolve",
+                "description": "Resolve a ticket once per idempotency_key.",
+                "input_schema": {},
+            },
+            {
+                "name": "notifications_send_followup",
+                "description": "Send a follow-up notification once per idempotency_key.",
+                "input_schema": {},
+            },
+        ],
+    }
+    valid_source = """PRODUCT_ID = 'service-desk'
+VERSION = '1.0.0'
+RULE_IDS = ('T1', 'T2')
+
+
+def evaluate(delivery, facts):
+    delivery = delivery if isinstance(delivery, dict) else {}
+    payload = delivery.get('payload') if isinstance(delivery.get('payload'), dict) else {}
+    kind = str(delivery.get('kind') or '')
+    request_id = str(delivery.get('request_id') or payload.get('request_id') or '').strip()
+    ticket_id = str(payload.get('ticket_id') or ('ticket-' + request_id))
+    base = {'summary': '', 'actions': []}
+    if not request_id:
+        base['status'] = 'rejected'
+        return base
+    if kind == 'ticket.requested':
+        base['status'] = 'handled'
+        base['actions'] = [{'tool': 'tickets_resolve', 'arguments': {'ticket_id': ticket_id, 'idempotency_key': 'resolve:' + request_id}}]
+        return base
+    if kind == 'schedule.followup_due':
+        base['status'] = 'handled'
+        base['actions'] = [{'tool': 'notifications_send_followup', 'arguments': {'ticket_id': ticket_id, 'idempotency_key': 'followup:' + request_id}}]
+        return base
+    base['status'] = 'handled'
+    return base
+"""
+    validate_decision_source(
+        valid_source,
+        product_id="service-desk",
+        version="1.0.0",
+        rule_ids=["T1", "T2"],
+        mold=mold,
+    )
+    unrequested_notify = valid_source.replace(
+        "        base['actions'] = [{'tool': 'tickets_resolve', 'arguments': {'ticket_id': ticket_id, 'idempotency_key': 'resolve:' + request_id}}]\n",
+        "        base['actions'] = [{'tool': 'tickets_resolve', 'arguments': {'ticket_id': ticket_id, 'idempotency_key': 'resolve:' + request_id}}, "
+        "{'tool': 'notifications_send_followup', 'arguments': {'ticket_id': ticket_id, 'idempotency_key': 'followup:' + request_id}}]\n",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        validate_decision_source(
+            unrequested_notify,
+            product_id="service-desk",
+            version="1.0.0",
+            rule_ids=["T1", "T2"],
+            mold=mold,
+        )
+    message = str(excinfo.value)
+    assert "unauthorized or unrequested" in message
+    assert "notifications_send_followup" in message
+    assert "ticket.requested" in message
+
+
 async def test_model_gateway_invalid_non_clinic_output_marks_ledger_invalid(
     db: Database, settings: Settings
 ):
