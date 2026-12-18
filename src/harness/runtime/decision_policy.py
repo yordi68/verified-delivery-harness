@@ -3706,14 +3706,20 @@ def _narrow_active_tools(
             ):
                 matched.add(tool)
                 break
+    meta_tools: set[str] = set()
+    for link in intent.get("required_links") or []:
+        if isinstance(link, dict) and link.get("meta_companion"):
+            for tool in link.get("tools") or []:
+                if isinstance(tool, str) and tool:
+                    meta_tools.add(tool)
     if not any_trigger:
         return None
-    if not matched:
+    if not matched and not meta_tools:
         return None
     active = [
         tool
         for tool in allowed
-        if tool in matched or not (triggers_by_tool.get(tool) or [])
+        if tool in matched or tool in meta_tools or not (triggers_by_tool.get(tool) or [])
     ]
     return active
 
