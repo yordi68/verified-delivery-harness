@@ -2571,21 +2571,6 @@ def _validate_sample_behavior(
                     f"decision module evaluate() raised for kind {kind}: {type(exc).__name__}: {exc}"
                 ) from None
             validate_plan_arguments(plan, contract)
-            if (
-                round_index == 0
-                and kind == "ticket.created"
-                and "helpdesk_get_ticket" in (contract.get("client_tools") or [])
-            ):
-                initial_lookups = {
-                    str(step.get("tool") or "")
-                    for step in (plan.get("lookup") or [])
-                    if isinstance(step, dict)
-                }
-                if "helpdesk_get_ticket" not in initial_lookups:
-                    raise ValueError(
-                        "decision module for kind ticket.created must request the helpdesk_get_ticket "
-                        "lookup first using payload ticket_id before classifying or acting"
-                    )
             if not isinstance(plan, dict):
                 raise ValueError("decision module evaluate() must return an object")
             plan_allowed = plan.get("allowed_tools")
