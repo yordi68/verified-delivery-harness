@@ -492,7 +492,35 @@ def build_app(state_file: Path, *, default_model: str = "fake-model") -> Starlet
                 mold_for_codegen["product_id"] = user["product_id"]
             if not mold_for_codegen.get("version") and isinstance(user.get("version"), str):
                 mold_for_codegen["version"] = user["version"]
-            source = generate_decision_source(mold_for_codegen)
+            try:
+                source = generate_decision_source(mold_for_codegen)
+            except ValueError:
+                policy = derive_mold_policy(mold_for_codegen)
+                mock_product = str(
+                    mold_for_codegen.get("product_id") or policy.get("product_id") or ""
+                )
+                mock_version = str(
+                    mold_for_codegen.get("version") or policy.get("version") or ""
+                )
+                mock_rules = tuple(str(item) for item in policy.get("rule_ids") or [])
+                source = (
+                    f"PRODUCT_ID = {mock_product!r}\n"
+                    f"VERSION = {mock_version!r}\n"
+                    f"RULE_IDS = {mock_rules!r}\n"
+                    "def evaluate(delivery, facts):\n"
+                    "    if not isinstance(delivery, dict):\n"
+                    "        delivery = {}\n"
+                    "    return {\n"
+                    "        'status': 'handled',\n"
+                    "        'summary': 'Delivery acknowledged by fake model gateway.',\n"
+                    "        'requires_approval': False,\n"
+                    "        'amount_cents': None,\n"
+                    "        'allowed_tools': None,\n"
+                    "        'forbidden_tools': [],\n"
+                    "        'required_tools': [],\n"
+                    "        'actions': [],\n"
+                    "    }\n"
+                )
             kind = "codegen"
             request_id = None
             action = {

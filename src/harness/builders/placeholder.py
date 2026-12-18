@@ -34,6 +34,8 @@ from harness.builders.product_codegen import (
     derive_mold_policy,
     extract_decision_source,
     generate_decision_source,
+    is_clinic_mold,
+    public_contract,
     validate_decision_source,
 )
 from harness.config import Settings
@@ -603,6 +605,14 @@ class PlaceholderBuilder:
     ) -> dict[str, Any]:
         policy = derive_mold_policy(mold_content)
         rule_ids = [str(rule_id) for rule_id in policy.get("rule_ids") or []]
+        clinic_domain = is_clinic_mold(mold_content)
+        request_id = f"codegen:{order.get('order_id')}"
+        try:
+            contract = public_contract(rule_ids, mold=mold_content)
+        except Exception as exc:
+            raise BuilderError(
+                "decision module tool contract is invalid: " + redact_text(str(exc))[:500]
+            ) from None
         gateway = self.codegen_gateway
         gateway_configured = gateway is not None and getattr(gateway, "configured", True) is not False
         if gateway is None:
@@ -614,7 +624,7 @@ class PlaceholderBuilder:
                 product_id=product_id,
                 order_id=order.get("order_id"),
                 stage="build",
-                request_id=f"codegen:{order.get('order_id')}",
+                request_id=request_id,
             )
             if candidate_gateway.configured:
                 gateway = candidate_gateway
@@ -622,13 +632,25 @@ class PlaceholderBuilder:
         auto_records = bool(getattr(gateway, "records_model_calls", False)) if gateway is not None else False
         started = time.perf_counter()
         if gateway is None or not gateway_configured:
-            source = generate_decision_source(mold_content)
-            validate_decision_source(
-                source,
-                product_id=product_id,
-                version=version,
-                rule_ids=rule_ids,
-            )
+            if not clinic_domain:
+                raise BuilderError(
+                    "code generation model gateway is not configured for non-clinic product "
+                    f"{product_id!r}; refusing to substitute a clinic deterministic template"
+                )
+            try:
+                source = generate_decision_source(mold_content)
+                validate_decision_source(
+                    source,
+                    product_id=product_id,
+                    version=version,
+                    rule_ids=rule_ids,
+                    mold=mold_content,
+                    contract=contract,
+                )
+            except Exception as exc:
+                raise BuilderError(
+                    "clinic deterministic decision template is invalid: " + redact_text(str(exc))[:500]
+                ) from None
             duration_ms = int((time.perf_counter() - started) * 1000)
             metadata = {
                 "source": "deterministic_template",
@@ -647,12 +669,17 @@ class PlaceholderBuilder:
             }
             return {"source_code": source, "metadata": metadata}
 
-        messages = build_codegen_messages(
-            mold=mold_content,
-            product_id=product_id,
-            version=version,
-            rule_ids=rule_ids,
-        )
+        try:
+            messages = build_codegen_messages(
+                mold=mold_content,
+                product_id=product_id,
+                version=version,
+                rule_ids=rule_ids,
+            )
+        except Exception as exc:
+            raise BuilderError(
+                "decision module tool contract is invalid: " + redact_text(str(exc))[:500]
+            ) from None
         try:
             result = await asyncio.to_thread(self._call_gateway, gateway, messages)
         except Exception as exc:
@@ -669,7 +696,7 @@ class PlaceholderBuilder:
                     pricing_status="unknown",
                     latency_ms=duration_ms,
                     outcome="failed",
-                    request_id=f"codegen:{order.get('order_id')}",
+                    request_id=request_id,
                 )
             logger.error(
                 "build_codegen_model_failed",
@@ -721,6 +748,32 @@ class PlaceholderBuilder:
         elif not pricing_status:
             pricing_status = "explicit"
         model_name = str(model or getattr(gateway, "model", "") or "unknown")
+
+        async def record_outcome(outcome_value: str) -> None:
+            if not auto_records:
+                await self._record_model_call(
+                    order,
+                    model=model_name,
+                    provider=provider,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                    pricing_status=pricing_status,
+                    latency_ms=duration_ms,
+                    outcome=outcome_value,
+                    request_id=request_id,
+                )
+                return
+            if outcome_value == "succeeded":
+                return
+            try:
+                await self.db._write(
+                    "UPDATE model_calls SET outcome = ? WHERE run_id = ? AND stage = 'build' AND request_id = ?",
+                    (outcome_value, order.get("run_id"), request_id),
+                )
+            except Exception:
+                pass
+
         try:
             source = extract_decision_source(text)
             validate_decision_source(
@@ -728,6 +781,8 @@ class PlaceholderBuilder:
                 product_id=product_id,
                 version=version,
                 rule_ids=rule_ids,
+                mold=mold_content,
+                contract=contract,
             )
             outcome = "succeeded"
             codegen_source = "model"
@@ -735,29 +790,34 @@ class PlaceholderBuilder:
             error_text = ""
         except Exception as exc:
             error_text = redact_text(str(exc))[:300]
-            source = generate_decision_source(mold_content)
-            validate_decision_source(
-                source,
-                product_id=product_id,
-                version=version,
-                rule_ids=rule_ids,
-            )
+            if not clinic_domain:
+                await record_outcome("invalid_output")
+                raise BuilderError(
+                    f"model code generation for non-clinic product {product_id!r} was invalid: {error_text}"
+                ) from None
+            try:
+                source = generate_decision_source(mold_content)
+                validate_decision_source(
+                    source,
+                    product_id=product_id,
+                    version=version,
+                    rule_ids=rule_ids,
+                    mold=mold_content,
+                    contract=contract,
+                )
+            except Exception as fallback_exc:
+                fallback_error = redact_text(str(fallback_exc))[:300]
+                await record_outcome("invalid_output")
+                raise BuilderError(
+                    "model code generation was invalid and clinic deterministic fallback was invalid: "
+                    + error_text
+                    + "; fallback: "
+                    + fallback_error
+                ) from None
             outcome = "invalid_model_output_fallback"
             codegen_source = "deterministic_template_after_invalid_model_output"
             model_call_outcome = "invalid_output"
-        if not auto_records:
-            await self._record_model_call(
-                order,
-                model=model_name,
-                provider=provider,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cost_usd=cost_usd,
-                pricing_status=pricing_status,
-                latency_ms=duration_ms,
-                outcome=model_call_outcome,
-                request_id=f"codegen:{order.get('order_id')}",
-            )
+        await record_outcome(model_call_outcome)
         metadata = {
             "source": codegen_source,
             "model": model_name,
@@ -766,7 +826,7 @@ class PlaceholderBuilder:
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
             "pricing_status": pricing_status,
-            "request_id": f"codegen:{order.get('order_id')}",
+            "request_id": request_id,
             "duration_ms": duration_ms,
             "outcome": outcome,
             "model_called": True,

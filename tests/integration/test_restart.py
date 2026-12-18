@@ -7,6 +7,7 @@ import time
 import pytest
 
 from harness.sim.contract_check import ContractCheckError, FrontDoorClient, LocalWorld
+from harness.sim.fake_model_gateway import FakeGatewayProcess
 from harness.storage.database import Database
 from tests.helpers import HarnessProcess, TEST_SECRET, free_port
 
@@ -33,7 +34,7 @@ def _world_payload(world: LocalWorld) -> dict:
 
 async def test_state_and_deliveries_survive_process_restart(tmp_path):
     work = tmp_path / "work"
-    async with LocalWorld() as world:
+    async with LocalWorld() as world, FakeGatewayProcess() as gateway:
         payload = {
             "order_id": "persist-new",
             "run_id": "run-persist",
@@ -44,7 +45,8 @@ async def test_state_and_deliveries_survive_process_restart(tmp_path):
             "world": _world_payload(world),
             "virtual_now": "2026-12-14T08:00:00Z",
         }
-        server1 = HarnessProcess(work)
+        gateway_env = gateway.openai_env()
+        server1 = HarnessProcess(work, extra_env=gateway_env)
         server1.start()
         try:
             async with FrontDoorClient(server1.mcp_url, TEST_SECRET) as client:
@@ -81,7 +83,7 @@ async def test_state_and_deliveries_survive_process_restart(tmp_path):
             server1.stop()
 
         # Restart the harness on a new port against the same workspace/database.
-        server2 = HarnessProcess(work)
+        server2 = HarnessProcess(work, extra_env=gateway_env)
         server2.start()
         try:
             async with FrontDoorClient(server2.mcp_url, TEST_SECRET) as client:
@@ -124,7 +126,7 @@ async def test_state_and_deliveries_survive_process_restart(tmp_path):
 
 async def test_interrupted_order_resumes_from_persisted_state(tmp_path):
     work = tmp_path / "work"
-    async with LocalWorld() as world:
+    async with LocalWorld() as world, FakeGatewayProcess() as gateway:
         db = Database(work / "harness.db")
         await db.initialize()
         try:
@@ -145,7 +147,7 @@ async def test_interrupted_order_resumes_from_persisted_state(tmp_path):
         finally:
             await db.close()
 
-        server = HarnessProcess(work)
+        server = HarnessProcess(work, extra_env=gateway.openai_env())
         server.start()
         try:
             async with FrontDoorClient(server.mcp_url, TEST_SECRET) as client:
@@ -186,7 +188,7 @@ async def test_interrupted_order_resumes_from_persisted_state(tmp_path):
 
 async def test_concurrent_duplicate_submit_orders_create_one_order(tmp_path):
     work = tmp_path / "work"
-    async with LocalWorld() as world:
+    async with LocalWorld() as world, FakeGatewayProcess() as gateway:
         payload = {
             "order_id": "concurrent-1",
             "run_id": "run-concurrent",
@@ -197,7 +199,7 @@ async def test_concurrent_duplicate_submit_orders_create_one_order(tmp_path):
             "world": _world_payload(world),
             "virtual_now": "2026-12-14T08:00:00Z",
         }
-        server = HarnessProcess(work)
+        server = HarnessProcess(work, extra_env=gateway.openai_env())
         server.start()
         try:
             async with FrontDoorClient(server.mcp_url, TEST_SECRET) as c1, FrontDoorClient(
@@ -244,36 +246,42 @@ async def test_world_notification_failure_marks_order_failed(tmp_path):
         },
         "virtual_now": "2026-12-14T08:00:00Z",
     }
-    server = HarnessProcess(
-        work,
-        extra_env={"WORLD_RETRIES": "1", "WORLD_CALL_TIMEOUT_SECONDS": "1", "WORKER_POLL_SECONDS": "0.1"},
-    )
-    server.start()
-    try:
-        async with FrontDoorClient(server.mcp_url, TEST_SECRET) as client:
-            accepted = await client.call_tool("submit_order", payload, timeout=10)
-            assert accepted["accepted"] is True
-            status = await _wait_for_state(client, "fail-order", {"live", "failed"}, timeout=20)
-            assert status["state"] == "failed", status
-            assert status["stage"] == "failed"
-            assert status["note"]
+    async with FakeGatewayProcess() as gateway:
+        server = HarnessProcess(
+            work,
+            extra_env={
+                "WORLD_RETRIES": "1",
+                "WORLD_CALL_TIMEOUT_SECONDS": "1",
+                "WORKER_POLL_SECONDS": "0.1",
+                **gateway.openai_env(),
+            },
+        )
+        server.start()
+        try:
+            async with FrontDoorClient(server.mcp_url, TEST_SECRET) as client:
+                accepted = await client.call_tool("submit_order", payload, timeout=10)
+                assert accepted["accepted"] is True
+                status = await _wait_for_state(client, "fail-order", {"live", "failed"}, timeout=20)
+                assert status["state"] == "failed", status
+                assert status["stage"] == "failed"
+                assert status["note"]
 
-            with pytest.raises(ContractCheckError):
-                await client.call_tool("order_status", {"order_id": "nope"}, timeout=5)
+                with pytest.raises(ContractCheckError):
+                    await client.call_tool("order_status", {"order_id": "nope"}, timeout=5)
 
-            with pytest.raises(ContractCheckError):
-                await client.call_tool(
-                    "submit_order",
-                    {
-                        **payload,
-                        "order_id": "bad-change",
-                        "kind": "change",
-                        "product_id": "does-not-exist",
-                    },
-                    timeout=10,
-                )
-    finally:
-        server.stop()
+                with pytest.raises(ContractCheckError):
+                    await client.call_tool(
+                        "submit_order",
+                        {
+                            **payload,
+                            "order_id": "bad-change",
+                            "kind": "change",
+                            "product_id": "does-not-exist",
+                        },
+                        timeout=10,
+                    )
+        finally:
+            server.stop()
 
     stages_path = work / "ledger" / "run-fail" / "stages.jsonl"
     stages = [json.loads(line) for line in stages_path.read_text(encoding="utf-8").splitlines()]

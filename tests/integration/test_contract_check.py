@@ -8,6 +8,7 @@ import pytest
 from harness.discovery.coverage import CATEGORIES
 from harness.discovery.mold import validate_mold_traceability
 from harness.sim.contract_check import LocalWorld, run_contract_check
+from harness.sim.fake_model_gateway import FakeGatewayProcess
 from harness.storage.database import Database
 from tests.helpers import HarnessProcess
 
@@ -34,7 +35,8 @@ async def test_contract_check_end_to_end(tmp_path, mode):
     work = tmp_path / f"work-{mode}"
     server = HarnessProcess(work)
     prefix = f"ct-{mode}"
-    async with LocalWorld() as world:
+    async with LocalWorld() as world, FakeGatewayProcess() as gateway:
+        server.extra_env = gateway.openai_env()
         server.start()
         try:
             report = await run_contract_check(
@@ -104,12 +106,12 @@ async def test_contract_check_end_to_end(tmp_path, mode):
             assert build_entries[1]["commit_sha"] == report.release_v2["commit_sha"]
             assert [entry["issue_id"] for entry in build_entries] == ["#1", "#2"]
             for entry in build_entries:
-                assert entry["model"] == "deterministic-template"
-                assert entry["input_tokens"] == 0
-                assert entry["output_tokens"] == 0
-                assert entry["cost_usd"] == 0.0
+                assert entry["model"] == "fake-model"
+                assert entry["input_tokens"] == 120
+                assert entry["output_tokens"] == 30
+                assert entry["cost_usd"] == pytest.approx(0.0004)
                 details = entry["details"]
-                assert details["codegen_source"] == "deterministic_template"
+                assert details["codegen_source"] == "model"
                 assert details["entrypoint"] == "app.server"
                 assert details["manifest"]["schema"] == "forge-product-v1"
                 assert len(details["decision_hash"]) == 64

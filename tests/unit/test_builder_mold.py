@@ -73,8 +73,8 @@ async def test_build_commits_saved_discovery_mold_content(db: Database, settings
     mold_content = {
         "product_id": "refund-desk",
         "version": "1.0.0",
-        "rules": [{"id": "r1", "text": "Refunds are allowed within 30 days"}],
-        "sources": [{"id": "s1", "type": "world_brief", "title": "Refund policy"}],
+        "rules": [{"id": "r1", "text": "Appointments within 30 days can be booked directly"}],
+        "sources": [{"id": "s1", "type": "world_brief", "title": "Appointment policy"}],
         "questions": [{"id": "q1", "text": "Refund window?"}],
         "answers": {"q1": "30 days"},
     }
@@ -136,7 +136,7 @@ async def test_change_order_uses_saved_next_version_mold(db: Database, settings:
     v1_content = {
         "product_id": "refund-desk",
         "version": "1.0.0",
-        "rules": [{"id": "r1", "text": "Refunds within 30 days"}],
+        "rules": [{"id": "r1", "text": "Appointments within 30 days can be booked directly"}],
         "sources": [{"id": "s1", "type": "world_brief"}],
     }
     await db.save_mold(product_id="refund-desk", version="1.0.0", content=v1_content)
@@ -149,8 +149,8 @@ async def test_change_order_uses_saved_next_version_mold(db: Database, settings:
         "product_id": "refund-desk",
         "version": "2.0.0",
         "rules": [
-            {"id": "r1", "text": "Refunds within 30 days"},
-            {"id": "r2", "text": "Holiday orders extend to 60 days"},
+            {"id": "r1", "text": "Appointments within 30 days can be booked directly"},
+            {"id": "r2", "text": "Holiday appointments extend to 60 days"},
         ],
         "sources": [
             {"id": "s1", "type": "world_brief"},
