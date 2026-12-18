@@ -2977,7 +2977,7 @@ class GenericRuntime:
         lookup_results: dict[str, Any] = {}
         lookup_steps: list[dict[str, Any]] = []
         plan: dict[str, Any] | None = None
-        for round_index in range(3):
+        for round_index in range(4):
             if state.is_run_stopped(run_id):
                 return {
                     "kind": "finish",
@@ -3007,7 +3007,7 @@ class GenericRuntime:
                 }
             if not plan.get("lookup"):
                 break
-            if round_index >= 2:
+            if round_index >= 3:
                 return {
                     "kind": "finish",
                     "response": {
@@ -3166,19 +3166,92 @@ class GenericRuntime:
             ]
             if not approval_actions:
                 approval_tool = "teamchat_request_approval"
-                if self._tool_schema_lookup(tools_list, approval_tool) is not None:
+                approval_schema_tool = self._tool_schema_lookup(tools_list, approval_tool)
+                if approval_schema_tool is not None:
                     mold_facts = extract_mold_policy(mold_content)
-                    approval_actions = [
-                        {
-                            "tool": approval_tool,
-                            "arguments": {
-                                "channel": mold_facts.get("approval_channel") or "#approvals",
-                                "summary": plan.get("approval_reason")
-                                or summary
-                                or "Approval requested for delivery.",
-                                "amount_cents": int(plan.get("amount_cents") or 0),
-                            },
+                    reason_text = (
+                        plan.get("approval_reason")
+                        or summary
+                        or "Approval requested for delivery."
+                    )
+                    amount_value = int(plan.get("amount_cents") or 0)
+                    schema_obj = (
+                        approval_schema_tool.get("inputSchema")
+                        if isinstance(approval_schema_tool.get("inputSchema"), dict)
+                        else approval_schema_tool.get("input_schema")
+                        if isinstance(approval_schema_tool.get("input_schema"), dict)
+                        else {}
+                    )
+                    props = (
+                        schema_obj.get("properties")
+                        if isinstance(schema_obj, dict) and isinstance(schema_obj.get("properties"), dict)
+                        else {}
+                    )
+                    required = (
+                        schema_obj.get("required")
+                        if isinstance(schema_obj, dict) and isinstance(schema_obj.get("required"), list)
+                        else list(props.keys())
+                    )
+                    trusted_map = policy.get("trusted_ids") or {}
+                    subject_value = ""
+                    for key_name in (
+                        "order_id",
+                        "subscription_id",
+                        "ticket_id",
+                        "customer_id",
+                        "request_id",
+                    ):
+                        values = trusted_map.get(key_name) if isinstance(trusted_map, dict) else None
+                        if values:
+                            subject_value = sorted(str(item) for item in values if str(item).strip())[0]
+                            break
+                    if not subject_value:
+                        subject_value = str(
+                            (delivery.get("payload") or {}).get("request_id")
+                            if isinstance(delivery.get("payload"), dict)
+                            else ""
+                        ) or str(delivery.get("request_id") or "")
+                    generated_args: dict[str, Any] = {}
+                    if props:
+                        for prop_name in props:
+                            key = str(prop_name)
+                            lowered = key.lower()
+                            prop_schema = props.get(prop_name) if isinstance(props.get(prop_name), dict) else {}
+                            if lowered == "channel":
+                                generated_args[key] = mold_facts.get("approval_channel") or "#approvals"
+                            elif lowered in {
+                                "subject",
+                                "resource",
+                                "reference",
+                                "order_id",
+                                "subscription_id",
+                                "ticket_id",
+                            }:
+                                generated_args[key] = subject_value
+                            elif lowered in {"amount", "amount_cents"}:
+                                generated_args[key] = amount_value
+                            elif lowered in {"reason", "summary", "text", "message", "body"}:
+                                generated_args[key] = reason_text
+                            elif lowered in {"idempotency_key", "idempotencykey"}:
+                                continue
+                            elif key in required:
+                                prop_type = prop_schema.get("type")
+                                if prop_type == "integer" or prop_type == "number":
+                                    generated_args[key] = 0
+                                elif prop_type == "boolean":
+                                    generated_args[key] = False
+                                elif isinstance(prop_schema.get("enum"), list) and prop_schema["enum"]:
+                                    generated_args[key] = prop_schema["enum"][0]
+                                else:
+                                    generated_args[key] = reason_text
+                    else:
+                        generated_args = {
+                            "channel": mold_facts.get("approval_channel") or "#approvals",
+                            "summary": reason_text,
+                            "amount_cents": amount_value,
                         }
+                    approval_actions = [
+                        {"tool": approval_tool, "arguments": generated_args}
                     ]
             if not approval_actions:
                 return {
@@ -3674,6 +3747,16 @@ class GenericRuntime:
             step_policy = dict(policy)
             step_policy["trusted_ids"] = fresh_ids
             step_policy["all_trusted_values"] = fresh_values
+            fresh_lookup_tools = set(policy.get("lookup_tools_done") or set())
+            for step_entry in steps:
+                if (
+                    isinstance(step_entry, dict)
+                    and step_entry.get("tool")
+                    and "result" in step_entry
+                    and "error" not in step_entry
+                ):
+                    fresh_lookup_tools.add(str(step_entry.get("tool")))
+            step_policy["lookup_tools_done"] = fresh_lookup_tools
             step_result = self._execute_tool_step(
                 state=state,
                 tools=tools,

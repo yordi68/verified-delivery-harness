@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -42,9 +43,9 @@ INTEGER_ID_TABLES = {
 
 NATURAL_KEYS = {
     "runs": ("run_id",),
-    "products": ("product_id",),
-    "orders": ("order_id",),
-    "molds": ("product_id", "version"),
+    "products": ("run_id", "product_id"),
+    "orders": ("run_id", "order_id"),
+    "molds": ("product_id", "version", "content_json", "created_at"),
     "conversations": (
         "run_id",
         "order_id",
@@ -65,12 +66,13 @@ NATURAL_KEYS = {
         "details_json",
         "created_at",
     ),
-    "releases": ("product_id", "version"),
-    "deliveries": ("request_id",),
-    "effects": ("idempotency_key",),
-    "approvals": ("approval_id",),
-    "events": ("event_id",),
+    "releases": ("run_id", "product_id", "version"),
+    "deliveries": ("run_id", "product_id", "request_id"),
+    "effects": ("run_id", "idempotency_key"),
+    "approvals": ("run_id", "approval_id"),
+    "events": ("event_id", "processed_at", "result_json"),
     "checks": (
+        "run_id",
         "product_id",
         "version",
         "order_id",
@@ -94,9 +96,21 @@ NATURAL_KEYS = {
         "outcome",
         "created_at",
     ),
-    "webhook_replays": ("webhook_id",),
-    "model_budget_reservations": ("reservation_id",),
+    "webhook_replays": ("webhook_id", "seen_at"),
+    "model_budget_reservations": ("run_id", "reservation_id"),
 }
+
+RELAXED_PRIMARY_KEY_TABLES = frozenset(
+    {
+        "products",
+        "orders",
+        "deliveries",
+        "effects",
+        "approvals",
+        "events",
+    }
+)
+RELAXED_UNIQUE_TABLES = frozenset({"molds", "releases"})
 
 MERGE_ORDER = [
     "runs",
@@ -140,7 +154,14 @@ def _natural_key(table: str, row: dict[str, Any]) -> tuple[Any, ...]:
     if table == "issues":
         issue_ref = row.get("issue_ref")
         if issue_ref is not None and str(issue_ref) != "":
-            return ("issue_ref", row.get("product_id"), issue_ref)
+            return (
+                "issue_ref",
+                row.get("product_id"),
+                issue_ref,
+                row.get("title"),
+                row.get("body"),
+                row.get("status"),
+            )
         return (
             "natural",
             row.get("product_id"),
@@ -151,6 +172,15 @@ def _natural_key(table: str, row: dict[str, Any]) -> tuple[Any, ...]:
             row.get("created_at"),
         )
     return tuple(row.get(column) for column in NATURAL_KEYS[table])
+
+
+def _relaxed_create_sql(table: str, create_sql: str) -> str:
+    sql = str(create_sql or "")
+    if table in RELAXED_PRIMARY_KEY_TABLES:
+        sql = re.sub(r"\bPRIMARY\s+KEY\b", "", sql, flags=re.IGNORECASE)
+    if table in RELAXED_UNIQUE_TABLES:
+        sql = re.sub(r",\s*UNIQUE\s*\([^)]*\)", "", sql, flags=re.IGNORECASE)
+    return sql
 
 
 def _snapshot_source_db(source: Path, temp_root: Path, index: int) -> Path | None:
@@ -304,7 +334,7 @@ def _create_output_schema(
         create_sql = source_table.get("create_sql") or ""
         if not create_sql:
             raise CombineError(f"source schema for table {table} has no CREATE statement")
-        conn.execute(create_sql)
+        conn.execute(_relaxed_create_sql(table, create_sql))
     schema_columns: dict[str, set[str]] = {}
     source_column_defs: dict[str, dict[str, dict[str, Any]]] = {}
     for meta in db_metas:
@@ -350,6 +380,8 @@ def _create_output_schema(
         for table, table_meta in (meta.get("tables") or {}).items():
             for index_sql in table_meta.get("indexes") or []:
                 if index_sql in seen_indexes:
+                    continue
+                if re.match(r"\s*CREATE\s+UNIQUE\s+INDEX", str(index_sql), re.IGNORECASE):
                     continue
                 seen_indexes.add(index_sql)
                 try:

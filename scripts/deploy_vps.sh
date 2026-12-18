@@ -44,6 +44,7 @@ Optional environment:
   VPS_KNOWN_HOSTS_FILE     known_hosts path (default: ~/.ssh/known_hosts)
   DEPLOY_TAG               Tag suffix (default: git short SHA or UTC timestamp)
   BASE_IMAGE               Base image (default: forge-harness:base)
+  WORK_VOLUME              Host work volume path mounted at /work; original is kept for rollback
   PUBLIC_URL               Public URL to health-check after deployment
   SSH_OPTS                 Extra whitespace-separated ssh options
 
@@ -84,6 +85,7 @@ VPS_USER="${VPS_USER:-yo}"
 VPS_PORT="${VPS_PORT:-22}"
 VPS_SSH_KEY_FILE="${VPS_SSH_KEY_FILE:-}"
 BASE_IMAGE="${BASE_IMAGE:-forge-harness:base}"
+WORK_VOLUME="${WORK_VOLUME:-}"
 PUBLIC_URL="${PUBLIC_URL:-}"
 SSH_OPTS="${SSH_OPTS:-}"
 
@@ -121,6 +123,13 @@ if [ -z "${DEPLOY_TAG:-}" ]; then
 fi
 [[ "$DEPLOY_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || die "invalid DEPLOY_TAG: $DEPLOY_TAG"
 [[ "$BASE_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_./:@-]*$ ]] || die "invalid BASE_IMAGE: $BASE_IMAGE"
+if [ -n "$WORK_VOLUME" ]; then
+  [[ "$WORK_VOLUME" = /* ]] || die "WORK_VOLUME must be an absolute path: $WORK_VOLUME"
+  [[ "$WORK_VOLUME" =~ ^/[A-Za-z0-9_.@+/=-]+$ ]] || die "invalid WORK_VOLUME: $WORK_VOLUME"
+  case "/$WORK_VOLUME/" in
+    */../*|*/./*) die "WORK_VOLUME must not contain relative segments: $WORK_VOLUME" ;;
+  esac
+fi
 
 if [ -n "$PUBLIC_URL" ]; then
   [[ "$PUBLIC_URL" =~ ^https?://[^[:space:]]+$ ]] || die "invalid PUBLIC_URL: $PUBLIC_URL"
@@ -192,7 +201,11 @@ if ! tar -czf - -C "$ROOT" "${TAR_FILES[@]}" | "${SSH_CMD[@]}" \
 fi
 
 log "Running remote deployment for $DEPLOY_TAG (base image: $BASE_IMAGE)"
-if "${SSH_CMD[@]}" "cd '$REMOTE_DIR' && bash scripts/remote_deploy.sh '$DEPLOY_TAG' '$BASE_IMAGE'"; then
+REMOTE_WORK_PREFIX=""
+if [ -n "$WORK_VOLUME" ]; then
+  REMOTE_WORK_PREFIX="WORK_VOLUME='$WORK_VOLUME' "
+fi
+if "${SSH_CMD[@]}" "cd '$REMOTE_DIR' && ${REMOTE_WORK_PREFIX}bash scripts/remote_deploy.sh '$DEPLOY_TAG' '$BASE_IMAGE'"; then
   :
 else
   deploy_rc=$?
