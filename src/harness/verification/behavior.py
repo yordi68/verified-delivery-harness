@@ -1766,13 +1766,9 @@ def _build_intent_lookup_catalog(
     if duplicate:
         second_ticket.update(
             {
-                "duplicate_of_ticket_id": first_ticket_id,
-                "duplicate_of": first_ticket_id,
-                "original_ticket_id": first_ticket_id,
-                "previous_ticket_id": first_ticket_id,
-                "related_ticket_ids": [first_ticket_id],
                 "merged_into": None,
-                "reply_count": 1,
+                "reply_count": 0,
+                "status": "open",
             }
         )
     first_ticket: dict[str, Any] = {
@@ -1824,6 +1820,7 @@ def _build_intent_lookup_catalog(
         "address": "42 Pantry Lane",
         "status": "delivered",
         "state": "delivered",
+        "packed": False,
         "days_ahead": days_ahead,
     }
     subscription_record: dict[str, Any] = {
@@ -2194,7 +2191,7 @@ def _generate_multi_intent_probes(
     seen_ids: set[str] = set()
     base_time = _base_time()
     virtual_now = _iso(base_time)
-    default_delivered = _iso(base_time - timedelta(days=1))
+    default_delivered = _iso(base_time + timedelta(days=2))
     default_subscription_delivered = _iso(base_time + timedelta(days=2))
     for kind in _mold_delivery_kinds(mold):
         policy = policies.get(kind)
@@ -2333,6 +2330,24 @@ def _generate_multi_intent_probes(
                 if remedy_statement and remedy_statement != statement:
                     scenario_statement = remedy_statement
             escalation = _is_escalation_rule_action(rule_action, statement)
+            alternative_tools = [
+                str(item)
+                for item in (rule_action.get("alternative_tools") or [])
+                if isinstance(item, str) and item
+            ]
+            primary_is_companion = bool(
+                companion_info.get("companion_kinds", {}).get(primary_tool)
+            )
+            if (
+                len(alternative_tools) > 1
+                and not escalation
+                and not primary_is_companion
+                and scenario_statement == statement
+            ):
+                scenario_statement = str(
+                    descriptions.get(primary_tool)
+                    or primary_tool.replace("_", " ")
+                )
             if escalation:
                 scenario_statement = "This ticket is escalated to customer care."
             duplicate = bool(
@@ -2488,7 +2503,12 @@ def _generate_multi_intent_probes(
                     for tool in allowed_mutating
                     if _is_money_action(tool, _tool_schema_for(tool, schemas))
                 )
-                for tool in payment_tools:
+                subscription_tools = sorted(
+                    tool
+                    for tool in allowed_mutating
+                    if tool.lower().startswith("subscription")
+                )
+                for tool in [*payment_tools, *subscription_tools]:
                     if tool not in forbidden_action_tools:
                         forbidden_action_tools.append(tool)
             meta_companions = sorted(
@@ -2502,7 +2522,8 @@ def _generate_multi_intent_probes(
                 set(forbidden_action_tools) & set(meta_tools)
             ):
                 allowed_companions = list(meta_companions)
-                required_companions = list(meta_companions)
+                if not escalation:
+                    required_companions = list(meta_companions)
             constraint_rule_ids = [
                 str(item)
                 for item in (rule_action.get("constraint_rule_ids") or [])

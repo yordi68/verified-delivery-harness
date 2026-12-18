@@ -1873,6 +1873,18 @@ def _rule_triggers(
     return triggers[:24]
 
 
+def _statement_mentions_tool(lower_text: str, tool: str) -> bool:
+    name = str(tool or "").strip().lower()
+    if not name:
+        return False
+    return bool(
+        re.search(
+            r"(?<![a-z0-9_])" + re.escape(name) + r"(?![a-z0-9_])",
+            str(lower_text or ""),
+        )
+    )
+
+
 def _rule_required_lookups(
     rule_text: str,
     action_tools: list[str],
@@ -1884,7 +1896,7 @@ def _rule_required_lookups(
         {
             tool
             for tool in read_only_tools
-            if tool and tool.lower() in lower
+            if _statement_mentions_tool(lower, tool)
         }
     )
     if explicit_names:
@@ -1976,7 +1988,8 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             r"\b(?:needs?\s+(?:human\s+|manager\s+|team\s+|coordinator\s+|office\s+|accounts\s+)?approval|"
             r"requires?\s+(?:human\s+|manager\s+|team\s+|coordinator\s+|office\s+|accounts\s+)?approval|"
             r"still\s+need\s+approval|must\s+be\s+approved|approval\s+is\s+(?:required|needed)|"
-            r"approval\s+(?:from|in)\s+[#@A-Za-z]|needs?\s+review|requires?\s+review)\b",
+            r"approval\s+(?:from|in)\s+(?:[#@][A-Za-z0-9_-]+|[A-Za-z]+(?:\s+[A-Za-z]+)?)|"
+            r"needs?\s+review|requires?\s+review)\b",
             rule_text,
             re.IGNORECASE,
         )
@@ -2046,29 +2059,48 @@ def _statement_pence_values(text: str) -> list[int]:
     return values
 
 
+_CONDITIONAL_STATEMENT_RE = re.compile(
+    r"^(?:if|when|whenever|where|unless|after|before|once|while)\b"
+)
+_CONDITIONAL_NEGATIVE_RE = re.compile(
+    r",\s*(?:do not|don't|never|must not|should not|cannot|can't)\b"
+)
+
+
+def _statement_first_clause(text: str) -> str:
+    return str(text or "").strip().lower().split(";", 1)[0]
+
+
+def _statement_is_conditional_prohibition(text: str) -> bool:
+    first = _statement_first_clause(text)
+    if not _CONDITIONAL_STATEMENT_RE.search(first):
+        return False
+    if _CONDITIONAL_NEGATIVE_RE.search(first):
+        return True
+    return bool(
+        re.search(
+            r",\s*no\s+(?:reply|replies|payment|credit|refund|action|actions|change|swap|subscription)\b",
+            first,
+        )
+    )
+
+
 def _statement_is_prohibited_positive(text: str, matched_mutating: list[str]) -> bool:
     lower = str(text or "").strip().lower()
     if not lower:
         return False
     if re.match(r"^(?:never|do not|don't|must not|should not|cannot|can't)\b", lower):
         return True
+    first_clause = _statement_first_clause(lower)
+    if _CONDITIONAL_STATEMENT_RE.search(first_clause):
+        return _statement_is_conditional_prohibition(lower)
     if re.search(
-        r"\b(?:takes|take|accepts|accept|requires?|gets?|receives?)\s+no\s+(?:\w+\s+){0,2}(?:reply|replies|action|actions|refund|credit|change|swap)\b",
-        lower,
+        r"\b(?:takes|take|accepts|accept|requires?|gets?|receives?)\s+no\s+(?:\w+\s+){0,2}(?:reply|replies|action|actions|refund|credit|change|swap|payment|subscription)\b",
+        first_clause,
     ):
         return True
-    if re.search(r"\bno\s+(?:reply|replies)\b", lower) and not re.search(
-        r"\b(?:do not|never|must not)\b[^.;]*\b(?:swap|refund|credit|reply|merge|send|update)\b",
-        lower,
-    ):
+    if re.search(r"\bno\s+(?:reply|replies)\b", first_clause):
         return True
-    if re.search(r"\bdo not\s+(?:swap|reply|refund|credit|cancel|merge|update|send)\b", lower):
-        before = lower.split("do not", 1)[0]
-        if not re.search(
-            r"\b(?:use|call|file|merge|reply|set|send|give|refund|credit|change|skip|pause|cancel|swap)\b",
-            before,
-        ):
-            return True
     return False
 
 
@@ -2143,6 +2175,15 @@ def _tool_span(
     return None
 
 
+def _between_is_explicit_sequence(between: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(?:then|followed\s+by|after\s+that|before\s+that|after|before)\b",
+            between,
+        )
+    )
+
+
 def _split_matched_alternatives(
     text: str,
     matched_mutating: list[str],
@@ -2163,11 +2204,45 @@ def _split_matched_alternatives(
         prev_end = spans[index - 1][1]
         current_start = spans[index][0]
         between = str(text or "")[prev_end:current_start].lower()
-        if re.search(r"\bor\b", between):
-            groups.append([spans[index][2]])
-        else:
+        if _between_is_explicit_sequence(between):
             groups[-1].append(spans[index][2])
+            continue
+        if re.search(r"\b(?:and|or|if|when|while|where|unless)\b|[,;]", between):
+            groups.append([spans[index][2]])
+            continue
+        groups[-1].append(spans[index][2])
     return groups
+
+
+def _group_sequence_order(
+    text: str,
+    group: list[str],
+    profiles: dict[str, dict[str, Any]],
+    tool_token_counts: dict[str, int],
+) -> list[str]:
+    if len(group) < 2:
+        return []
+    spans: list[tuple[int, int, str]] = []
+    for tool in group:
+        span = _tool_span(tool, profiles[tool], text, tool_token_counts)
+        if span is None:
+            return []
+        spans.append((span[0], span[1], tool))
+    spans.sort()
+    for index in range(1, len(spans)):
+        between = str(text or "")[spans[index - 1][1] : spans[index][0]].lower()
+        if not _between_is_explicit_sequence(between):
+            return []
+    return [item[2] for item in spans]
+
+
+def _group_has_explicit_sequence(
+    text: str,
+    group: list[str],
+    profiles: dict[str, dict[str, Any]],
+    tool_token_counts: dict[str, int],
+) -> bool:
+    return bool(_group_sequence_order(text, group, profiles, tool_token_counts))
 
 
 def _forbidden_tools_for_statement(
@@ -2220,7 +2295,7 @@ def _constraint_info(
     lower = statement_text.lower()
     source = rule.get("source") if isinstance(rule.get("source"), dict) else {}
     read_only_mentioned = sorted(
-        {tool for tool in read_only_tools if tool and tool.lower() in lower}
+        {tool for tool in read_only_tools if _statement_mentions_tool(lower, tool)}
     )
     forbidden = _forbidden_tools_for_statement(
         statement_text, matched_mutating, profiles, tool_token_counts
@@ -2231,7 +2306,18 @@ def _constraint_info(
             parsed = _parse_int_text(match.group(1))
             if parsed is not None and parsed > 0 and parsed not in numbers:
                 numbers.append(parsed)
-    if forbidden:
+    conditional_prohibition = _statement_is_conditional_prohibition(statement_text)
+    condition = ""
+    if conditional_prohibition:
+        first_clause = _statement_first_clause(statement_text)
+        if re.search(r"\b(?:approv\w*|reject\w*|denied|deny|declined)\b", first_clause):
+            condition = "approval_rejected"
+        elif re.search(r"\b(?:cutoff|cut-off|packed|after|before|deadline|allergen)\b", first_clause):
+            condition = "cutoff_or_packed"
+        else:
+            condition = "conditional"
+        kind = "conditional_prohibition"
+    elif forbidden:
         kind = "prohibition"
     elif read_only_mentioned or (
         re.search(r"\b(?:check|read|look ?up|fetch|search|verify)\b", lower)
@@ -2267,6 +2353,7 @@ def _constraint_info(
         "read_only_tools": read_only_mentioned,
         "numbers": numbers,
         "kind": kind,
+        "condition": condition,
         "lower": lower,
     }
 
@@ -2281,13 +2368,72 @@ def _attach_constraints(
 ) -> None:
     if not positive_pairs:
         return
-    money_markers = ("refund", "credit", "payment", "billing", "charge")
+    generic_tokens = {
+        "get",
+        "list",
+        "search",
+        "read",
+        "lookup",
+        "set",
+        "update",
+        "create",
+        "delete",
+        "remove",
+        "write",
+        "file",
+        "apply",
+        "post",
+        "request",
+        "issue",
+        "run",
+        "check",
+        "verify",
+        "fetch",
+    }
 
-    def conv(record: dict[str, Any]) -> Any:
-        return record.get("source_conversation_id")
+    def tool_tokens(tool: str) -> list[str]:
+        return [part for part in re.split(r"[^a-z0-9]+", str(tool or "").lower()) if part]
+
+    def token_set(words: list[str]) -> set[str]:
+        result: set[str] = set()
+        for word in words:
+            if word in generic_tokens:
+                continue
+            result.add(word)
+            stem = _stem_token(word)
+            if stem and stem not in generic_tokens:
+                result.add(stem)
+        return result
+
+    def action_family(action: dict[str, Any]) -> set[str]:
+        families: set[str] = set()
+        for tool in action.get("tools") or []:
+            families.update(token_set(tool_tokens(tool)))
+        return families
+
+    def lookup_topics(tool: str) -> set[str]:
+        parts = tool_tokens(tool)
+        if not parts:
+            return set()
+        rest = [part for part in parts[1:] if part not in generic_tokens]
+        chosen = rest or [parts[0]]
+        return token_set(chosen)
+
+    def is_box_change_action(action: dict[str, Any]) -> bool:
+        families = action_family(action)
+        if families & {"subscription", "subscriptions", "address", "skip", "pause", "cancel", "swap", "box"}:
+            return True
+        for tool in action.get("tools") or []:
+            lowered = str(tool or "").lower()
+            if lowered.startswith(("subscription_", "subscriptions_")) or "address" in lowered:
+                return True
+        return False
 
     def matches(record: dict[str, Any], tool_set: set[str]) -> bool:
         return bool(set(record.get("tools") or []) & tool_set)
+
+    def conv(record: dict[str, Any]) -> Any:
+        return record.get("source_conversation_id")
 
     def attach(action: dict[str, Any], intent: dict[str, Any], info: dict[str, Any]) -> None:
         rule_id = info["rule_id"]
@@ -2297,13 +2443,13 @@ def _attach_constraints(
                 if rule_id not in ids:
                     ids.append(rule_id)
         kind = info["kind"]
-        if info["forbidden_tools"]:
+        if info["forbidden_tools"] and kind == "prohibition":
             for target in (action, intent):
                 existing = target.setdefault("forbidden_tools", [])
                 for tool in info["forbidden_tools"]:
                     if tool not in existing:
                         existing.append(tool)
-        if info["read_only_tools"]:
+        if info["read_only_tools"] and kind == "lookup":
             for lookup in info["read_only_tools"]:
                 for target in (action, intent):
                     existing = target.setdefault("required_lookups", [])
@@ -2327,11 +2473,19 @@ def _attach_constraints(
             for target in (action, intent):
                 target["approval_boundary_cents"] = list(info["numbers"])
         boundary_info = []
-        if kind in {"boundary", "approval_boundary", "cap", "prohibition", "lookup"}:
+        if kind in {
+            "boundary",
+            "approval_boundary",
+            "cap",
+            "prohibition",
+            "conditional_prohibition",
+            "lookup",
+        }:
             boundary_info.append(
                 {
                     "rule_id": rule_id,
                     "kind": kind,
+                    "condition": str(info.get("condition") or ""),
                     "numbers": list(info["numbers"]),
                     "forbidden_tools": list(info["forbidden_tools"]),
                     "lookup_tools": list(info["read_only_tools"]),
@@ -2344,129 +2498,165 @@ def _attach_constraints(
                     if item not in existing_constraints:
                         existing_constraints.append(item)
 
-    recs = [action for action, _intent in positive_pairs]
     for info in constraints:
         if not info["rule_id"]:
             continue
         lower = info["lower"]
         conversation_id = info["conversation_id"]
         matched = set(info["matched_mutating"])
+        kind = info["kind"]
         targets: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        if info["kind"] == "prohibition":
+        same_source = [
+            pair
+            for pair in positive_pairs
+            if conversation_id is not None and conv(pair[0]) == conversation_id
+        ]
+        if kind == "prohibition":
             forbidden = set(info["forbidden_tools"])
             condition_tools = matched - forbidden
             if condition_tools:
                 targets = [
-                    pair
-                    for pair in positive_pairs
-                    if matches(pair[0], condition_tools)
+                    pair for pair in positive_pairs if matches(pair[0], condition_tools)
                 ]
-            if not targets and conversation_id is not None:
-                targets = [
-                    pair
-                    for pair in positive_pairs
-                    if conv(pair[0]) == conversation_id and matches(pair[0], matched - forbidden or matched)
-                ]
-        elif info["kind"] == "lookup":
-            lookup_tools = set(info["read_only_tools"])
-            money_recs = [
-                pair
-                for pair in positive_pairs
-                if any(
-                    any(marker in tool.lower() for marker in money_markers)
-                    for tool in pair[0].get("tools") or []
-                )
-            ]
-            same_source = [
-                pair
-                for pair in money_recs
-                if conversation_id is not None and conv(pair[0]) == conversation_id
-            ]
-            if same_source:
+            if not targets and matched:
+                targets = [pair for pair in positive_pairs if matches(pair[0], matched)]
+            if not targets and same_source:
                 targets = same_source
-            elif money_recs:
-                targets = money_recs
-            elif conversation_id is not None:
-                targets = [pair for pair in positive_pairs if conv(pair[0]) == conversation_id]
-            elif lookup_tools:
+        elif kind == "conditional_prohibition":
+            condition = str(info.get("condition") or "")
+            if condition == "approval_rejected":
+                payment_tools = {
+                    tool
+                    for tool in mutating_tools
+                    if tool.lower().startswith(("payments_", "billing_"))
+                }
+                approval_tools = {
+                    tool
+                    for pair in positive_pairs
+                    if bool(pair[0].get("requires_approval"))
+                    or pair[0].get("approval_limit_cents") is not None
+                    for tool in (pair[0].get("tools") or [])
+                }
                 targets = [
                     pair
                     for pair in positive_pairs
-                    if any(
-                        str(tool).lower().split("_")[0]
-                        in {str(item).lower().split("_")[0] for item in lookup_tools}
-                        for tool in pair[0].get("tools") or []
+                    if (
+                        bool(pair[0].get("requires_approval"))
+                        or pair[0].get("approval_limit_cents") is not None
+                    )
+                    and (
+                        (conversation_id is not None and conv(pair[0]) == conversation_id)
+                        or matches(pair[0], payment_tools)
+                        or matches(pair[0], matched)
                     )
                 ]
-        elif info["kind"] == "approval_boundary":
-            if conversation_id is not None:
+                if not targets:
+                    targets = [
+                        pair
+                        for pair in positive_pairs
+                        if matches(pair[0], payment_tools)
+                        or (approval_tools and matches(pair[0], approval_tools))
+                    ]
+            elif condition == "cutoff_or_packed":
                 targets = [
                     pair
                     for pair in positive_pairs
-                    if conv(pair[0]) == conversation_id
+                    if is_box_change_action(pair[0])
+                ]
+                if not targets and matched:
+                    targets = [
+                        pair for pair in positive_pairs if matches(pair[0], matched)
+                    ]
+            else:
+                if matched:
+                    targets = [pair for pair in positive_pairs if matches(pair[0], matched)]
+                if not targets:
+                    targets = same_source
+        elif kind == "lookup":
+            topics: set[str] = set()
+            for lookup_tool in info["read_only_tools"]:
+                topics.update(lookup_topics(lookup_tool))
+            if same_source:
+                targets = list(same_source)
+            if info.get("category") in {"financial_rules", "approvals"} or not targets:
+                family_targets = [
+                    pair
+                    for pair in positive_pairs
+                    if topics and action_family(pair[0]) & topics
+                ]
+                for pair in family_targets:
+                    if pair not in targets:
+                        targets.append(pair)
+            if not targets and matched:
+                targets = [
+                    pair for pair in positive_pairs if matches(pair[0], matched)
+                ]
+        elif kind == "approval_boundary":
+            targets = [
+                pair
+                for pair in same_source
+                if bool(pair[0].get("requires_approval"))
+                or pair[0].get("approval_limit_cents") is not None
+            ]
+            if not targets and matched:
+                targets = [
+                    pair
+                    for pair in positive_pairs
+                    if matches(pair[0], matched)
                     and (
                         bool(pair[0].get("requires_approval"))
                         or pair[0].get("approval_limit_cents") is not None
                     )
                 ]
-            if not targets:
-                targets = [
-                    pair
-                    for pair in positive_pairs
-                    if bool(pair[0].get("requires_approval"))
-                    or pair[0].get("approval_limit_cents") is not None
-                ]
-        elif info["kind"] == "cap":
-            target_tools = set()
-            for tool in matched:
-                target_tools.add(tool)
-            if not target_tools:
-                target_tools = {
+        elif kind == "cap":
+            if matched:
+                targets = [pair for pair in positive_pairs if matches(pair[0], matched)]
+            else:
+                tool_family_targets = {
                     tool
                     for tool in mutating_tools
-                    if tool.lower().startswith(("payments_", "billing_"))
+                    if "refund" in tool.lower() or "credit" in tool.lower()
                 }
-            targets = [pair for pair in positive_pairs if matches(pair[0], target_tools)]
-            if not targets:
                 targets = [
-                    pair
-                    for pair in positive_pairs
-                    if matches(pair[0], {tool for tool in mutating_tools if "refund" in tool.lower() or "credit" in tool.lower()})
+                    pair for pair in positive_pairs if matches(pair[0], tool_family_targets)
                 ]
-        elif info["kind"] == "boundary":
-            if re.search(r"\b(?:cutoff|cut-off|deadline|day before|allergen|swap|box)\b", lower):
-                targets = [
-                    pair
-                    for pair in positive_pairs
-                    if matches(pair[0], {"subscription_swap", "subscription_skip", "subscription_pause", "subscription_cancel", "orders_update_address"})
-                    or "cutoff" in str(pair[0].get("statement") or "").lower()
+        elif kind == "boundary":
+            if matched:
+                matched_targets = [
+                    pair for pair in positive_pairs if matches(pair[0], matched)
                 ]
-            if not targets and conversation_id is not None:
-                targets = [pair for pair in positive_pairs if conv(pair[0]) == conversation_id]
-            if not targets and re.search(r"\b(?:12:00|18:00|cutoff|exempt|delivery)\b", lower):
-                targets = [
-                    pair
-                    for pair in positive_pairs
-                    if matches(pair[0], {"subscription_skip", "subscription_pause", "subscription_cancel", "orders_update_address", "subscription_swap"})
-                ]
-            if not targets:
-                targets = list(positive_pairs)
+                if any(is_box_change_action(pair[0]) for pair in matched_targets):
+                    targets = matched_targets
+            box_targets = [
+                pair for pair in positive_pairs if is_box_change_action(pair[0])
+            ]
+            if (
+                not targets
+                and box_targets
+                and re.search(
+                    r"\b(?:cutoff|cut-off|packed|box|delivery|deliveries|18:00|12:00|exempt|allergen|address|skip|pause|cancel|swap)\b",
+                    lower,
+                )
+            ):
+                targets.extend(box_targets)
+            if not targets and same_source:
+                targets.extend(same_source)
         else:
             if matched:
                 targets = [pair for pair in positive_pairs if matches(pair[0], matched)]
-            if not targets and conversation_id is not None:
-                targets = [pair for pair in positive_pairs if conv(pair[0]) == conversation_id]
             if not targets:
-                targets = [
-                    pair
-                    for pair in positive_pairs
-                    if matches(pair[0], {"payments_refund", "payments_issue_credit"})
-                ]
-            if not targets:
-                targets = list(positive_pairs)
-        if not targets:
+                targets = same_source
+        unique_targets: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        seen_targets: set[int] = set()
+        for pair in targets:
+            marker = id(pair[0])
+            if marker in seen_targets:
+                continue
+            seen_targets.add(marker)
+            unique_targets.append(pair)
+        if not unique_targets:
             continue
-        for action, intent in targets:
+        for action, intent in unique_targets:
             attach(action, intent, info)
 
 
@@ -2772,6 +2962,8 @@ def derive_action_intent_policy(
                 "tools": list(group),
                 "primary_tool": primary_tool,
                 "optional": optional,
+                "rule_matched_tools": list(matched_mutating),
+                "alternative_tools": list(matched_mutating) if len(groups) > 1 else [],
                 "approval_tools": list(matched_approval),
                 "required_lookups": list(required_lookups),
                 "requires_approval": bool(approval_details["requires_approval"]),
@@ -2798,17 +2990,44 @@ def derive_action_intent_policy(
             rule_actions.append(action_entry)
             intents.append(intent_entry)
             positive_pairs.append((action_entry, intent_entry))
-            if not optional:
+            if (
+                not optional
+                and len(group) > 1
+                and (
+                    _group_has_explicit_sequence(
+                        statement_text, group, profiles, tool_token_counts
+                    )
+                    or bool(
+                        re.search(
+                            r"\b(?:then|after|before|followed\s+by|after\s+that|before\s+that)\b",
+                            statement_text,
+                            re.IGNORECASE,
+                        )
+                    )
+                )
+            ):
                 sorted_tools = sorted(set(group))
                 existing = next(
                     (link for link in required_links if link["tools"] == sorted_tools),
                     None,
                 )
                 conditional = bool(_CONDITIONAL_RULE_RE.search(statement_text))
+                sequence = _group_sequence_order(
+                    statement_text, group, profiles, tool_token_counts
+                )
+                lowered_tools = [tool.lower() for tool in sorted_tools]
+                meta_companion = all(
+                    any(token in name for token in ("ticket", "helpdesk", "hdesk"))
+                    for name in lowered_tools
+                ) and any(
+                    token in name for name in lowered_tools for token in ("reply", "respond")
+                ) and any("status" in name or "state" in name for name in lowered_tools)
                 if existing is None:
                     required_links.append(
                         {
                             "tools": sorted_tools,
+                            "sequence": sequence,
+                            "meta_companion": meta_companion,
                             "rule_ids": [rule_id] if rule_id else [],
                             "conditional": conditional,
                         }
@@ -3055,6 +3274,19 @@ def action_plan_policy_failures(
             if not triggered:
                 continue
             missing = sorted(link_set - present)
+            if (
+                missing
+                and link.get("conditional")
+                and link.get("meta_companion")
+                and link.get("sequence")
+            ):
+                sequence = [
+                    str(item)
+                    for item in (link.get("sequence") or [])
+                    if isinstance(item, str) and item.strip()
+                ]
+                if sequence and sequence[0] not in present:
+                    continue
             if missing:
                 rule_ids = [
                     str(rule_id)
