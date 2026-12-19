@@ -676,10 +676,20 @@ class PlaceholderBuilder:
         max_tokens: int | None = None,
         attempt_id: str | None = None,
         request_id: str | None = None,
+        strict_gateway: bool = False,
     ) -> Any:
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
             max_tokens = resolve_build_max_output_tokens(environ=os.environ)
         complete = getattr(gateway, "complete")
+        if strict_gateway:
+            return complete(
+                messages,
+                max_tokens=max_tokens,
+                temperature=0.0,
+                attempt_id=attempt_id,
+                request_id=request_id,
+                stage="build",
+            )
         try:
             return complete(
                 messages,
@@ -939,7 +949,13 @@ class PlaceholderBuilder:
                 requested_max_tokens=parsed.get("requested_max_tokens"),
             )
 
-        async def call_with_fallback(messages_to_send: list[dict[str, str]]) -> dict[str, Any]:
+        async def save_component_attempt(parsed, outcome_value, error_value):
+            await store_attempt(parsed, outcome_value, error_value)
+            return attempts[-1]
+
+        async def call_with_fallback(
+            messages_to_send: list[dict[str, str]], store=None, component=None,
+        ) -> dict[str, Any]:
             nonlocal attempt_counter, effective_limit
             limits = [effective_limit]
             if effective_limit > FALLBACK_BUILD_MAX_OUTPUT_TOKENS:
@@ -947,7 +963,9 @@ class PlaceholderBuilder:
             last_error = ""
             for limit in limits:
                 attempt_counter += 1
-                attempt_id = f"{request_id}:attempt-{attempt_counter}"
+                attempt_id = (
+                    await store.reserve(component) if store else f"{request_id}:attempt-{attempt_counter}"
+                )
                 attempt_started = time.perf_counter()
                 try:
                     result = await asyncio.to_thread(
@@ -957,6 +975,7 @@ class PlaceholderBuilder:
                         max_tokens=limit,
                         attempt_id=attempt_id,
                         request_id=request_id,
+                        strict_gateway=store is not None,
                     )
                 except Exception as exc:
                     elapsed_ms = max(0, int((time.perf_counter() - attempt_started) * 1000))
@@ -976,6 +995,9 @@ class PlaceholderBuilder:
                         "latency_ms": elapsed_ms,
                     }
                     await store_attempt(failed, "failed", safe_error)
+                    if store:
+                        attempts[-1]["component"] = component
+                        await store.complete(attempts[-1])
                     logger.error(
                         "build_codegen_model_failed",
                         extra={
@@ -1003,6 +1025,38 @@ class PlaceholderBuilder:
                 )
             raise BuilderError(f"code generation model call failed: {last_error}") from None
 
+        async def validate_candidate_source(candidate_source: str) -> None:
+            validate_decision_source(
+                candidate_source,
+                product_id=product_id,
+                version=version,
+                rule_ids=rule_ids,
+                mold=mold_content,
+                contract=contract,
+            )
+            if not clinic_domain:
+                from harness.verification.release_gate import _is_halden_fast_path_mold
+
+                if not _is_halden_fast_path_mold(mold_content):
+                    from harness.verification.behavior import evaluate_decision_source_behavior
+
+                    behavior = await asyncio.to_thread(
+                        evaluate_decision_source_behavior,
+                        candidate_source,
+                        mold=mold_content,
+                        product_id=product_id,
+                        version=version,
+                        order=order,
+                    )
+                    if not behavior.get("passed"):
+                        behavior_errors = [
+                            str(item)
+                            for item in (behavior.get("errors") or [])
+                            if str(item).strip()
+                        ]
+                        summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
+                        raise ValueError("behavioral gate failed: " + summary)
+
         async def classify_candidate(parsed: dict[str, Any]) -> tuple[str | None, str, str]:
             if is_model_output_truncated(
                 finish_reason=parsed.get("finish_reason"),
@@ -1020,36 +1074,7 @@ class PlaceholderBuilder:
                 return None, "truncated", detail
             try:
                 candidate_source = extract_decision_source(parsed["text"])
-                validate_decision_source(
-                    candidate_source,
-                    product_id=product_id,
-                    version=version,
-                    rule_ids=rule_ids,
-                    mold=mold_content,
-                    contract=contract,
-                )
-                if not clinic_domain:
-                    from harness.verification.release_gate import _is_halden_fast_path_mold
-
-                    if not _is_halden_fast_path_mold(mold_content):
-                        from harness.verification.behavior import evaluate_decision_source_behavior
-
-                        behavior = await asyncio.to_thread(
-                            evaluate_decision_source_behavior,
-                            candidate_source,
-                            mold=mold_content,
-                            product_id=product_id,
-                            version=version,
-                            order=order,
-                        )
-                        if not behavior.get("passed"):
-                            behavior_errors = [
-                                str(item)
-                                for item in (behavior.get("errors") or [])
-                                if str(item).strip()
-                            ]
-                            summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
-                            raise ValueError("behavioral gate failed: " + summary)
+                await validate_candidate_source(candidate_source)
             except Exception as exc:
                 return None, "invalid_output", redact_text(str(exc))[:4000]
             return candidate_source, "succeeded", ""
@@ -1076,9 +1101,24 @@ class PlaceholderBuilder:
                     status = non_default[0] if non_default else "explicit"
             return input_total, output_total, cost_total, status
 
-        parsed = await call_with_fallback(messages)
-        source, first_outcome, first_error = await classify_candidate(parsed)
-        await store_attempt(parsed, first_outcome, first_error or None)
+        implementation = {}
+        if os.environ.get("SIMHOURS_SQLITE_IMPLEMENTATION") == "1" and not clinic_domain:
+            from harness.implementation.engine import build_modular
+
+            try:
+                source, implementation = await build_modular(
+                    self.db, order, product_id, version, mold_content, contract,
+                    call_with_fallback, save_component_attempt, attempts,
+                )
+                await validate_candidate_source(source)
+            except Exception as exc:
+                raise BuilderError("SQLite implementation failed: " + redact_text(str(exc))[:300]) from None
+            first_outcome = "succeeded"
+            repair_attempts = sum(a["outcome"] in {"truncated", "invalid_output"} for a in attempts)
+        else:
+            parsed = await call_with_fallback(messages)
+            source, first_outcome, first_error = await classify_candidate(parsed)
+            await store_attempt(parsed, first_outcome, first_error or None)
         if first_outcome == "succeeded" and source is not None:
             outcome = "succeeded"
             codegen_source = "model"
@@ -1167,6 +1207,7 @@ class PlaceholderBuilder:
             "rules_count": len(rule_ids),
             "decision_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
         }
+        metadata.update(implementation)
         if repair_attempts:
             metadata["repair_attempts"] = repair_attempts
         if error_text:
