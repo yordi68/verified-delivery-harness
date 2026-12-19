@@ -2551,9 +2551,15 @@ def _generate_multi_intent_probes(
                 if "spoiled" in statement.lower():
                     ticket_text = "My meal arrived spoiled. I have attached a photo of the spoiled item."
                 else:
-                    ticket_text = "I would like store credit for my order."
+                    ticket_text = "My order was damaged and I would like a refund or store credit."
             elif "refund" in tool_lower:
-                ticket_text = "My order is missing items and I would like a refund."
+                lowered_statement = statement.lower()
+                if "missing" in lowered_statement:
+                    ticket_text = "My order is missing items and I would like a refund."
+                elif "spoiled" in lowered_statement:
+                    ticket_text = "My item arrived spoiled and I would like a refund."
+                else:
+                    ticket_text = "I would like a refund for my order."
             else:
                 ticket_text = scenario_statement
             days_ahead = days_threshold if days_threshold is not None else None
