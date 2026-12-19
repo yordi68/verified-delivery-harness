@@ -1651,7 +1651,7 @@ def _matches_approval_limit_rule(rule: dict[str, Any]) -> bool:
             re.I,
         )
     )
-    limit_wording = bool(re.search(r"\b(?:limit|threshold|ceiling|cutoff)\b", text))
+    limit_wording = bool(re.search(r"\b(?:limit|threshold|ceiling)\b", text))
     limit_with_context = limit_wording and (
         has_threshold_value
         or "approval" in text
@@ -1748,7 +1748,7 @@ def _extract_approval_limit_cents(text: str) -> int | None:
         clause
         for clause in clauses
         if re.search(r"\b(approval|limit|threshold)\b", clause, re.I)
-        and re.search(r"\$\s*\d|\b\d[\d,]*(?:\.\d+)?\s*(?:dollars?|cents?)\b", clause, re.I)
+        and re.search(r"\$\s*\d|\b\d[\d,]*(?:\.\d+)?\s*(?:dollars?|cents?|pence|pennies)\b", clause, re.I)
     ]
     # Prefer clauses that look like a change statement.
     change_re = re.compile(
@@ -1761,6 +1761,14 @@ def _extract_approval_limit_cents(text: str) -> int | None:
         candidates,
         key=lambda clause: (0 if change_re.search(clause) else 1, text.find(clause)),
     )
+    def _parse_amount(raw: str, context: str) -> int | None:
+        if "$" not in context and re.search(r"\b(?:pence|pennies|cents?)\b", context, re.I):
+            try:
+                return int(Decimal(str(raw).replace(",", "")).to_integral_value(rounding=ROUND_HALF_UP))
+            except (InvalidOperation, ValueError):
+                return None
+        return _dollars_to_cents(raw)
+
     for clause in ordered:
         from_to = list(
             re.finditer(
@@ -1771,7 +1779,7 @@ def _extract_approval_limit_cents(text: str) -> int | None:
             )
         )
         if from_to:
-            cents = _dollars_to_cents(from_to[-1].group(1))
+            cents = _parse_amount(from_to[-1].group(1), clause)
             if cents is not None:
                 return cents
         # Explicit post-change phrases: "drops to $150", "rises to $500", "to $150"
@@ -1787,7 +1795,7 @@ def _extract_approval_limit_cents(text: str) -> int | None:
             if matches:
                 for match in reversed(matches):
                     raw = match.group(1)
-                    cents = _dollars_to_cents(raw)
+                    cents = _parse_amount(raw, clause)
                     if cents is not None:
                         return cents
     # Last resort: a sentence with approval/limit/threshold and a dollar amount.
@@ -1796,7 +1804,7 @@ def _extract_approval_limit_cents(text: str) -> int | None:
             continue
         dollar = re.search(r"\$\s*(\d[\d,]*(?:\.\d+)?)", sentence)
         if dollar:
-            cents = _dollars_to_cents(dollar.group(1))
+            cents = _parse_amount(dollar.group(1), sentence)
             if cents is not None:
                 return cents
         if re.search(r"\b(limit|threshold)\b", sentence, re.I):
@@ -1807,7 +1815,7 @@ def _extract_approval_limit_cents(text: str) -> int | None:
                 re.I,
             )
             if verb:
-                cents = _dollars_to_cents(verb.group(1))
+                cents = _parse_amount(verb.group(1), sentence)
                 if cents is not None:
                     return cents
     return None
@@ -3237,7 +3245,15 @@ def build_change_mold(
     new_limit_cents = _extract_approval_limit_cents(change_text)
     if new_limit_cents is not None:
         parsed_feature_count += 1
-        new_label = f"${_format_dollars(new_limit_cents)}"
+        pence_unit = bool(
+            "$" not in change_text
+            and re.search(r"\b(?:pence|pennies|cents?)\b", change_text, re.I)
+        )
+        new_label = (
+            f"{new_limit_cents} pence"
+            if pence_unit
+            else f"${_format_dollars(new_limit_cents)}"
+        )
         approval_matches = [
             rule
             for rule in rules
@@ -3246,6 +3262,8 @@ def build_change_mold(
         if approval_matches:
             for rule in approval_matches:
                 old_limit = _rule_limit_cents(rule)
+                if old_limit is None:
+                    old_limit = _extract_approval_limit_cents(str(rule.get("statement") or ""))
                 structured_facts = _strip_fact_metadata(
                     copy.deepcopy(rule.get("structured_facts"))
                     if isinstance(rule.get("structured_facts"), dict)
@@ -3268,16 +3286,77 @@ def build_change_mold(
                 else:
                     structured_facts["amounts_cents"] = [new_limit_cents]
                 structured_facts["approval_limit_cents"] = new_limit_cents
+                counts = structured_facts.get("counts")
+                if isinstance(counts, list) and old_limit is not None:
+                    updated_counts: list[Any] = []
+                    for value in counts:
+                        int_value = _int_cents(value)
+                        if int_value == old_limit:
+                            updated_counts.append(new_limit_cents)
+                        elif int_value == old_limit + 1:
+                            updated_counts.append(new_limit_cents + 1)
+                        else:
+                            updated_counts.append(value)
+                    structured_facts["counts"] = updated_counts
                 if old_limit is not None:
                     structured_facts["previous_approval_limit_cents"] = old_limit
-                old_label = f"${_format_dollars(old_limit)}" if old_limit is not None else "the previous value"
+                if old_limit is None:
+                    old_label = "the previous value"
+                elif pence_unit:
+                    old_label = f"{old_limit} pence"
+                else:
+                    old_label = f"${_format_dollars(old_limit)}"
                 _append_change_note(
                     structured_facts,
                     f"Change order {order_id}: approval limit changed from {old_label} to {new_label}.",
                 )
                 old_statement = str(rule.get("statement") or "")
+                updated_statement = old_statement
+                if old_limit is not None:
+                    if pence_unit:
+                        updated_statement = re.sub(
+                            rf"\b{int(old_limit)}\s+(?:pence|pennies|cents?)\b",
+                            f"{int(new_limit_cents)} pence",
+                            updated_statement,
+                            flags=re.I,
+                        )
+                        updated_statement = re.sub(
+                            rf"\b{int(old_limit) + 1}\s+(?:pence|pennies|cents?)\b",
+                            f"{int(new_limit_cents) + 1} pence",
+                            updated_statement,
+                            flags=re.I,
+                        )
+                    else:
+                        old_dollars = _format_dollars(old_limit)
+                        new_dollars = _format_dollars(new_limit_cents)
+                        updated_statement = re.sub(
+                            rf"\${re.escape(str(old_dollars))}(?![0-9]|\.[0-9])",
+                            f"${new_dollars}",
+                            updated_statement,
+                        )
+                        updated_statement = re.sub(
+                            rf"\${re.escape(str(_format_dollars(old_limit + 1)))}(?![0-9]|\.[0-9])",
+                            f"${_format_dollars(new_limit_cents + 1)}",
+                            updated_statement,
+                        )
+                if pence_unit:
+                    updated_statement = re.sub(
+                        r"\b(\d[\d,]*)\s*(?:pence|pennies)\b",
+                        lambda match: (
+                            f"{int(new_limit_cents) + 1} pence"
+                            if old_limit is not None
+                            and int(str(match.group(1)).replace(",", "")) == int(old_limit) + 1
+                            else (
+                                f"{int(new_limit_cents)} pence"
+                                if old_limit is not None
+                                and int(str(match.group(1)).replace(",", "")) == int(old_limit)
+                                else match.group(0)
+                            )
+                        ),
+                        updated_statement,
+                    )
                 new_statement = (
-                    f"{old_statement} [Changed by order {order_id}: approval limit is now {new_label}; "
+                    f"{updated_statement} [Changed by order {order_id}: approval limit is now {new_label}; "
                     "see also default assumptions for boundary if unconfirmed.]"
                 )
                 new_condition = {"field": "amount_cents", "operator": ">", "value": new_limit_cents}
