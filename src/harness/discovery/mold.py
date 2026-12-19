@@ -846,6 +846,8 @@ def _approval_workflow_entry(rule: dict[str, Any]) -> dict[str, Any] | None:
     text = f"{rule.get('name', '')} {rule.get('statement', '')}".lower()
     if str(rule.get("category", "")).lower() != "approvals" and "approval" not in text:
         return None
+    if _rule_disclaims_approval(str(rule.get("statement") or "")):
+        return None
     source = copy.deepcopy(rule.get("source")) if isinstance(rule.get("source"), dict) else {"type": "default"}
     reason = str(rule.get("reason") or f"Approval workflow from rule {rule.get('id')}")
     is_default = bool(rule.get("is_default", False))
