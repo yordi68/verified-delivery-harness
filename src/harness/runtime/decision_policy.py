@@ -2104,8 +2104,22 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             except ValueError:
                 continue
             if amount > 0:
-                limit = int(round(amount * 100)) if ("$" in match.group(0) or "." in match.group(1)) else int(round(amount))
+                limit = int(round(amount * 100)) if any(symbol in match.group(0) for symbol in ("$", "€", "£")) or "." in match.group(1) else int(round(amount))
                 break
+    if limit is None and (
+        _rule_looks_approval(rule) or re.search(r"\bapprov", rule_text, re.IGNORECASE)
+    ):
+        currency_match = re.search(
+            r"(?:€|£|\$)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
+            rule_text,
+        )
+        if currency_match is not None:
+            try:
+                amount = float(currency_match.group(1).replace(",", ""))
+            except ValueError:
+                amount = 0.0
+            if amount > 0:
+                limit = int(round(amount * 100))
     days: int | None = None
     for key in ("approval_days", "window_days", "days"):
         value = structured.get(key)
@@ -3237,7 +3251,12 @@ def derive_action_intent_policy(
                 if approval_details["requires_approval"]:
                     if approval_details["limit_cents"] is not None or approval_details["days"] is not None:
                         threshold_approval_tools.add(tool)
-                    else:
+                    elif not re.search(
+                        r"\b(?:office\s+customers?|customer\s+ids?\s+starting|"
+                        r"on\s+an?\s+office\s+order|for\s+office\s+orders?)\b",
+                        statement_text,
+                        re.IGNORECASE,
+                    ):
                         direct_approval_tools.add(tool)
                     if rule_id:
                         approval_rules.append(

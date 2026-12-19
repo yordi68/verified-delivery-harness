@@ -99,7 +99,7 @@ _APPROVAL_POSITIVE_RE = re.compile(
     r"approval\s+is\s+(?:required|needed)|requires?\s+approval|need\s+approval)\b",
     re.IGNORECASE,
 )
-_DOLLAR_RE = re.compile(r"\$\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)")
+_DOLLAR_RE = re.compile(r"[€$£]\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)")
 _DAYS_MORE_RE = re.compile(
     r"\b(?:more\s+than|over|greater\s+than|above|beyond|at\s+least|exceeding|after)\s+"
     r"(\d+)\s*(?:days?|hours?)\b",
@@ -147,7 +147,14 @@ def _as_int(value: Any) -> int | None:
 
 
 def _to_cents(raw: str) -> int | None:
-    cleaned = str(raw or "").replace("$", "").replace(",", "").strip()
+    cleaned = (
+        str(raw or "")
+        .replace("$", "")
+        .replace("€", "")
+        .replace("£", "")
+        .replace(",", "")
+        .strip()
+    )
     if not cleaned:
         return None
     try:
@@ -278,7 +285,11 @@ def _approval_amount(text: str, sf: dict[str, Any], rule: dict[str, Any]) -> int
         value = _as_int(amounts)
         if value is not None and value > 0:
             return value
-    if re.search(r"\b(?:above|over|more\s+than|greater\s+than|exceeds?)\b", text, re.I):
+    if re.search(
+        r"\b(?:above|over|more\s+than|greater\s+than|exceeds?|or\s+more|or\s+higher|at\s+least)\b",
+        text,
+        re.I,
+    ):
         values = _dollar_amounts(text)
         if values:
             return values[0]
