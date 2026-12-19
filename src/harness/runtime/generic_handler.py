@@ -33,6 +33,7 @@ from harness.runtime.decision_policy import (
     evaluate_decision,
     extract_mold_policy,
     is_approval_request_tool,
+    is_identifier_key,
     is_read_only_tool,
     load_decision_module,
     release_bound_version,
@@ -3178,8 +3179,20 @@ class GenericRuntime:
                 action for action in actions if is_approval_request_tool(action["tool"])
             ]
             if not approval_actions:
-                approval_tool = "teamchat_request_approval"
-                approval_schema_tool = self._tool_schema_lookup(tools_list, approval_tool)
+                approval_tool = ""
+                approval_schema_tool = None
+                for tool_entry in tools_list:
+                    if not isinstance(tool_entry, dict):
+                        continue
+                    candidate_name = str(tool_entry.get("name") or "").strip()
+                    if (
+                        candidate_name
+                        and not is_read_only_tool(candidate_name)
+                        and is_approval_request_tool(candidate_name)
+                    ):
+                        approval_tool = candidate_name
+                        approval_schema_tool = tool_entry
+                        break
                 if approval_schema_tool is not None:
                     mold_facts = extract_mold_policy(mold_content)
                     approval_channel = str(mold_facts.get("approval_channel") or "").strip()
@@ -3237,17 +3250,70 @@ class GenericRuntime:
                     )
                     trusted_map = policy.get("trusted_ids") or {}
                     subject_value = ""
-                    for key_name in (
-                        "order_id",
-                        "subscription_id",
-                        "ticket_id",
-                        "customer_id",
-                        "request_id",
-                    ):
-                        values = trusted_map.get(key_name) if isinstance(trusted_map, dict) else None
-                        if values:
-                            subject_value = sorted(str(item) for item in values if str(item).strip())[0]
+
+                    def _trusted_values(key_name: str) -> list[str]:
+                        values = (
+                            trusted_map.get(key_name)
+                            if isinstance(trusted_map, dict)
+                            else None
+                        )
+                        if not values:
+                            return []
+                        return sorted(
+                            {
+                                str(item).strip()
+                                for item in values
+                                if str(item).strip()
+                            }
+                        )
+
+                    for action in preview_actions:
+                        action_args = (
+                            action.get("arguments")
+                            if isinstance(action.get("arguments"), dict)
+                            else {}
+                        )
+                        for arg_key, arg_value in action_args.items():
+                            arg_key_text = str(arg_key)
+                            if not is_identifier_key(arg_key_text):
+                                continue
+                            if isinstance(arg_value, bool) or arg_value is None or isinstance(
+                                arg_value, (dict, list)
+                            ):
+                                continue
+                            text = str(arg_value).strip()
+                            if text and "{{" not in text:
+                                subject_value = text
+                                break
+                        if subject_value:
                             break
+                    if not subject_value:
+                        for prop_name in props:
+                            prop_lower = str(prop_name).lower()
+                            if not is_identifier_key(prop_lower):
+                                continue
+                            values = _trusted_values(str(prop_name))
+                            if values:
+                                subject_value = values[0]
+                                break
+                    if not subject_value and isinstance(trusted_map, dict):
+                        for key_name in trusted_map:
+                            if str(key_name).lower() in {
+                                "request_id",
+                                "delivery_id",
+                                "event_id",
+                                "approval_id",
+                            }:
+                                continue
+                            if not is_identifier_key(str(key_name)):
+                                continue
+                            values = _trusted_values(str(key_name))
+                            if values:
+                                subject_value = values[0]
+                                break
+                    if not subject_value:
+                        values = _trusted_values("request_id")
+                        subject_value = values[0] if values else ""
                     if not subject_value:
                         subject_value = str(
                             (delivery.get("payload") or {}).get("request_id")
@@ -3262,14 +3328,7 @@ class GenericRuntime:
                             prop_schema = props.get(prop_name) if isinstance(props.get(prop_name), dict) else {}
                             if lowered == "channel":
                                 generated_args[key] = approval_channel
-                            elif lowered in {
-                                "subject",
-                                "resource",
-                                "reference",
-                                "order_id",
-                                "subscription_id",
-                                "ticket_id",
-                            }:
+                            elif is_identifier_key(lowered):
                                 generated_args[key] = subject_value
                             elif lowered in {"amount", "amount_cents"}:
                                 generated_args[key] = amount_value

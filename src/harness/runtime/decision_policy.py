@@ -159,6 +159,143 @@ _MONEY_MARKERS = (
     "payout",
 )
 _SUBJECT_KEYS = {"subject", "email", "resource", "reference", "recipient"}
+_IDENTIFIER_KEY_SUFFIXES = (
+    "_id",
+    "_ref",
+    "_reference",
+    "_number",
+    "_no",
+    "_code",
+    "_identifier",
+)
+_IDENTIFIER_KEY_EXACT = frozenset({"id", "ref", "reference", "number", "no", "identifier"})
+_IDENTIFIER_KEY_SKIP = frozenset(
+    {
+        "idempotency_key",
+        "idempotencykey",
+        "delivery_id",
+        "event_id",
+        "approval_id",
+        "trace_id",
+        "correlation_id",
+        "message_id",
+        "dedupe_key",
+    }
+)
+
+
+def is_identifier_key(key: Any, *, include_subject_keys: bool = True) -> bool:
+    text = str(key or "").strip().lower()
+    if not text or text in _IDENTIFIER_KEY_SKIP:
+        return False
+    if include_subject_keys and text in _SUBJECT_KEYS:
+        return True
+    if any(
+        marker in text
+        for marker in (
+            "idempotency",
+            "dedupe",
+            "trace",
+            "correlation",
+            "password",
+            "secret",
+            "token",
+        )
+    ):
+        return False
+    if text.endswith("_code") and any(
+        marker in text
+        for marker in (
+            "status",
+            "error",
+            "reason",
+            "decline",
+            "currency",
+            "country",
+            "postal",
+            "dial",
+        )
+    ):
+        return False
+    return text in _IDENTIFIER_KEY_EXACT or text.endswith(_IDENTIFIER_KEY_SUFFIXES)
+
+
+def _declared_identifier_keys(mold_content: dict[str, Any] | None) -> tuple[set[str], bool]:
+    keys: set[str] = {"request_id"}
+    has_contract_identifiers = False
+    entries = mold_content.get("service_contracts") if isinstance(mold_content, dict) else None
+    if not isinstance(entries, list):
+        return keys, False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        schema: Any = None
+        for key in ("input_schema", "inputSchema", "schema"):
+            if key not in entry:
+                continue
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip().startswith("{"):
+                try:
+                    schema = json.loads(value)
+                except (TypeError, ValueError):
+                    schema = None
+            elif isinstance(value, dict):
+                schema = value
+            break
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(properties, dict):
+            continue
+        for name in properties:
+            text = str(name).strip().lower()
+            if text and is_identifier_key(text):
+                keys.add(text)
+                has_contract_identifiers = True
+    return keys, has_contract_identifiers
+
+
+def _subject_identifier_links(
+    sources: list[Any],
+    *,
+    declared_keys: set[str],
+    restrict_to_declared: bool,
+) -> dict[str, set[str]]:
+    links: dict[str, set[str]] = {}
+
+    def allowed_key(name: str) -> bool:
+        lowered = name.strip().lower()
+        if lowered == "request_id":
+            return True
+        if restrict_to_declared:
+            return lowered in declared_keys
+        return is_identifier_key(lowered, include_subject_keys=False)
+
+    def visit(node: Any, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            values: set[str] = set()
+            for key, value in node.items():
+                if not allowed_key(str(key)):
+                    continue
+                if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                    text = str(value).strip()
+                    if text and "{{" not in text:
+                        values.add(text)
+            for value in values:
+                links.setdefault(value, set()).update(values - {value})
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    visit(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    visit(item, depth + 1)
+
+    for source in sources:
+        visit(source)
+    return links
+
+
 _AMOUNT_KEYS = {
     "amount_cents",
     "amount",
@@ -3233,7 +3370,10 @@ def _action_identifier_pairs(arguments: Any) -> list[tuple[str, str]]:
         lowered = str(key).strip().lower()
         if lowered in _PLAN_IDENTIFIER_SKIP:
             continue
-        if not (lowered == "id" or lowered.endswith("_id") or lowered in _SUBJECT_KEYS):
+        if not (
+            lowered in _SUBJECT_KEYS
+            or is_identifier_key(lowered, include_subject_keys=False)
+        ):
             continue
         if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
             continue
@@ -3766,6 +3906,25 @@ def build_policy(
     trusted_ids, all_trusted_values = trusted_identifiers(
         delivery, lookup_results=lookup_results, steps=steps
     )
+    declared_identifier_keys, has_contract_identifiers = _declared_identifier_keys(mold_content)
+    subject_sources: list[Any] = []
+    if isinstance(delivery, dict):
+        subject_sources.append(delivery.get("payload"))
+    if isinstance(lookup_results, dict):
+        subject_sources.append(lookup_results)
+    if isinstance(steps, list):
+        subject_sources.append(
+            [
+                step.get("result")
+                for step in steps
+                if isinstance(step, dict) and "result" in step and "error" not in step
+            ]
+        )
+    subject_links = _subject_identifier_links(
+        subject_sources,
+        declared_keys=declared_identifier_keys,
+        restrict_to_declared=has_contract_identifiers,
+    )
     payload_amounts: dict[str, float] = {}
     trusted_amounts: dict[str, set[float]] = {}
 
@@ -3855,6 +4014,7 @@ def build_policy(
         "approval": copy.deepcopy(approval) if isinstance(approval, dict) else None,
         "trusted_ids": trusted_ids,
         "all_trusted_values": all_trusted_values,
+        "subject_links": subject_links,
         "payload_amounts": payload_amounts,
         "trusted_amount_cents": sorted(trusted_amount_cents),
         "mold": extract_mold_policy(mold_content),
@@ -3866,7 +4026,10 @@ def build_policy(
     }
 
 
-def _approval_valid(policy: dict[str, Any]) -> tuple[bool, str, str]:
+def _approval_valid(
+    policy: dict[str, Any],
+    action_subject_values: list[str] | None = None,
+) -> tuple[bool, str, str]:
     approval = policy.get("approval")
     if not isinstance(approval, dict):
         return False, "approval_required", "Approval is required before this action; no action was taken."
@@ -3879,14 +4042,38 @@ def _approval_valid(policy: dict[str, Any]) -> tuple[bool, str, str]:
     if not approval_id:
         return False, "approval_mismatch", "Approval identifier is missing; no action was taken."
     subject = approval.get("subject")
-    if isinstance(subject, (str, int, float)) and not isinstance(subject, bool):
-        subject_text = str(subject).strip()
-        if subject_text and policy.get("all_trusted_values"):
-            if subject_text not in policy["all_trusted_values"]:
+    if subject is None:
+        return False, "approval_mismatch", "Approval subject is missing; no action was taken."
+    if isinstance(subject, bool) or not isinstance(subject, (str, int, float)):
+        return False, "approval_mismatch", "Approval subject is ambiguous or invalid; no action was taken."
+    subject_text = str(subject).strip()
+    if not subject_text:
+        return False, "approval_mismatch", "Approval subject is missing; no action was taken."
+    if policy.get("all_trusted_values"):
+        if subject_text not in policy["all_trusted_values"]:
+            return (
+                False,
+                "approval_subject_mismatch",
+                "Approval subject does not match trusted delivery facts; no action was taken.",
+            )
+    if action_subject_values:
+        normalized = {
+            str(item).strip()
+            for item in action_subject_values
+            if str(item).strip()
+        }
+        if normalized and subject_text not in normalized:
+            links = policy.get("subject_links") if isinstance(policy.get("subject_links"), dict) else {}
+            linked_subjects: set[str] = set()
+            for action_value in normalized:
+                linked = links.get(action_value)
+                if isinstance(linked, (set, list, tuple)):
+                    linked_subjects.update(str(item) for item in linked)
+            if subject_text not in linked_subjects:
                 return (
                     False,
                     "approval_subject_mismatch",
-                    "Approval subject does not match trusted delivery facts; no action was taken.",
+                    "Approval subject does not match the action subject; no action was taken.",
                 )
     return True, "", ""
 
@@ -3969,11 +4156,25 @@ def validate_tool_call(
                 }
     trusted_ids = policy.get("trusted_ids") or {}
     all_trusted = policy.get("all_trusted_values") or set()
+    action_subject_values: list[str] = []
     for key, value in args.items():
         key_text = str(key)
         if key_text in {"idempotency_key", "idempotencyKey"}:
             continue
-        is_subject = key_text.endswith("_id") or key_text in _SUBJECT_KEYS
+        if not is_identifier_key(key_text):
+            continue
+        if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
+            continue
+        if allow_placeholders and _is_planned_action_placeholder(value, plan_tools):
+            continue
+        value_text = str(value).strip()
+        if value_text:
+            action_subject_values.append(value_text)
+    for key, value in args.items():
+        key_text = str(key)
+        if key_text in {"idempotency_key", "idempotencyKey"}:
+            continue
+        is_subject = is_identifier_key(key_text)
         if not is_subject:
             continue
         if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
@@ -4009,7 +4210,9 @@ def validate_tool_call(
         if isinstance(tool, str) and tool.strip()
     }
     if name in approval_required_tools and not defer_approval:
-        valid_approval, approval_code, approval_message = _approval_valid(policy)
+        valid_approval, approval_code, approval_message = _approval_valid(
+            policy, action_subject_values
+        )
         if not valid_approval:
             return {"code": approval_code, "message": approval_message}
     existing_approval = policy.get("approval")
@@ -4179,6 +4382,11 @@ def validate_tool_call(
                             "code": "amount_not_allowed",
                             "message": "Proposed fee amount is not allowed by product policy; no action was taken.",
                         }
+    if not money_tool and amounts and tool_rules_limits:
+        for _key_text, _parsed, cents in amounts:
+            if cents > float(min(tool_rules_limits)):
+                requires_approval = True
+                break
     if amounts:
         if plan_value is not None:
             for key_text, parsed, cents in amounts:
@@ -4195,7 +4403,7 @@ def validate_tool_call(
                         "message": "Proposed amount does not match trusted delivery facts; no action was taken.",
                     }
     if not defer_approval and (requires_approval or policy.get("requires_approval")):
-        valid, code, message = _approval_valid(policy)
+        valid, code, message = _approval_valid(policy, action_subject_values)
         if not valid:
             return {"code": code, "message": message}
         approval = policy.get("approval") or {}

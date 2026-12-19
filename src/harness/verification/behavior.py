@@ -644,8 +644,102 @@ _ISO_DATE_FIELDS = (
     "start_date",
 )
 _DAYS_FIELDS = ("days_ahead", "lead_days", "days")
-_IDENTIFIER_FIELDS_RE = re.compile(r"\b([a-z][a-z0-9_]*(?:_id|_number|_ref))\b", re.IGNORECASE)
+_IDENTIFIER_FIELDS_RE = re.compile(
+    r"\b([a-z][a-z0-9_]*(?:_id|_number|_ref|_reference|_code|_no|_identifier))\b",
+    re.IGNORECASE,
+)
 _SCHEMA_SKIP_FIELD_RE = re.compile(r"idempoten|approval|approved|decision|token|secret", re.IGNORECASE)
+_IDENTIFIER_KEY_SUFFIXES = (
+    "_id",
+    "_ref",
+    "_reference",
+    "_number",
+    "_no",
+    "_code",
+    "_identifier",
+)
+_IDENTIFIER_KEY_EXACT = frozenset({"id", "ref", "reference", "number", "no", "code", "identifier"})
+_IDENTIFIER_KEY_SKIP = frozenset(
+    {
+        "idempotency_key",
+        "idempotencyKey",
+        "delivery_id",
+        "event_id",
+        "approval_id",
+        "trace_id",
+        "correlation_id",
+        "message_id",
+        "dedupe_key",
+    }
+)
+
+
+def _looks_like_identifier_key(name: Any, *, include_subject_keys: bool = True) -> bool:
+    text = str(name or "").strip()
+    lowered = text.lower()
+    if not lowered or lowered in _IDENTIFIER_KEY_SKIP or text in _IDENTIFIER_KEY_SKIP:
+        return False
+    if lowered in _IDENTIFIER_SKIP_KEYS:
+        return False
+    if include_subject_keys and lowered in _SUBJECT_IDENTIFIER_KEYS:
+        return True
+    if any(
+        marker in lowered
+        for marker in (
+            "idempotency",
+            "dedupe",
+            "trace",
+            "correlation",
+            "password",
+            "secret",
+            "token",
+        )
+    ):
+        return False
+    if lowered.endswith("_code") and any(
+        marker in lowered
+        for marker in (
+            "status",
+            "error",
+            "reason",
+            "decline",
+            "currency",
+            "country",
+            "postal",
+            "dial",
+        )
+    ):
+        return False
+    return lowered in _IDENTIFIER_KEY_EXACT or lowered.endswith(_IDENTIFIER_KEY_SUFFIXES)
+
+
+def _schema_identifier_keys(
+    tool: str, schemas: dict[str, Any]
+) -> list[str]:
+    schema = _tool_schema_for(tool, schemas)
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return []
+    keys: list[str] = []
+    for name in props:
+        lowered = str(name).lower()
+        if _looks_like_identifier_key(lowered, include_subject_keys=False):
+            keys.append(str(name))
+    return keys
+
+
+def _generic_approval_subject(
+    payload: dict[str, Any],
+    *,
+    primary_tool: str,
+    schemas: dict[str, Any],
+    request_id: str,
+) -> str:
+    preferred = _schema_identifier_keys(primary_tool, schemas)
+    primary = _primary_identifier(payload, preferred_keys=preferred)
+    if primary:
+        return primary
+    return str(request_id or "")
 
 
 def _rule_text(rule: dict[str, Any]) -> str:
@@ -1177,8 +1271,11 @@ def _payload_value_for_field(
     if lowered in _ISO_DATE_FIELDS or lowered.endswith("_at") or lowered.endswith("_date") or lowered.endswith("_time"):
         days = int(days_ahead) if days_ahead is not None else 1
         return _iso(_base_time() + timedelta(days=days))
-    if lowered.endswith("_id") or lowered.endswith("_number") or lowered.endswith("_ref"):
-        prefix = re.sub(r"[_-]?(?:id|number|ref)$", "", lowered) or "item"
+    if _looks_like_identifier_key(name, include_subject_keys=False):
+        lowered = name.lower()
+        prefix = re.sub(
+            r"[_-]?(?:identifier|reference|number|code|ref|id|no)$", "", lowered
+        ) or "item"
         return f"{prefix}-{request_id}"
     schema_type = prop_schema.get("type")
     if isinstance(schema_type, list):
@@ -1246,17 +1343,46 @@ def _amount_cents_from_argument(key: str, value: Any) -> int | None:
     return int(round(parsed * 100.0))
 
 
-def _primary_identifier(payload: dict[str, Any]) -> str:
-    for key in ("shipment_id", "order_id", "ticket_id", "invoice_id", "booking_id"):
+def _primary_identifier(
+    payload: dict[str, Any], *, preferred_keys: list[str] | None = None
+) -> str:
+    if not isinstance(payload, dict):
+        payload = {}
+
+    def scalar_value(key: Any) -> str:
         value = payload.get(key)
-        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-            return str(value).strip()
-    for key, value in payload.items():
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if text:
+                return text
+        return ""
+
+    for key in preferred_keys or []:
+        text = scalar_value(key)
+        if text:
+            return text
+    for key in payload:
         key_text = str(key)
-        if key_text in _PRIMARY_IDENTIFIER_SKIP_KEYS or not key_text.endswith("_id"):
+        lowered = key_text.lower()
+        if lowered in _PRIMARY_IDENTIFIER_SKIP_KEYS or lowered in _IDENTIFIER_SKIP_KEYS:
             continue
-        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-            return str(value).strip()
+        if lowered in _SUBJECT_IDENTIFIER_KEYS:
+            continue
+        if not _looks_like_identifier_key(key_text, include_subject_keys=False):
+            continue
+        text = scalar_value(key_text)
+        if text:
+            return text
+    for key in payload:
+        key_text = str(key)
+        lowered = key_text.lower()
+        if lowered in _PRIMARY_IDENTIFIER_SKIP_KEYS or lowered in _IDENTIFIER_SKIP_KEYS:
+            continue
+        if not _looks_like_identifier_key(key_text):
+            continue
+        text = scalar_value(key_text)
+        if text:
+            return text
     fallback = payload.get("request_id")
     return str(fallback).strip() if fallback is not None else ""
 
@@ -1318,10 +1444,19 @@ def _infer_identifier_fields(
     mold: dict[str, Any], schemas: dict[str, dict[str, Any]]
 ) -> list[str]:
     names: list[str] = []
-    text = " ".join(_statement(rule) for rule in _rule_list(mold))
+    text_parts = [_statement(rule) for rule in _rule_list(mold)]
+    for entry in mold.get("delivery_types") or []:
+        if isinstance(entry, dict):
+            for key in ("kind", "name", "description"):
+                value = entry.get(key)
+                if isinstance(value, str) and value.strip():
+                    text_parts.append(value)
+        elif isinstance(entry, str):
+            text_parts.append(entry)
+    text = " ".join(text_parts)
     for match in _IDENTIFIER_FIELDS_RE.findall(text):
         lowered = str(match).lower()
-        if lowered not in names:
+        if lowered not in names and lowered not in _PRIMARY_IDENTIFIER_SKIP_KEYS:
             names.append(lowered)
     for schema in schemas.values():
         props = schema.get("properties") if isinstance(schema, dict) else None
@@ -1329,21 +1464,24 @@ def _infer_identifier_fields(
             for name in props:
                 lowered = str(name).lower()
                 if (
-                    lowered.endswith("_id")
-                    or lowered.endswith("_number")
-                    or lowered.endswith("_ref")
-                ) and lowered not in names:
+                    lowered not in _PRIMARY_IDENTIFIER_SKIP_KEYS
+                    and _looks_like_identifier_key(lowered, include_subject_keys=False)
+                    and lowered not in names
+                ):
                     names.append(lowered)
-    tool_text = " ".join(str(name) for name in schemas)
-    combined = f"{text} {tool_text}"
-    for noun in ("shipment", "order", "ticket", "invoice"):
-        if not re.search(rf"\b{re.escape(noun)}s?\b", combined, re.IGNORECASE):
-            continue
-        if noun != "shipment" and noun not in tool_text.lower():
-            continue
-        candidate = f"{noun}_id"
-        if candidate not in names:
-            names.append(candidate)
+    if not names:
+        # Conservative legacy fallback for schema-less contracts: only use
+        # nouns actually named by the client's rule text.
+        tool_text = " ".join(str(name) for name in schemas)
+        combined = f"{text} {tool_text}"
+        for noun in ("shipment", "order", "ticket", "invoice"):
+            if not re.search(rf"\b{re.escape(noun)}s?\b", combined, re.IGNORECASE):
+                continue
+            if noun != "shipment" and noun not in tool_text.lower():
+                continue
+            candidate = f"{noun}_id"
+            if candidate not in names:
+                names.append(candidate)
     return names
 
 
@@ -1391,9 +1529,17 @@ def _build_generic_payload(
     for name in list(schema_props.keys()):
         if name in payload or _SCHEMA_SKIP_FIELD_RE.search(str(name)):
             continue
-        if name not in required and not any(
-            marker in name.lower()
-            for marker in ("amount", "charge", "cost", "price", "total", "shipment", "order", "customer", "request", "day", "date", "time")
+        if name not in required and not (
+            _looks_like_identifier_key(name, include_subject_keys=False)
+            or _is_amount_argument(name)
+            or "amount" in name.lower()
+            or "charge" in name.lower()
+            or "cost" in name.lower()
+            or "price" in name.lower()
+            or "total" in name.lower()
+            or "day" in name.lower()
+            or "date" in name.lower()
+            or "time" in name.lower()
         ):
             continue
         payload[name] = _payload_value_for_field(
@@ -1456,7 +1602,7 @@ def _lookup_catalog_for_tools(
         result.setdefault("carrier", str(payload.get("carrier") or "Probe Carrier"))
     for key, value in payload.items():
         key_text = str(key)
-        if key_text.endswith("_id") or key_text.endswith("_number") or key_text.endswith("_ref"):
+        if _looks_like_identifier_key(key_text, include_subject_keys=False):
             if key_text not in result:
                 result[key_text] = copy.deepcopy(value)
     catalog: dict[str, Any] = {}
@@ -1700,14 +1846,16 @@ def _intent_identifier_keys(
     result: list[str] = []
     if isinstance(props, dict):
         for name in props:
-            lowered = str(name).lower()
-            if lowered in _IDENTIFIER_SKIP_KEYS or lowered == "idempotency_key":
-                continue
-            if lowered == "id" or lowered.endswith("_id") or lowered in _SUBJECT_IDENTIFIER_KEYS:
+            if _looks_like_identifier_key(name, include_subject_keys=False):
                 result.append(str(name))
-    for name in ("ticket_id", "order_id", "subscription_id"):
-        if name in payload and name not in result and not isinstance(props, dict):
-            result.append(name)
+    if not result and isinstance(payload, dict):
+        for name in payload:
+            if (
+                name not in result
+                and str(name).lower() not in _PRIMARY_IDENTIFIER_SKIP_KEYS
+                and _looks_like_identifier_key(name, include_subject_keys=False)
+            ):
+                result.append(str(name))
     return result
 
 
@@ -2472,7 +2620,7 @@ def _generate_multi_intent_probes(
                         payload[name] = "42 Pantry Lane"
                     elif lowered == "query":
                         payload[name] = order_id
-                    elif lowered.endswith("_id") or lowered in _SUBJECT_IDENTIFIER_KEYS:
+                    elif _looks_like_identifier_key(name, include_subject_keys=True):
                         if "subscription" in lowered:
                             payload[name] = subscription_id
                         elif "ticket" in lowered:
@@ -2482,7 +2630,11 @@ def _generate_multi_intent_probes(
                         elif "customer" in lowered:
                             payload[name] = customer
                         elif name in required:
-                            prefix = re.sub(r"[_-]?(?:id|number|ref)$", "", lowered) or "item"
+                            prefix = re.sub(
+                                r"[_-]?(?:identifier|reference|number|code|ref|id|no)$",
+                                "",
+                                lowered,
+                            ) or "item"
                             payload[name] = f"{prefix}-{slug}"
                     elif name not in required:
                         continue
@@ -2670,13 +2822,14 @@ def _generate_multi_intent_probes(
             expected_arguments = (
                 {primary_tool: expected_arguments} if expected_arguments else {}
             )
-            subject = order_id
-            if "ticket_id" in payload and primary_tool.lower().startswith("helpdesk"):
-                subject = ticket_id
-            elif "subscription_id" in payload and primary_tool.lower().startswith("subscription"):
-                subject = subscription_id
-            elif "order_id" in payload:
-                subject = order_id
+            subject = _generic_approval_subject(
+                payload,
+                primary_tool=primary_tool,
+                schemas=schemas,
+                request_id=request_id,
+            )
+            if not subject:
+                subject = request_id
 
             def expectation_base(
                 amount: int | None,
@@ -3667,7 +3820,10 @@ def build_behavioral_probes(
                 approved_payload = scenario_payload(
                     over_request_id, amount_cents=over_amount, days_ahead=over_days
                 )
-                approval_subject = _primary_identifier(approved_payload) or over_request_id
+                approval_subject = _primary_identifier(
+                    approved_payload,
+                    preferred_keys=_schema_identifier_keys(main_tool, schemas),
+                ) or over_request_id
                 approved_probe = _make_generic_probe(
                     "approval_over_approved",
                     observable="an approved over-threshold delivery is allowed to emit the client action",
@@ -4058,7 +4214,7 @@ def _probe_trusted_facts(probe: dict[str, Any]) -> dict[str, Any]:
                     if not text:
                         continue
                     all_values.add(text)
-                    if key_text == "id" or key_text.endswith("_id") or key_text in _SUBJECT_IDENTIFIER_KEYS:
+                    if _looks_like_identifier_key(key_text):
                         trusted_ids.setdefault(key_text, set()).add(text)
         elif isinstance(node, list):
             for item in node:
@@ -4074,7 +4230,7 @@ def _probe_trusted_facts(probe: dict[str, Any]) -> dict[str, Any]:
     for key, value in _scalar_pairs(payload):
         if key in _IDENTIFIER_SKIP_KEYS:
             continue
-        if key == "id" or key.endswith("_id") or key in _SUBJECT_IDENTIFIER_KEYS:
+        if _looks_like_identifier_key(key):
             expected_ids.setdefault(key, set()).add(value)
     if "request_id" not in expected_ids and delivery.get("request_id") is not None:
         request_text = str(delivery.get("request_id")).strip()
@@ -4089,7 +4245,7 @@ def _probe_trusted_facts(probe: dict[str, Any]) -> dict[str, Any]:
         if not value_text:
             return
         all_values.add(value_text)
-        if key_text == "id" or key_text.endswith("_id") or key_text in _SUBJECT_IDENTIFIER_KEYS:
+        if _looks_like_identifier_key(key_text):
             trusted_ids.setdefault(key_text, set()).add(value_text)
             if key_text not in expected_ids:
                 expected_ids[key_text] = {value_text}
@@ -4200,7 +4356,7 @@ def _probe_required_identifier_keys(
     for key, _value in _scalar_pairs(payload):
         if key in _PRIMARY_IDENTIFIER_SKIP_KEYS or key in _IDENTIFIER_SKIP_KEYS:
             continue
-        if not (key == "id" or key.endswith("_id") or key in _SUBJECT_IDENTIFIER_KEYS):
+        if not _looks_like_identifier_key(key):
             continue
         if key in keys:
             continue
@@ -4450,7 +4606,7 @@ def _verify_generic_mutating_action(
             key_text = str(key)
             if key_text in _IDENTIFIER_SKIP_KEYS:
                 continue
-            if not (key_text == "id" or key_text.endswith("_id") or key_text in _SUBJECT_IDENTIFIER_KEYS):
+            if not _looks_like_identifier_key(key_text):
                 continue
             if value is None or isinstance(value, (dict, list, bool)):
                 continue

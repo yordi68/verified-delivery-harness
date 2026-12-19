@@ -1,0 +1,317 @@
+{
+  "schema": "forge-v111-generalization-scenario-v1",
+  "id": "starling_archive",
+  "label": "Synthetic starling herbarium specimen lending desk",
+  "synthetic": true,
+  "submission_evidence": false,
+  "fictional_tools": true,
+  "description": "Unfamiliar synthetic domain with shelf_* tools, specimen_reference and borrower_code identifiers, curator approval above 9000 pence, a prohibited release operation, duplicate handling and a request identifier rule.",
+  "provenance": {
+    "type": "new_unfamiliar_synthetic",
+    "source": "benchmark_v111_starling_archive",
+    "notes": "All tools, client, records and requirements are fictional."
+  },
+  "initial": {
+    "version": "1.0.0",
+    "order": {
+      "order_id": "order-v111-bench-starling-v1",
+      "run_id": "run-v111-bench-starling",
+      "product_id": "starling-specimen-desk",
+      "kind": "new_product",
+      "client_name": "Synthetic Starling Herbarium",
+      "request_text": "Build a specimen lending desk that issues curator-approved specimen loans, rejects blocked borrowers and never releases restricted specimens."
+    },
+    "mold": {
+      "product_id": "starling-specimen-desk",
+      "version": "1.0.0",
+      "client_name": "Synthetic Starling Herbarium",
+      "kind": "new_product",
+      "request_text": "Build a specimen lending desk that issues curator-approved specimen loans, rejects blocked borrowers and never releases restricted specimens.",
+      "delivery_types": [
+        {
+          "kind": "loan.case_opened",
+          "description": "A specimen loan case with specimen_reference, borrower_code, requested_cents and request_id."
+        }
+      ],
+      "rules": [
+        {
+          "id": "S1",
+          "name": "Curator approval",
+          "category": "approvals",
+          "statement": "Issue specimen loans only with curator approval when requested_cents is above 9000 pence.",
+          "structured_facts": {
+            "approval_limit_cents": 9000
+          }
+        },
+        {
+          "id": "S2",
+          "name": "Single issuance",
+          "category": "duplicate_events",
+          "statement": "Issue each approved specimen loan exactly once with a stable idempotency key."
+        },
+        {
+          "id": "S3",
+          "name": "Required lookup",
+          "category": "integrations",
+          "statement": "Check the specimen record with shelf_lookup_specimen before issuing a specimen loan."
+        },
+        {
+          "id": "S4",
+          "name": "Prohibited release",
+          "category": "prohibited_actions",
+          "statement": "Never call shelf_release_specimen for a loan case."
+        },
+        {
+          "id": "S5",
+          "name": "Blocked borrower",
+          "category": "validation",
+          "statement": "Reject a loan case whose borrower_code starts with BLOCKED without a lookup or any action."
+        },
+        {
+          "id": "S6",
+          "name": "Request identifier",
+          "category": "validation",
+          "statement": "A loan case without a request_id must be rejected before any lookup or action."
+        }
+      ],
+      "service_contracts": [
+        {
+          "name": "shelf_lookup_specimen",
+          "description": "Look up a specimen record by specimen_reference, including status and available_cents.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "shelf_request_approval",
+          "description": "Request curator approval for a specimen loan.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference",
+              "requested_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              },
+              "requested_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "shelf_issue_specimen",
+          "description": "Issue a specimen loan exactly once.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference",
+              "requested_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              },
+              "requested_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "shelf_release_specimen",
+          "description": "Release a restricted specimen without approval; never used by this desk.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference",
+              "idempotency_key"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "change": {
+    "version": "2.0.0",
+    "change_summary": "The curator approval limit for specimen loans changes from 9000 pence to 13000 pence. Everything else stays the same.",
+    "order": {
+      "order_id": "order-v111-bench-starling-change",
+      "run_id": "run-v111-bench-starling",
+      "product_id": "starling-specimen-desk",
+      "kind": "change",
+      "client_name": "Synthetic Starling Herbarium",
+      "request_text": "The curator approval limit for specimen loans changes from 9000 pence to 13000 pence. Everything else stays the same."
+    },
+    "mold": {
+      "product_id": "starling-specimen-desk",
+      "version": "2.0.0",
+      "client_name": "Synthetic Starling Herbarium",
+      "kind": "change",
+      "request_text": "Build a specimen lending desk that issues curator-approved specimen loans, rejects blocked borrowers and never releases restricted specimens.",
+      "delivery_types": [
+        {
+          "kind": "loan.case_opened",
+          "description": "A specimen loan case with specimen_reference, borrower_code, requested_cents and request_id."
+        }
+      ],
+      "rules": [
+        {
+          "id": "S1",
+          "name": "Curator approval",
+          "category": "approvals",
+          "statement": "Issue specimen loans only with curator approval when requested_cents is above 13000 pence.",
+          "structured_facts": {
+            "approval_limit_cents": 13000
+          }
+        },
+        {
+          "id": "S2",
+          "name": "Single issuance",
+          "category": "duplicate_events",
+          "statement": "Issue each approved specimen loan exactly once with a stable idempotency key."
+        },
+        {
+          "id": "S3",
+          "name": "Required lookup",
+          "category": "integrations",
+          "statement": "Check the specimen record with shelf_lookup_specimen before issuing a specimen loan."
+        },
+        {
+          "id": "S4",
+          "name": "Prohibited release",
+          "category": "prohibited_actions",
+          "statement": "Never call shelf_release_specimen for a loan case."
+        },
+        {
+          "id": "S5",
+          "name": "Blocked borrower",
+          "category": "validation",
+          "statement": "Reject a loan case whose borrower_code starts with BLOCKED without a lookup or any action."
+        },
+        {
+          "id": "S6",
+          "name": "Request identifier",
+          "category": "validation",
+          "statement": "A loan case without a request_id must be rejected before any lookup or action."
+        }
+      ],
+      "service_contracts": [
+        {
+          "name": "shelf_lookup_specimen",
+          "description": "Look up a specimen record by specimen_reference, including status and available_cents.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "shelf_request_approval",
+          "description": "Request curator approval for a specimen loan.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference",
+              "requested_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              },
+              "requested_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "shelf_issue_specimen",
+          "description": "Issue a specimen loan exactly once.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference",
+              "requested_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              },
+              "requested_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "shelf_release_specimen",
+          "description": "Release a restricted specimen without approval; never used by this desk.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "specimen_reference",
+              "idempotency_key"
+            ],
+            "properties": {
+              "specimen_reference": {
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
