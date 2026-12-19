@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 
 from harness.builders.product_codegen import _mold_for_prompt, validate_decision_source
+from harness.implementation import subdivision
 from harness.implementation.checkpoints import checkpoints
 from harness.implementation.manifest import Manifest, assemble, digest, encode, validate_function
 from harness.redaction import redact_obj, redact_text
@@ -31,7 +32,31 @@ def validate_manifest(text, ids):
     return plan.model_dump_json()
 
 
-async def generate(store, name, instructions, data, validate, call, record, active=None, inputs=None):
+class ComponentExhausted(ValueError):
+    def __init__(self, name, outcomes):
+        self.name = name
+        self.outcomes = list(outcomes)
+        self.outcome = self.outcomes[-1]
+        super().__init__(f"Component {name} exhausted validation attempts ({self.outcome})")
+
+
+class CallBudget:
+    def __init__(self, call, used):
+        self.call = call
+        self.used = used
+
+    async def __call__(self, messages, store, name):
+        if self.used >= subdivision.MAX_CALLS:
+            raise ValueError("Implementation call budget exhausted")
+        self.used += 1
+        return await self.call(messages, store, name)
+
+
+def repeated_truncation(outcomes):
+    return len(outcomes) >= 2 and all(outcome == "truncated" for outcome in outcomes[-2:])
+
+
+async def generate(store, name, instructions, data, validate, call, record, active=None, inputs=None, generation=0):
     fingerprint = digest([instructions, data, inputs])
     saved = await store.lookup(name, fingerprint)
     if saved:
@@ -43,7 +68,11 @@ async def generate(store, name, instructions, data, validate, call, record, acti
             await store.save(name, fingerprint, source, previous[1])
             return source
 
-    history = [a for a in await store.history() if a["component"] == name and a["outcome"] != "failed"]
+    history = [
+        a for a in await store.history()
+        if a["component"] == name and a["outcome"] != "failed"
+        and a.get("generation", 0) == generation
+    ]
     while len(history) < 2:
         feedback = ""
         if history:
@@ -69,11 +98,40 @@ async def generate(store, name, instructions, data, validate, call, record, acti
                 error = redact_text(str(exc).splitlines()[0])[:180]
         entry = await record(parsed, outcome, error)
         entry["component"] = name
+        if generation:
+            entry["generation"] = generation
         await store.complete(entry, (name, fingerprint, result) if result else None)
         if result:
             return result
         history.append(entry)
-    raise ValueError(f"Component {name} exhausted validation attempts ({history[-1]['outcome']})")
+    raise ComponentExhausted(name, [entry["outcome"] for entry in history])
+
+
+async def subdivide_component(store, state, failed, ids, rules, context, contract, call, record):
+    request = subdivision.revision_request(
+        state.plan, failed, state.levels, state.revisions, rules, context, contract
+    )
+
+    def validate_revision(text):
+        return subdivision.validate_revision_text(
+            text, state.plan, failed, state.levels, state.generations,
+            state.revisions, ids, rules, context, contract,
+        )
+
+    try:
+        envelope = await generate(
+            store, request.name, request.instructions, request.data,
+            validate_revision, call, record,
+        )
+    except Exception as exc:
+        raise ValueError(f"Subdivision of component {failed} failed: {exc}") from None
+    revision = subdivision.Revision.model_validate_json(envelope)
+    return subdivision.SubdivisionState(
+        plan=revision.manifest,
+        levels=revision.levels,
+        generations=revision.generations,
+        revisions=revision.revisions,
+    )
 
 
 async def build_modular(db, order, product_id, version, mold, contract, call, record, attempts):
@@ -90,36 +148,53 @@ async def build_modular(db, order, product_id, version, mold, contract, call, re
         previous = active["version"]
     async with checkpoints(db.path, order["run_id"], product_id, order["order_id"], version,
                            [cleaned, rules, contract, PLAN, GENERATE]) as store:
-        attempts.extend(await store.history())
+        history = await store.history()
+        attempts.extend(history)
+        budget = CallBudget(call, len(history))
         raw = await generate(
             store, "@manifest", PLAN,
             {"schema": Manifest.model_json_schema(), "context": cleaned, "rules": rules, "contract": contract},
-            lambda text: validate_manifest(text, ids), call, record,
+            lambda text: validate_manifest(text, ids), budget, record,
         )
-        plan = Manifest.model_validate_json(raw)
-        ordered = plan.ordered(ids)
+        base_plan = Manifest.model_validate_json(raw)
+        base_plan.ordered(ids)
         context = {k: v for k, v in cleaned.items() if k not in
                    {"version", "created_at", "updated_at", "order_id", "kind"}}
-        signatures = {c.name: c.model_dump() for c in ordered}
-        sources = {}
-        hashes = {}
-        for component in ordered:
-            name = component.name
-            data = {
-                "function": signatures[name],
-                "dependencies": [signatures[d] for d in component.needs],
-                "rules": [rules[k] for k in component.rules],
-                "contract": contract, "context": context,
-            }
-            dependencies = {d: hashes[d] for d in component.needs}
-            source = await generate(
-                store, name, GENERATE, data, lambda text: validate_function(text, component),
-                call, record, active=previous, inputs=dependencies,
-            )
-            sources[name] = source
-            hashes[name] = digest([data, dependencies, source])
+        state = await subdivision.restore_state(store, base_plan, ids, rules, context, contract)
+        while True:
+            ordered = state.plan.ordered(ids)
+            signatures = {c.name: c.model_dump() for c in ordered}
+            sources = {}
+            hashes = {}
+            try:
+                for component in ordered:
+                    name = component.name
+                    data = {
+                        "function": signatures[name],
+                        "dependencies": [signatures[d] for d in component.needs],
+                        "rules": [rules[k] for k in component.rules],
+                        "contract": contract, "context": context,
+                    }
+                    dependencies = {d: hashes[d] for d in component.needs}
+                    source = await generate(
+                        store, name, GENERATE, data, lambda text, component=component: validate_function(text, component),
+                        budget, record, active=previous, inputs=dependencies,
+                        generation=state.generations.get(name, 0),
+                    )
+                    sources[name] = source
+                    hashes[name] = digest([data, dependencies, source])
+                break
+            except ComponentExhausted as exc:
+                if not repeated_truncation(exc.outcomes):
+                    raise
+                state = await subdivide_component(
+                    store, state, exc.name, ids, rules, context, contract, budget, record
+                )
         candidate = assemble(product_id, version, ids, sources.values())
         validate_decision_source(candidate, product_id=product_id, version=version, rule_ids=ids,
                                  mold=mold, contract=contract)
         await store.assembled(hashlib.sha256(candidate.encode()).hexdigest())
-        return candidate, {"workflow": "sqlite-v1", "build_id": store.build, "components": list(sources)}
+        metadata = {"workflow": "sqlite-v1", "build_id": store.build, "components": list(sources)}
+        if state.revisions:
+            metadata["subdivisions"] = state.revisions
+        return candidate, metadata
