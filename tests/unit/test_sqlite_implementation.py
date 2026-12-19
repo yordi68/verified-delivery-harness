@@ -91,7 +91,7 @@ async def test_restart_repair_and_change(db, settings, monkeypatch):
         change = _order(kind="change", order_id="change")
         mold = dict(_freight_mold(threshold_cents=70000), version="2.0.0", kind="change")
         changed = await builder._generate_decision(change, "freight", "2.0.0", mold)
-        assert gateway.calls == ["@manifest", "identifier", "threshold", "evaluate"]
+        assert gateway.calls == ["@manifest", "threshold", "evaluate"]
         assert "return 70000" in changed["source_code"]
         assert "return 50000" not in changed["source_code"]
     finally:

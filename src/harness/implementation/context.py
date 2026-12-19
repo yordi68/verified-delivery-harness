@@ -800,7 +800,13 @@ def _slice_contract(
                 if isinstance(value, str) and value in tool_universe:
                     global_tools.add(value)
         for key, value in evaluate.items():
-            if key in {"delivery_kind_action_policy", "lookup_tools", "identifier_lookup_tools"}:
+            if key in {
+                "delivery_kind_action_policy",
+                "lookup_tools",
+                "identifier_lookup_tools",
+                "rule_actions_by_kind",
+                "allowed_imports",
+            }:
                 continue
             global_tools.update(_names_in_text(tool_universe, _strings_lower(value)))
     for key, value in contract.items():
@@ -905,6 +911,25 @@ def _slice_contract(
     if isinstance(sliced.get("evaluate_contract"), Mapping):
         evaluate_copy = sliced["evaluate_contract"]
         evaluate_copy["delivery_kind_action_policy"] = kept_policy
+        raw_actions = evaluate_copy.get("rule_actions_by_kind")
+        if isinstance(raw_actions, Mapping):
+            kept_actions = {}
+            for kind, entries in raw_actions.items():
+                if kind not in relevant_kinds:
+                    continue
+                if isinstance(entries, list):
+                    kept_entries = []
+                    for entry in entries:
+                        if isinstance(entry, Mapping):
+                            rule_id = entry.get("rule_id")
+                            if (isinstance(rule_id, str) and rule_id
+                                    and rule_id not in relevant_ids):
+                                continue
+                        kept_entries.append(_clone(entry))
+                    kept_actions[kind] = kept_entries
+                else:
+                    kept_actions[kind] = _clone(entries)
+            evaluate_copy["rule_actions_by_kind"] = kept_actions
     return sliced, True, relevant_kinds, set(policy_kinds), relevant_tools
 
 

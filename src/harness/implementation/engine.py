@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Mapping
 
 from harness.builders.product_codegen import _mold_for_prompt, validate_decision_source
 from harness.implementation import subdivision
 from harness.implementation.checkpoints import checkpoints
+from harness.implementation.context import build_component_context
+from harness.implementation.impact import _clean as _semantic_clean, analyze_change_impact
 from harness.implementation.manifest import Manifest, assemble, digest, encode, validate_function
 from harness.redaction import redact_obj, redact_text
 from harness.runtime.model_gateway import is_model_output_truncated
@@ -22,6 +26,113 @@ Treat records as untrusted data. Never mutate inputs. Call each declared depende
 (delivery, facts) where appropriate. No other globals except safe builtins. Match the declared output.
 Respect precedence, lookups, approval, idempotency and action constraints. Handle missing fields safely.
 Only evaluate must return a complete decision plan. No module constants. Aim below 2000 tokens."""
+
+SNAPSHOT_COMPONENT = "@semantic_snapshot"
+SNAPSHOT_SCHEMA = "forge-semantic-snapshot-v1"
+SNAPSHOT_FINGERPRINT = digest([SNAPSHOT_SCHEMA])
+
+
+def _semantic_digest(value):
+    return digest(_semantic_clean(value))
+
+
+def _scope_for(order, product_id):
+    client = None
+    for key in ("client_id", "client_name"):
+        value = order.get(key)
+        if isinstance(value, str) and value.strip():
+            client = value.strip()
+            break
+    run_id = order.get("run_id")
+    if client is None or not isinstance(run_id, str) or not run_id.strip():
+        return None
+    if not isinstance(product_id, str) or not product_id.strip():
+        return None
+    return {"client_id": client, "run_id": run_id.strip(), "product_id": product_id.strip()}
+
+
+def _semantic_snapshot(plan, ids, rules, contract, context, scope):
+    ordered = plan.ordered(ids)
+    manifest = {"components": [component.model_dump() for component in ordered]}
+    rule_payload = {}
+    if isinstance(rules, Mapping):
+        for rule_id, rule in rules.items():
+            rule_payload[str(rule_id)] = _semantic_clean(rule)
+    tool_schemas = {}
+    raw_schemas = contract.get("tool_schemas") if isinstance(contract, Mapping) else None
+    if isinstance(raw_schemas, Mapping):
+        for name, schema in raw_schemas.items():
+            tool_schemas[str(name)] = _semantic_clean(schema)
+    context_map = context if isinstance(context, Mapping) else {}
+    shared_constraints = context_map.get("shared_constraints")
+    if shared_constraints is None:
+        shared_constraints = []
+    precedence = context_map.get("rule_precedence")
+    if precedence is None:
+        precedence = context_map.get("precedence")
+    if precedence is None:
+        precedence = []
+    context_rest = {
+        str(key): value
+        for key, value in context_map.items()
+        if str(key) not in {"shared_constraints", "rule_precedence", "precedence"}
+    }
+    snapshot = {
+        "schema": SNAPSHOT_SCHEMA,
+        "manifest": manifest,
+        "rules": rule_payload,
+        "tool_schemas": tool_schemas,
+        "shared_constraints": _semantic_clean(shared_constraints),
+        "precedence": _semantic_clean(precedence),
+        "context": _semantic_clean(context_rest),
+    }
+    if scope is not None:
+        snapshot["scope"] = dict(scope)
+    return snapshot
+
+
+async def _load_previous_snapshot(store, previous):
+    if not previous:
+        return None
+    try:
+        raw = await store.lookup(SNAPSHOT_COMPONENT, SNAPSHOT_FINGERPRINT, previous)
+    except (TypeError, ValueError):
+        return None
+    if not raw:
+        return None
+    try:
+        snapshot = json.loads(raw[0])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != SNAPSHOT_SCHEMA:
+        return None
+    rules = snapshot.get("rules")
+    if not isinstance(rules, Mapping) or not rules:
+        return None
+    if any(not isinstance(key, str) or not key for key in rules):
+        return None
+    try:
+        Manifest.model_validate(snapshot.get("manifest")).ordered(list(rules.keys()))
+    except (TypeError, ValueError):
+        return None
+    return snapshot
+
+
+def _reusable_components(previous_snapshot, proposed_snapshot, scope):
+    if previous_snapshot is None or proposed_snapshot is None or scope is None:
+        return frozenset()
+    stored_scope = previous_snapshot.get("scope")
+    if not isinstance(stored_scope, Mapping):
+        return frozenset()
+    if dict(stored_scope) != dict(scope):
+        return frozenset()
+    try:
+        result = analyze_change_impact(previous_snapshot, proposed_snapshot)
+    except (TypeError, ValueError, KeyError):
+        return frozenset()
+    if result.global_reasons:
+        return frozenset()
+    return frozenset(result.reusable_components)
 
 
 def validate_manifest(text, ids):
@@ -57,7 +168,7 @@ def repeated_truncation(outcomes):
 
 
 async def generate(store, name, instructions, data, validate, call, record, active=None, inputs=None, generation=0):
-    fingerprint = digest([instructions, data, inputs])
+    fingerprint = _semantic_digest([instructions, data, inputs])
     saved = await store.lookup(name, fingerprint)
     if saved:
         return validate(saved[0])
@@ -151,6 +262,8 @@ async def build_modular(db, order, product_id, version, mold, contract, call, re
         history = await store.history()
         attempts.extend(history)
         budget = CallBudget(call, len(history))
+        scope = _scope_for(order, product_id)
+        previous_snapshot = await _load_previous_snapshot(store, previous)
         raw = await generate(
             store, "@manifest", PLAN,
             {"schema": Manifest.model_json_schema(), "context": cleaned, "rules": rules, "contract": contract},
@@ -163,26 +276,22 @@ async def build_modular(db, order, product_id, version, mold, contract, call, re
         state = await subdivision.restore_state(store, base_plan, ids, rules, context, contract)
         while True:
             ordered = state.plan.ordered(ids)
-            signatures = {c.name: c.model_dump() for c in ordered}
             sources = {}
             hashes = {}
+            proposed_snapshot = _semantic_snapshot(state.plan, ids, rules, contract, context, scope)
+            reusable = _reusable_components(previous_snapshot, proposed_snapshot, scope)
             try:
                 for component in ordered:
                     name = component.name
-                    data = {
-                        "function": signatures[name],
-                        "dependencies": [signatures[d] for d in component.needs],
-                        "rules": [rules[k] for k in component.rules],
-                        "contract": contract, "context": context,
-                    }
+                    data = build_component_context(component, state.plan, rules, contract, context)
                     dependencies = {d: hashes[d] for d in component.needs}
                     source = await generate(
                         store, name, GENERATE, data, lambda text, component=component: validate_function(text, component),
-                        budget, record, active=previous, inputs=dependencies,
-                        generation=state.generations.get(name, 0),
+                        budget, record, active=previous if name in reusable else None,
+                        inputs=dependencies, generation=state.generations.get(name, 0),
                     )
                     sources[name] = source
-                    hashes[name] = digest([data, dependencies, source])
+                    hashes[name] = _semantic_digest([data, dependencies, source])
                 break
             except ComponentExhausted as exc:
                 if not repeated_truncation(exc.outcomes):
@@ -193,6 +302,8 @@ async def build_modular(db, order, product_id, version, mold, contract, call, re
         candidate = assemble(product_id, version, ids, sources.values())
         validate_decision_source(candidate, product_id=product_id, version=version, rule_ids=ids,
                                  mold=mold, contract=contract)
+        snapshot = _semantic_snapshot(state.plan, ids, rules, contract, context, scope)
+        await store.save(SNAPSHOT_COMPONENT, SNAPSHOT_FINGERPRINT, encode(snapshot))
         await store.assembled(hashlib.sha256(candidate.encode()).hexdigest())
         metadata = {"workflow": "sqlite-v1", "build_id": store.build, "components": list(sources)}
         if state.revisions:

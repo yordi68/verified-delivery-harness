@@ -24,9 +24,11 @@ on a local filesystem and is unsuitable for a distributed worker pool.
 
 The worker creates implementation_builds, implementation_components and
 implementation_attempts on first use. The manifest is the @manifest checkpoint.
-The attempt ID joins each call to model_calls. A short transaction records
-the attempt result and its validated source together. No database transaction
-is held during generation. Keep this database private with the rest of the workspace.
+Each completed build also stores a compact semantic snapshot checkpoint for
+change-order comparison. The attempt ID joins each call to model_calls. A short
+transaction records the attempt result and its validated source together. No
+database transaction is held during generation. Keep this database private with
+the rest of the workspace.
 
 Re-entering the same build with identical inputs reuses verified checkpoints.
 This does not reopen a terminal order. A pending attempt after process death
@@ -34,10 +36,15 @@ blocks automatic replay. Reconcile it against model_calls and provider usage
 before authorizing any recovery. No automatic reconciliation is implemented.
 An assembled candidate that fails behavioral checks still requires intervention.
 
-For a change order, only a matching function from the same run and product's
-active version is eligible. Changed inputs and transitive dependency fingerprints
-invalidate reuse. A new graph, global context or contract change may rebuild
-everything. Manifest quality and behavioral correctness need real-model testing.
+For a change order, only a matching function from the same client, run and
+product's active version is eligible. Semantic change-impact analysis gates
+reuse by component, excluding timestamps and version metadata; component
+checkpoint fingerprints still verify the exact sliced inputs. Rule values,
+precedence, tool schemas, shared constraints, dependency changes and
+added/removed rules invalidate conservatively. Missing, corrupt or ambiguous
+prior snapshots regenerate without reuse. Each component receives sliced
+contract/context data, including components created by subdivision. Manifest
+quality and behavioral correctness need real-model testing.
 
 ## Local verification and rollback
 

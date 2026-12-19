@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from harness.implementation.impact import _clean as _semantic_clean
 from harness.implementation.manifest import Manifest, digest, encode
 from harness.redaction import redact_text
 
@@ -118,7 +119,7 @@ def _descriptor(plan, failed, rules, context, contract):
     parent = plan_digest(plan)
     name = f"@revision-{REVISION_VERSION}-{parent[:24]}-{failed}"
     data = _revision_payload(plan, failed, rules, context, contract)
-    fingerprint = digest([REVISE, data, None])
+    fingerprint = digest(_semantic_clean([REVISE, data, None]))
     return name, fingerprint, data
 
 
