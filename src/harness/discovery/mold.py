@@ -356,6 +356,39 @@ def _condition_from_window_values(field: str, raw: Any) -> dict[str, Any] | None
     }
 
 
+def _rule_disclaims_approval(statement: str) -> bool:
+    text = str(statement or "").lower()
+    negative = bool(
+        re.search(
+            r"\b(?:never\s+(?:needs?|requires?)\s+(?:any\s+)?approval|"
+            r"does\s+not\s+need\s+(?:any\s+)?approval|"
+            r"doesn't\s+need\s+(?:any\s+)?approval|"
+            r"no\s+approval\s+(?:is\s+)?(?:required|needed)|"
+            r"exempt\s+from\s+approval)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+    if not negative:
+        return False
+    affirmative = bool(
+        re.search(
+            r"\b(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|at\s+least)\b"
+            r"[^.;\n]{0,60}\b(?:needs?|requires?)\s+approval\b",
+            text,
+            re.IGNORECASE,
+        )
+    ) or bool(
+        re.search(
+            r"\b(?:needs?|requires?)\s+approval\b[^.;\n]{0,60}"
+            r"\b(?:above|over|more\s+than|greater\s+than|exceeds?|exceeding|at\s+least)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+    return not affirmative
+
+
 def _derive_condition(category: str, statement: str, structured_facts: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(structured_facts, dict):
         return None
@@ -363,6 +396,8 @@ def _derive_condition(category: str, statement: str, structured_facts: dict[str,
         return copy.deepcopy(structured_facts["condition"])
     cat = str(category or "").lower()
     text = str(statement or "").lower()
+    if _rule_disclaims_approval(statement):
+        return None
     if cat == "approvals" or "approval" in text:
         inclusive = _truthy_bool(structured_facts.get("inclusive", structured_facts.get("boundary_inclusive")))
         for key in (
@@ -436,6 +471,8 @@ def _derive_condition(category: str, statement: str, structured_facts: dict[str,
 def _derive_action(category: str, statement: str) -> str | None:
     cat = str(category or "").lower()
     text = str(statement or "").lower()
+    if _rule_disclaims_approval(statement):
+        return None
     if cat == "approvals" or ("approval" in text and any(w in text for w in ("above", "over", "wait", "requires approval"))):
         return "request_approval"
     if cat == "escalation" or "hand to a person" in text or "hand off" in text:
