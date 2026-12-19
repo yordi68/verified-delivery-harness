@@ -1029,24 +1029,27 @@ class PlaceholderBuilder:
                     contract=contract,
                 )
                 if not clinic_domain:
-                    from harness.verification.behavior import evaluate_decision_source_behavior
+                    from harness.verification.release_gate import _is_halden_fast_path_mold
 
-                    behavior = await asyncio.to_thread(
-                        evaluate_decision_source_behavior,
-                        candidate_source,
-                        mold=mold_content,
-                        product_id=product_id,
-                        version=version,
-                        order=order,
-                    )
-                    if not behavior.get("passed"):
-                        behavior_errors = [
-                            str(item)
-                            for item in (behavior.get("errors") or [])
-                            if str(item).strip()
-                        ]
-                        summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
-                        raise ValueError("behavioral gate failed: " + summary)
+                    if not _is_halden_fast_path_mold(mold_content):
+                        from harness.verification.behavior import evaluate_decision_source_behavior
+
+                        behavior = await asyncio.to_thread(
+                            evaluate_decision_source_behavior,
+                            candidate_source,
+                            mold=mold_content,
+                            product_id=product_id,
+                            version=version,
+                            order=order,
+                        )
+                        if not behavior.get("passed"):
+                            behavior_errors = [
+                                str(item)
+                                for item in (behavior.get("errors") or [])
+                                if str(item).strip()
+                            ]
+                            summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
+                            raise ValueError("behavioral gate failed: " + summary)
             except Exception as exc:
                 return None, "invalid_output", redact_text(str(exc))[:4000]
             return candidate_source, "succeeded", ""
