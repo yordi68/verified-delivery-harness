@@ -1672,6 +1672,8 @@ def _matches_approval_limit_rule(rule: dict[str, Any]) -> bool:
         return False
     if category == "duplicate_events":
         return False
+    if _rule_disclaims_approval(statement):
+        return False
     if re.search(r"\barriv(?:e|es|ed)\s+twice\b|\bduplicate(?:s|d)?\b|\bprocessed\s+twice\b", text):
         return False
 
@@ -3317,6 +3319,8 @@ def build_change_mold(
                         if old_limit is not None and int_value == old_limit and not replaced:
                             new_amounts.append(new_limit_cents)
                             replaced = True
+                        elif old_limit is not None and int_value == old_limit + 1:
+                            new_amounts.append(new_limit_cents + 1)
                         else:
                             new_amounts.append(value)
                     if not replaced:
