@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import Mapping
 
-from harness.builders.product_codegen import _mold_for_prompt, validate_decision_source
-from harness.implementation import subdivision
+from harness.builders.product_codegen import (
+    _mold_for_prompt,
+    is_clinic_mold,
+    validate_decision_source,
+)
+from harness.implementation import repair, subdivision
 from harness.implementation.checkpoints import checkpoints
 from harness.implementation.context import build_component_context
 from harness.implementation.impact import _clean as _semantic_clean, analyze_change_impact
@@ -245,7 +250,10 @@ async def subdivide_component(store, state, failed, ids, rules, context, contrac
     )
 
 
-async def build_modular(db, order, product_id, version, mold, contract, call, record, attempts):
+async def build_modular(
+    db, order, product_id, version, mold, contract, call, record, attempts,
+    *, behavior_check=None,
+):
     ids = contract["rule_ids"]
     cleaned = redact_obj(_mold_for_prompt(mold, contract))
     rules = {str(rule["id"]): rule for rule in cleaned.pop("rules", [])}
@@ -299,13 +307,206 @@ async def build_modular(db, order, product_id, version, mold, contract, call, re
                 state = await subdivide_component(
                     store, state, exc.name, ids, rules, context, contract, budget, record
                 )
-        candidate = assemble(product_id, version, ids, sources.values())
+
+        if behavior_check is None:
+            async def behavior_check(candidate_source):
+                if is_clinic_mold(mold):
+                    return None
+                from harness.verification.release_gate import _is_halden_fast_path_mold
+
+                if _is_halden_fast_path_mold(mold):
+                    return None
+                from harness.verification.behavior import evaluate_decision_source_behavior
+
+                result = await asyncio.to_thread(
+                    evaluate_decision_source_behavior,
+                    candidate_source,
+                    mold=mold,
+                    product_id=product_id,
+                    version=version,
+                    order=order,
+                )
+                if not isinstance(result, dict):
+                    raise repair.UnsafeRepairCandidate(
+                        "behavioral preflight returned an invalid result"
+                    )
+                return result
+
+        async def check_behavior(candidate_source):
+            if not callable(behavior_check):
+                raise repair.UnsafeRepairCandidate("behavioral preflight is not callable")
+            try:
+                result = await behavior_check(candidate_source)
+            except repair.BehaviorRepairError:
+                raise
+            except Exception as exc:
+                raise repair.UnsafeRepairCandidate(
+                    "behavioral preflight failed: " + redact_text(str(exc))[:300]
+                ) from None
+            if result is None:
+                return None
+            if not isinstance(result, Mapping) or not isinstance(result.get("passed"), bool):
+                raise repair.UnsafeRepairCandidate(
+                    "behavioral preflight returned an invalid result"
+                )
+            return dict(result)
+
+        selected_sources = dict(sources)
+        candidate = assemble(product_id, version, ids, selected_sources.values())
         validate_decision_source(candidate, product_id=product_id, version=version, rule_ids=ids,
                                  mold=mold, contract=contract)
+        behavior = await check_behavior(candidate)
+        repair_rounds = 0
+        repair_progress = []
+        repair_attempt_ids = []
+        regenerated_all = set()
+        while behavior is not None and behavior.get("passed") is False:
+            if repair_rounds >= repair.MAX_REPAIR_ROUNDS:
+                failed = [
+                    str(item) for item in (behavior.get("failed_rule_ids") or [])
+                    if str(item).strip()
+                ]
+                detail = f" ({', '.join(failed[:8])})" if failed else ""
+                raise repair.RepairExhausted(
+                    "behavioral gate failed after "
+                    f"{repair.MAX_REPAIR_ROUNDS} bounded repair rounds{detail}"
+                )
+            repair_rounds += 1
+            try:
+                attribution = repair.attribute_behavior_failure(
+                    behavior, state.plan, ids, rules
+                )
+            except repair.BehaviorRepairError:
+                raise
+            except Exception as exc:
+                raise repair.UnsafeAttribution(
+                    "behavioral repair attribution failed: "
+                    + redact_text(str(exc))[:200]
+                ) from None
+            ordered = state.plan.ordered(ids)
+            data_by_name = {}
+            current_hashes = {}
+            for component in ordered:
+                data = build_component_context(component, state.plan, rules, contract, context)
+                dependencies = {d: current_hashes[d] for d in component.needs}
+                data_by_name[component.name] = data
+                current_hashes[component.name] = _semantic_digest(
+                    [data, dependencies, selected_sources[component.name]]
+                )
+            affected = set(attribution.affected)
+            regenerated_now = []
+            for component in ordered:
+                name = component.name
+                if name not in affected:
+                    continue
+                base_data = data_by_name[name]
+                dependencies = {d: current_hashes[d] for d in component.needs}
+                repair_data = repair.build_repair_data(
+                    base_data,
+                    component_name=name,
+                    round_number=repair_rounds,
+                    attribution=attribution,
+                    previous_source=selected_sources[name],
+                )
+                checkpoint = repair.checkpoint_name(repair_rounds, name)
+                try:
+                    source = await generate(
+                        store, checkpoint, repair.repair_instructions(GENERATE),
+                        repair_data,
+                        lambda text, component=component: validate_function(text, component),
+                        budget, record, inputs=dependencies,
+                    )
+                except ComponentExhausted as exc:
+                    raise repair.UnsafeRepairCandidate(
+                        f"behavioral repair rejected unsafe candidate for component "
+                        f"{name}: {exc.outcome}"
+                    ) from None
+                selected_sources[name] = source
+                current_hashes[name] = _semantic_digest([base_data, dependencies, source])
+                regenerated_now.append(name)
+            candidate = assemble(product_id, version, ids, selected_sources.values())
+            try:
+                validate_decision_source(
+                    candidate, product_id=product_id, version=version,
+                    rule_ids=ids, mold=mold, contract=contract,
+                )
+            except Exception as exc:
+                raise repair.UnsafeRepairCandidate(
+                    "behavioral repair produced an unsafe candidate: "
+                    + redact_text(str(exc))[:300]
+                ) from None
+            next_behavior = await check_behavior(candidate)
+            if next_behavior is None:
+                raise repair.UnsafeRepairCandidate(
+                    "behavioral preflight became unavailable during repair"
+                )
+            behavior = next_behavior
+            round_names = {
+                repair.checkpoint_name(repair_rounds, name) for name in affected
+            }
+            attempt_ids = []
+            for entry in attempts:
+                if not isinstance(entry, Mapping):
+                    continue
+                if str(entry.get("component") or "") not in round_names:
+                    continue
+                attempt_id = entry.get("attempt_id")
+                if isinstance(attempt_id, str) and attempt_id and attempt_id not in attempt_ids:
+                    attempt_ids.append(attempt_id)
+            candidate_sha = hashlib.sha256(candidate.encode()).hexdigest()
+            progress = repair.build_progress_record(
+                round_number=repair_rounds,
+                attribution=attribution,
+                regenerated_components=regenerated_now,
+                reused_components=[
+                    component.name for component in ordered
+                    if component.name not in affected
+                ],
+                attempt_ids=attempt_ids,
+                candidate_sha256=candidate_sha,
+                behavior=behavior,
+            )
+            await store.save(
+                repair.progress_checkpoint_name(repair_rounds),
+                repair.progress_fingerprint(repair_rounds, attribution, candidate_sha),
+                encode(progress),
+            )
+            repair_progress.append(progress)
+            for item in attempt_ids:
+                if item not in repair_attempt_ids:
+                    repair_attempt_ids.append(item)
+            regenerated_all.update(regenerated_now)
+
         snapshot = _semantic_snapshot(state.plan, ids, rules, contract, context, scope)
         await store.save(SNAPSHOT_COMPONENT, SNAPSHOT_FINGERPRINT, encode(snapshot))
-        await store.assembled(hashlib.sha256(candidate.encode()).hexdigest())
-        metadata = {"workflow": "sqlite-v1", "build_id": store.build, "components": list(sources)}
+        final_sha = hashlib.sha256(candidate.encode()).hexdigest()
+        if repair_rounds:
+            summary = repair.build_summary_record(
+                rounds=repair_rounds,
+                progress=repair_progress,
+                attempt_ids=repair_attempt_ids,
+                source_sha256=final_sha,
+            )
+            await store.save(
+                repair.summary_checkpoint_name(),
+                repair.summary_fingerprint(repair_rounds, repair_attempt_ids, final_sha),
+                encode(summary),
+            )
+        await store.assembled(final_sha)
+        metadata = {
+            "workflow": "sqlite-v1",
+            "build_id": store.build,
+            "components": list(selected_sources),
+            "behavior_repair": {
+                "schema": repair.SUMMARY_SCHEMA,
+                "rounds": repair_rounds,
+                "max_rounds": repair.MAX_REPAIR_ROUNDS,
+                "attempt_ids": list(repair_attempt_ids),
+                "attempt_count": len(repair_attempt_ids),
+                "round_history": repair_progress,
+                "regenerated_components": sorted(regenerated_all),
+            },
+        }
         if state.revisions:
             metadata["subdivisions"] = state.revisions
         return candidate, metadata

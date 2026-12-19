@@ -1025,6 +1025,27 @@ class PlaceholderBuilder:
                 )
             raise BuilderError(f"code generation model call failed: {last_error}") from None
 
+        async def evaluate_behavior_preflight(candidate_source: str) -> dict[str, Any] | None:
+            if clinic_domain:
+                return None
+            from harness.verification.release_gate import _is_halden_fast_path_mold
+
+            if _is_halden_fast_path_mold(mold_content):
+                return None
+            from harness.verification.behavior import evaluate_decision_source_behavior
+
+            behavior = await asyncio.to_thread(
+                evaluate_decision_source_behavior,
+                candidate_source,
+                mold=mold_content,
+                product_id=product_id,
+                version=version,
+                order=order,
+            )
+            if not isinstance(behavior, dict):
+                raise ValueError("behavioral preflight returned an invalid result")
+            return behavior
+
         async def validate_candidate_source(candidate_source: str) -> None:
             validate_decision_source(
                 candidate_source,
@@ -1034,28 +1055,17 @@ class PlaceholderBuilder:
                 mold=mold_content,
                 contract=contract,
             )
-            if not clinic_domain:
-                from harness.verification.release_gate import _is_halden_fast_path_mold
-
-                if not _is_halden_fast_path_mold(mold_content):
-                    from harness.verification.behavior import evaluate_decision_source_behavior
-
-                    behavior = await asyncio.to_thread(
-                        evaluate_decision_source_behavior,
-                        candidate_source,
-                        mold=mold_content,
-                        product_id=product_id,
-                        version=version,
-                        order=order,
-                    )
-                    if not behavior.get("passed"):
-                        behavior_errors = [
-                            str(item)
-                            for item in (behavior.get("errors") or [])
-                            if str(item).strip()
-                        ]
-                        summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
-                        raise ValueError("behavioral gate failed: " + summary)
+            behavior = await evaluate_behavior_preflight(candidate_source)
+            if behavior is None:
+                return
+            if not behavior.get("passed"):
+                behavior_errors = [
+                    str(item)
+                    for item in (behavior.get("errors") or [])
+                    if str(item).strip()
+                ]
+                summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
+                raise ValueError("behavioral gate failed: " + summary)
 
         async def classify_candidate(parsed: dict[str, Any]) -> tuple[str | None, str, str]:
             if is_model_output_truncated(
@@ -1109,12 +1119,22 @@ class PlaceholderBuilder:
                 source, implementation = await build_modular(
                     self.db, order, product_id, version, mold_content, contract,
                     call_with_fallback, save_component_attempt, attempts,
+                    behavior_check=evaluate_behavior_preflight,
                 )
                 await validate_candidate_source(source)
             except Exception as exc:
                 raise BuilderError("SQLite implementation failed: " + redact_text(str(exc))[:300]) from None
             first_outcome = "succeeded"
-            repair_attempts = sum(a["outcome"] in {"truncated", "invalid_output"} for a in attempts)
+            behavior_summary = implementation.get("behavior_repair")
+            if not isinstance(behavior_summary, dict):
+                behavior_summary = {}
+            behavior_rounds = behavior_summary.get("rounds")
+            if not isinstance(behavior_rounds, int) or isinstance(behavior_rounds, bool) or behavior_rounds < 0:
+                behavior_rounds = 0
+            repair_attempts = (
+                sum(a["outcome"] in {"truncated", "invalid_output"} for a in attempts)
+                + behavior_rounds
+            )
         else:
             parsed = await call_with_fallback(messages)
             source, first_outcome, first_error = await classify_candidate(parsed)
@@ -1208,6 +1228,13 @@ class PlaceholderBuilder:
             "decision_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest(),
         }
         metadata.update(implementation)
+        if isinstance(implementation.get("behavior_repair"), dict):
+            metadata["behavior_repair_rounds"] = int(
+                implementation["behavior_repair"].get("rounds") or 0
+            )
+            metadata["behavior_repair_attempts"] = int(
+                implementation["behavior_repair"].get("attempt_count") or 0
+            )
         if repair_attempts:
             metadata["repair_attempts"] = repair_attempts
         if error_text:
