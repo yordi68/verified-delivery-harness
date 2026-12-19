@@ -510,6 +510,8 @@ def test_public_contract_distinguishes_intents_and_read_write_classification():
     customer = policy["customer_request"]
     assert set(customer["allowed_mutating_tools"]) == {
         "helpdesk_merge",
+        "helpdesk_reply",
+        "helpdesk_set_status",
         "orders_update_address",
         "payments_issue_credit",
         "payments_refund",
@@ -518,7 +520,6 @@ def test_public_contract_distinguishes_intents_and_read_write_classification():
     }
     assert "kitchen_file_packing_report" not in customer["allowed_mutating_tools"]
     assert "subscription_swap" not in customer["allowed_mutating_tools"]
-    assert "helpdesk_set_status" not in customer["allowed_mutating_tools"]
     assert {"helpdesk_get_ticket", "orders_get", "payments_get", "kitchen_get_cutoffs"} <= set(
         customer["allowed_tools"]
     )

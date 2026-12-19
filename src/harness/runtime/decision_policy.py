@@ -2273,7 +2273,7 @@ def _statement_is_actionable(
             return True
         if first_token in {
             "give", "issue", "grant", "use", "call", "check", "file", "reply",
-            "merge", "set", "send", "notify", "cancel", "skip", "pause", "swap",
+            "merge", "set", "send", "sign", "notify", "cancel", "skip", "pause", "swap",
             "update", "change", "dispatch", "book", "schedule", "apply", "process",
             "complete", "create", "mark", "record", "route", "assign", "escalate",
             "waitlist", "open", "close", "solve", "delete", "remove", "charge",
@@ -2282,10 +2282,17 @@ def _statement_is_actionable(
         }:
             return True
     if re.search(
-        r"(?:^|[,;.!?]\s+)(?:merge|reply|set|send|file|use|call|give|issue|grant|refund|credit|"
+        r"(?:^|[,;.!?]\s+)(?:merge|reply|set|send|sign|file|use|call|give|issue|grant|refund|credit|"
         r"cancel|skip|pause|swap|update|change|dispatch|book|schedule|notify|confirm|remind|"
         r"check|verify|apply|process|complete|create|mark|record|route|assign|escalate|waitlist|"
         r"open|close|solve|charge|pay|approve|reject|waive)\b",
+        lower,
+    ):
+        return True
+    if re.search(
+        r"\b(?:are|is|include|includes|handle|handles|cover|covers)\b(?:\W+\w+){0,4}\W+"
+        r"(?:skips?|pauses?|cancels?|cancellations?|swaps?|changes?|refunds?|credits?|"
+        r"replies|merges?|address\s+changes?)\b",
         lower,
     ):
         return True
@@ -3325,6 +3332,18 @@ def derive_action_intent_policy(
                     if rule_id and rule_id not in existing["rule_ids"]:
                         existing["rule_ids"].append(rule_id)
                     existing["conditional"] = bool(existing.get("conditional")) and conditional
+    if any(
+        tool in allowed_mutating
+        and any(
+            token in tool.lower()
+            or token in str(profiles.get(tool, {}).get("description") or "").lower()
+            for token in ("ticket", "helpdesk", "hdesk")
+        )
+        for tool in mutating_tools
+    ):
+        for tool in mutating_tools:
+            if _ticket_companion_role(tool, profiles.get(tool)):
+                allowed_mutating.add(tool)
     _attach_constraints(
         non_positive_infos,
         positive_pairs,
