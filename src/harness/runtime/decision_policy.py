@@ -3914,6 +3914,10 @@ def _narrow_active_tools(
             for tool in link.get("tools") or []:
                 if isinstance(tool, str) and tool:
                     meta_tools.add(tool)
+    profiles = intent.get("profiles") if isinstance(intent.get("profiles"), dict) else {}
+    for tool in allowed:
+        if _ticket_companion_role(tool, profiles.get(tool)):
+            meta_tools.add(tool)
     if not any_trigger:
         return None
     if not matched and not meta_tools:
