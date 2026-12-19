@@ -3920,7 +3920,7 @@ def _narrow_active_tools(
             meta_tools.add(tool)
     if not any_trigger:
         return None
-    if not matched and not meta_tools:
+    if not matched:
         return None
     active = [
         tool
