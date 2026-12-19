@@ -3161,6 +3161,39 @@ def _validate_sample_behavior(
     request_id = "probe-1"
     policy = derive_mold_policy(mold_dict)
     action_context = _derive_action_validation_context(mold_dict, contract)
+
+    def _approval_required_tools_for(kind: str, amount: int) -> set[str]:
+        kind_profile = (action_context.get("kinds") or {}).get(kind) or {}
+        kind_policy = kind_profile.get("policy") if isinstance(kind_profile, dict) else {}
+        if not isinstance(kind_policy, dict):
+            kind_policy = {}
+        required = {
+            str(tool)
+            for tool in (kind_policy.get("approval_required_tools") or [])
+            if isinstance(tool, str) and tool.strip()
+        }
+        for action in kind_policy.get("rule_actions") or []:
+            if not isinstance(action, dict) or not action.get("requires_approval"):
+                continue
+            limit = action.get("approval_limit_cents")
+            days = action.get("approval_days")
+            applies = True
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+                applies = (
+                    amount >= limit
+                    if action.get("approval_inclusive")
+                    else amount > limit
+                )
+            elif days is not None and not isinstance(days, bool):
+                applies = True
+            if applies:
+                required.update(
+                    str(tool)
+                    for tool in (action.get("tools") or [])
+                    if isinstance(tool, str) and tool.strip()
+                )
+        return required
+
     raw_threshold = policy.get("approval_amount_cents")
     amount_threshold: int | None = None
     if isinstance(raw_threshold, int) and not isinstance(raw_threshold, bool) and raw_threshold > 0:
@@ -3322,8 +3355,10 @@ def _validate_sample_behavior(
                 for action in over_actions
                 if _is_approval_request_tool_name(action.get("tool"))
             ]
+            required_over_tools = _approval_required_tools_for(kind, over_amount)
             if any(
-                not _is_approval_request_tool_name(action.get("tool"))
+                str(action.get("tool") or "") in required_over_tools
+                and not _is_approval_request_tool_name(action.get("tool"))
                 and not _is_ticket_companion_tool(action.get("tool"))
                 for action in over_actions
             ):
@@ -3381,7 +3416,8 @@ def _validate_sample_behavior(
                 if isinstance(action, dict)
             ]
             if any(
-                not _is_approval_request_tool_name(action.get("tool"))
+                str(action.get("tool") or "") in required_over_tools
+                and not _is_approval_request_tool_name(action.get("tool"))
                 and not _is_ticket_companion_tool(action.get("tool"))
                 for action in rejected_actions
             ):
