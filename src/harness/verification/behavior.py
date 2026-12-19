@@ -6096,6 +6096,21 @@ async def probe_remote_practice(
     if not selected:
         result["reason"] = "no_mutating_actions_from_candidate"
         return result
+    def _is_unknown_subject_error(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return any(
+            marker in text
+            for marker in (
+                "_unknown",
+                "unknown_ticket",
+                "unknown_order",
+                "unknown_subscription",
+                "not_found",
+                "not found",
+                "does not exist",
+            )
+        )
+
     async def _practice_retry(call: Any, attempts: int = 3) -> tuple[Any, Exception | None]:
         last_exc: Exception | None = None
         for attempt in range(1, attempts + 1):
@@ -6103,18 +6118,7 @@ async def probe_remote_practice(
                 return await call(), None
             except Exception as exc:  # noqa: BLE001 - transport/tool failure
                 last_exc = exc
-                text = str(exc).lower()
-                if any(
-                    marker in text
-                    for marker in (
-                        "ticket_unknown",
-                        "order_unknown",
-                        "unknown_ticket",
-                        "unknown_order",
-                        "not_found",
-                        "does not exist",
-                    )
-                ):
+                if _is_unknown_subject_error(exc):
                     return None, exc
                 if attempt < attempts:
                     await asyncio.sleep(2.0 * attempt)
@@ -6139,18 +6143,7 @@ async def probe_remote_practice(
                     lambda tool=tool, arguments=arguments: client.call_tool(tool, arguments)
                 )
                 if action_exc is not None:
-                    text = str(action_exc).lower()
-                    if any(
-                        marker in text
-                        for marker in (
-                            "ticket_unknown",
-                            "order_unknown",
-                            "unknown_ticket",
-                            "unknown_order",
-                            "not_found",
-                            "does not exist",
-                        )
-                    ):
+                    if _is_unknown_subject_error(action_exc):
                         skipped_actions += 1
                         continue
                     raise action_exc
