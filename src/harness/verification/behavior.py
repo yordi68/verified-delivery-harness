@@ -2417,6 +2417,11 @@ def _generate_multi_intent_probes(
             elif ticket_like:
                 payload["ticket_id"] = ticket_id
                 payload["order_id"] = order_id
+                subscription_intent = (
+                    tool_lower.startswith("subscription")
+                    or "_subscription" in tool_lower
+                    or tool_lower.startswith("orders_get_subscription")
+                )
                 if days_threshold is not None:
                     primary_props = _tool_schema_for(primary_tool, schemas).get(
                         "properties"
@@ -2499,6 +2504,11 @@ def _generate_multi_intent_probes(
                 scenario_days: int | None = days_ahead,
                 order_packed: bool = False,
             ) -> dict[str, Any]:
+                order_delivered_at = (
+                    _iso(base_time - timedelta(days=4))
+                    if subscription_intent
+                    else delivered_at
+                )
                 return _build_intent_lookup_catalog(
                     read_only_tools=read_only_tools,
                     schemas=schemas,
@@ -2513,7 +2523,7 @@ def _generate_multi_intent_probes(
                     base_amount=scenario_amount,
                     ticket_text=ticket_text,
                     duplicate=duplicate,
-                    delivered_at=delivered_at,
+                    delivered_at=order_delivered_at,
                     subscription_delivered_at=subscription_delivered_at,
                     cutoff_time=cutoff_time,
                     days_ahead=scenario_days,
