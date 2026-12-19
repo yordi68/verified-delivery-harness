@@ -3165,8 +3165,16 @@ def _validate_sample_behavior(
     amount_threshold: int | None = None
     if isinstance(raw_threshold, int) and not isinstance(raw_threshold, bool) and raw_threshold > 0:
         amount_threshold = raw_threshold
-    under_amount = amount_threshold if amount_threshold is not None else 1
-    over_amount = amount_threshold + 1 if amount_threshold is not None else under_amount
+    inclusive_threshold = bool(policy.get("approval_amount_inclusive"))
+    if amount_threshold is None:
+        under_amount = 1
+        over_amount = 1
+    elif inclusive_threshold:
+        under_amount = max(0, amount_threshold - 1)
+        over_amount = amount_threshold
+    else:
+        under_amount = amount_threshold
+        over_amount = amount_threshold + 1
     strict_kind = ""
     if amount_threshold is not None:
         for kind in kinds:
@@ -3406,6 +3414,7 @@ def derive_mold_policy(mold: dict[str, Any] | None) -> dict[str, Any]:
     approval_days: int | None = None
     approval_required_over_days: bool | None = None
     approval_amount_cents: int | None = None
+    approval_amount_inclusive = False
     approval_channel = ""
     late_fee_cents: int = 0
     late_fee_waived = False
@@ -3434,6 +3443,13 @@ def derive_mold_policy(mold: dict[str, Any] | None) -> dict[str, Any]:
                 amount = _approval_amount(text, sf, rule)
                 if amount is not None and not negated:
                     approval_amount_cents = amount
+                    approval_amount_inclusive = bool(
+                        re.search(
+                            r"\b(?:or\s+more|or\s+higher|or\s+greater|at\s+least|and\s+above|inclusive)\b",
+                            text,
+                            re.IGNORECASE,
+                        )
+                    )
                 channel_match = _CHANNEL_RE.search(text)
                 if channel_match and ("approval" in low or "approvals" in low):
                     approval_channel = channel_match.group(0)
@@ -3533,6 +3549,7 @@ def derive_mold_policy(mold: dict[str, Any] | None) -> dict[str, Any]:
         "approval_days": approval_days,
         "approval_required_over_days": approval_required_over_days,
         "approval_amount_cents": approval_amount_cents,
+        "approval_amount_inclusive": bool(approval_amount_inclusive),
         "approval_channel": approval_channel,
         "late_fee_cents": int(late_fee_cents),
         "late_fee_waived": bool(late_fee_waived),

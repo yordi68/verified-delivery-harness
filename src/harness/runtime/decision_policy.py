@@ -2174,6 +2174,13 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
         "limit_cents": limit,
         "days": days,
         "channel": channel,
+        "inclusive": bool(
+            re.search(
+                r"\b(?:or\s+more|or\s+higher|or\s+greater|at\s+least|and\s+above|inclusive)\b",
+                rule_text,
+                re.IGNORECASE,
+            )
+        ),
         "rejectable": bool(re.search(r"\b(?:approv|reject|deny|decline)\w*\b", rule_text, re.IGNORECASE)),
     }
 
@@ -3248,15 +3255,26 @@ def derive_action_intent_policy(
                     for lookup in required_lookups:
                         if lookup not in bucket:
                             bucket.append(lookup)
-                if approval_details["requires_approval"]:
-                    if approval_details["limit_cents"] is not None or approval_details["days"] is not None:
-                        threshold_approval_tools.add(tool)
-                    elif not re.search(
+                conditional_office = bool(
+                    re.search(
                         r"\b(?:office\s+customers?|customer\s+ids?\s+starting|"
                         r"on\s+an?\s+office\s+order|for\s+office\s+orders?)\b",
                         statement_text,
                         re.IGNORECASE,
-                    ):
+                    )
+                )
+                if (
+                    conditional_office
+                    and approval_details["requires_approval"]
+                    and approval_details["limit_cents"] is None
+                    and approval_details["days"] is None
+                ):
+                    approval_details = dict(approval_details)
+                    approval_details["requires_approval"] = False
+                if approval_details["requires_approval"]:
+                    if approval_details["limit_cents"] is not None or approval_details["days"] is not None:
+                        threshold_approval_tools.add(tool)
+                    elif not conditional_office:
                         direct_approval_tools.add(tool)
                     if rule_id:
                         approval_rules.append(
@@ -3289,6 +3307,7 @@ def derive_action_intent_policy(
                 "requires_approval": bool(approval_details["requires_approval"]),
                 "approval_limit_cents": approval_details.get("limit_cents"),
                 "approval_days": approval_details.get("days"),
+                "approval_inclusive": bool(approval_details.get("inclusive")),
                 "approval_channel": approval_details.get("channel") or "",
                 "category": str(rule.get("category") or ""),
                 "triggers": list(triggers),

@@ -2443,8 +2443,12 @@ def _generate_multi_intent_probes(
             base_amount: int | None = None
             over_amount: int | None = None
             if limit is not None:
-                base_amount = int(limit)
-                over_amount = int(limit) + 1
+                if rule_action.get("approval_inclusive"):
+                    base_amount = max(0, int(limit) - 1)
+                    over_amount = int(limit)
+                else:
+                    base_amount = int(limit)
+                    over_amount = int(limit) + 1
                 expected_main_amount = base_amount
                 expected_over_amount = over_amount
             elif money:
