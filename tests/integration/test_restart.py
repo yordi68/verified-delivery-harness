@@ -228,7 +228,7 @@ async def test_concurrent_duplicate_submit_orders_create_one_order(tmp_path):
         await db.close()
 
 
-async def test_world_notification_failure_marks_order_failed(tmp_path):
+async def test_unreachable_world_marks_order_failed_at_discovery(tmp_path):
     work = tmp_path / "work"
     dead_port = free_port()
     payload = {
@@ -286,4 +286,5 @@ async def test_world_notification_failure_marks_order_failed(tmp_path):
     stages_path = work / "ledger" / "run-fail" / "stages.jsonl"
     stages = [json.loads(line) for line in stages_path.read_text(encoding="utf-8").splitlines()]
     assert stages[-1]["outcome"] == "failed"
-    assert stages[-1]["stage"] == "deploy"
+    # An unreachable world fails discovery before codegen can build an empty mold.
+    assert stages[-1]["stage"] == "discover"

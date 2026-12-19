@@ -58,6 +58,7 @@ from harness.integrations.world import (
     clock_from_view,
     normalize_world_view,
     world_client_from_order,
+    world_retry_delay,
 )
 from harness.redaction import REDACTED, redact_text
 from harness.storage.database import Database
@@ -147,6 +148,9 @@ class DiscoveryEngine:
             )
         )
 
+    async def _retry_sleep(self, delay: float) -> None:
+        await asyncio.sleep(delay)
+
     async def _call_with_retries(
         self,
         label: str,
@@ -164,11 +168,11 @@ class DiscoveryEngine:
                 if not retry_tool_error:
                     raise
                 if attempt < attempts:
-                    await asyncio.sleep(min(2.0, 0.4 * attempt))
+                    await self._retry_sleep(world_retry_delay(attempt))
             except Exception as exc:  # transport / protocol / client failure
                 last_exc = exc
                 if attempt < attempts:
-                    await asyncio.sleep(min(2.0, 0.4 * attempt))
+                    await self._retry_sleep(world_retry_delay(attempt))
         assert last_exc is not None
         raise WorldClientError(f"{label} failed after retries: {last_exc}") from last_exc
 
@@ -956,17 +960,14 @@ class DiscoveryEngine:
                     "world_brief", lambda: self._fetch_brief(client)
                 )
             except Exception as exc:
-                warnings.append(self._warning(order, f"world_brief failed: {exc}"))
-                brief = None
-                brief_event = "client_request"
-                brief_cid = await self._record_event(
-                    order,
-                    "client_request",
-                    data={
-                        "request_text": order.get("request_text"),
-                        "reason": "world unavailable",
-                    },
+                message = self._warning(
+                    order, f"world unavailable during discovery: {exc}"
                 )
+                logger.error(
+                    "discovery_world_unavailable",
+                    extra={"order_id": order_id, "error": message},
+                )
+                raise WorldClientError(message) from exc
             else:
                 brief_event = "world_brief"
                 brief_cid = await self._record_event(

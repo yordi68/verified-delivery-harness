@@ -18,7 +18,7 @@ from harness.config import Settings
 from harness.deployment.manager import DeploymentManager
 from harness.discovery.interviewer import DiscoveryEngine
 from harness.evidence.ledger import EvidenceLedger
-from harness.integrations.world import WorldClientError, world_client_from_order
+from harness.integrations.world import WorldClientError, world_client_from_order, world_retry_delay
 from harness.orchestration.stages import ensure_transition
 from harness.redaction import redact_text
 from harness.storage.database import Database
@@ -368,14 +368,15 @@ class Orchestrator:
         )
 
     async def _with_retries(self, label: str, fn: Callable[[], Awaitable[T]]) -> T:
+        attempts = max(1, int(self.settings.world_retries))
         last_exc: Exception | None = None
-        for attempt in range(1, max(1, self.settings.world_retries) + 1):
+        for attempt in range(1, attempts + 1):
             try:
                 return await fn()
             except Exception as exc:
                 last_exc = exc
-                if attempt < self.settings.world_retries:
-                    await asyncio.sleep(min(2.0, 0.4 * attempt))
+                if attempt < attempts:
+                    await asyncio.sleep(world_retry_delay(attempt))
         assert last_exc is not None
         raise WorldClientError(redact_text(f"{label} failed after retries: {last_exc}")) from last_exc
 
