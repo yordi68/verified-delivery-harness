@@ -5,12 +5,18 @@ import hashlib
 import json
 import keyword
 import symtable
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from harness.builders.product_codegen import _SAFE_BUILTINS, _validate_ast
 from harness.redaction import redact_text
+
+_SIMPLE_RULE_LIMIT = 2
+_COMPLEX_EVALUATE_LINE_LIMIT = 60
+_COMPLEX_EVALUATE_NODE_LIMIT = 320
+_FUNCTION_LINE_LIMIT = 300
+_FUNCTION_NODE_LIMIT = 1500
 
 
 def encode(value):
@@ -34,28 +40,68 @@ class Manifest(BaseModel):
     components: list[Component] = Field(min_length=1, max_length=24)
 
     def ordered(self, rule_ids):
-        by_name = {c.name: c for c in self.components}
-        if len(by_name) != len(self.components) or "evaluate" not in by_name:
+        raw_ids = list(rule_ids)
+        if any(not isinstance(rule_id, str) or not rule_id for rule_id in raw_ids):
+            raise ValueError("Rule IDs must be non-empty strings")
+        if len(set(raw_ids)) != len(raw_ids):
+            raise ValueError("Rule IDs must be unique")
+        ids = set(raw_ids)
+        by_name = {}
+        for component in self.components:
+            if component.name in by_name:
+                raise ValueError("Use unique function names and one evaluate entrypoint")
+            by_name[component.name] = component
+        if "evaluate" not in by_name:
             raise ValueError("Use unique function names and one evaluate entrypoint")
         covered = set()
         graph = {}
-        for name, c in by_name.items():
+        for name, component in sorted(by_name.items()):
             if keyword.iskeyword(name) or name in _SAFE_BUILTINS:
                 raise ValueError("Reserved function name")
-            if len(set(c.needs)) != len(c.needs) or not set(c.needs) <= by_name.keys():
+            if len(set(component.rules)) != len(component.rules):
+                raise ValueError("Component rules must be unique")
+            if len(set(component.needs)) != len(component.needs):
                 raise ValueError("Dependencies must be unique declared components")
-            covered.update(c.rules)
-            graph[name] = sorted(c.needs)
-        if covered != set(rule_ids):
-            raise ValueError("Cover every rule ID and only declared IDs")
-        order = list(TopologicalSorter(dict(sorted(graph.items()))).static_order())
+            if any(need not in by_name for need in component.needs):
+                raise ValueError("Dependencies must be unique declared components")
+            if name in component.needs:
+                raise ValueError("Circular dependency in components")
+            covered.update(component.rules)
+            graph[name] = sorted(component.needs)
+        unknown = covered - ids
+        if unknown:
+            raise ValueError("Unknown rule ID " + sorted(unknown)[0])
+        missing = ids - covered
+        if missing:
+            raise ValueError("Missing rule coverage " + sorted(missing)[0])
+        if len(ids) > _SIMPLE_RULE_LIMIT:
+            if len(by_name) < 2:
+                raise ValueError("Complex product requires modular components")
+            if not by_name["evaluate"].needs:
+                raise ValueError("Complex evaluate must delegate to components")
+            if not any(component.rules for name, component in by_name.items()
+                       if name != "evaluate"):
+                raise ValueError("Complex product requires component rule ownership")
+        try:
+            order = list(TopologicalSorter(graph).static_order())
+        except CycleError as exc:
+            raise ValueError("Circular dependency in components") from exc
         reachable = {"evaluate"}
-        for name in reversed(order):
-            if name in reachable:
-                reachable.update(graph[name])
-        if reachable != by_name.keys():
+        pending = ["evaluate"]
+        while pending:
+            current = pending.pop()
+            for dependency in graph[current]:
+                if dependency not in reachable:
+                    reachable.add(dependency)
+                    pending.append(dependency)
+        if reachable != set(by_name):
             raise ValueError("All functions must be reachable from evaluate")
-        return [by_name[n] for n in order]
+        return [
+            by_name[name].model_copy(
+                update={"rules": sorted(by_name[name].rules), "needs": graph[name]}
+            )
+            for name in order
+        ]
 
 
 def validate_function(text, component):
@@ -76,13 +122,27 @@ def validate_function(text, component):
     forbidden = (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.ClassDef,
                  ast.AsyncFunctionDef, ast.Yield, ast.YieldFrom)
     calls = set()
-    if not any(isinstance(node, ast.Return) for node in ast.walk(fn)):
+    if not any(isinstance(node, ast.Return) and node.value is not None for node in ast.walk(fn)):
         raise ValueError("Function must return a result")
     for node in ast.walk(fn):
         if isinstance(node, forbidden) or (isinstance(node, ast.FunctionDef) and node is not fn):
             raise ValueError("Unexpected statement in component")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             calls.add(node.func.id)
+            if node.func.id in component.needs:
+                if (len(node.args) != 2 or node.keywords
+                        or any(isinstance(arg, ast.Starred) for arg in node.args)):
+                    raise ValueError("Call declared dependencies with (delivery, facts)")
+    lines = source.count("\n") + 1
+    nodes = sum(1 for _ in ast.walk(fn))
+    if lines > _FUNCTION_LINE_LIMIT or nodes > _FUNCTION_NODE_LIMIT:
+        raise ValueError("Component function is too large")
+    if (component.name == "evaluate"
+            and len(set(component.rules)) > _SIMPLE_RULE_LIMIT):
+        if not component.needs:
+            raise ValueError("Complex evaluate must delegate to components")
+        if lines > _COMPLEX_EVALUATE_LINE_LIMIT or nodes > _COMPLEX_EVALUATE_NODE_LIMIT:
+            raise ValueError("Complex evaluate function is too large")
     scope = symtable.symtable(source, "component", "exec").get_children()[0]
     pending = [scope]
     while pending:
@@ -98,5 +158,7 @@ def validate_function(text, component):
 
 
 def assemble(product_id, version, rule_ids, sources):
-    return (f"PRODUCT_ID = {product_id!r}\nVERSION = {version!r}\nRULE_IDS = {tuple(rule_ids)!r}\n\n"
-            + "\n".join(sources))
+    ordered_rules = tuple(sorted(set(rule_ids)))
+    ordered_sources = sorted(sources)
+    return (f"PRODUCT_ID = {product_id!r}\nVERSION = {version!r}\nRULE_IDS = {ordered_rules!r}\n\n"
+            + "\n".join(ordered_sources))
