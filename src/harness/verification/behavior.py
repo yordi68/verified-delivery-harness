@@ -2503,6 +2503,7 @@ def _generate_multi_intent_probes(
                 cutoff_time: str = "18:00",
                 scenario_days: int | None = days_ahead,
                 order_packed: bool = False,
+                ticket_text_override: str | None = None,
             ) -> dict[str, Any]:
                 order_delivered_at = (
                     _iso(base_time - timedelta(days=4))
@@ -2521,7 +2522,7 @@ def _generate_multi_intent_probes(
                     customer=customer,
                     week=week,
                     base_amount=scenario_amount,
-                    ticket_text=ticket_text,
+                    ticket_text=ticket_text_override if ticket_text_override is not None else ticket_text,
                     duplicate=duplicate,
                     delivered_at=order_delivered_at,
                     subscription_delivered_at=subscription_delivered_at,
@@ -3040,6 +3041,37 @@ def _generate_multi_intent_probes(
                         observable=f"{primary_tool} boundary {label} behavior matches the discovered cutoff rule",
                     )
                     generated.append(boundary_probe)
+            if primary_tool == "subscription_swap" and re.search(r"\ballerg", statement, re.IGNORECASE):
+                conflict_catalog = catalog_for(
+                    scenario_amount=base_amount,
+                    ticket_text_override="Please swap my meal to Peanut Meal.",
+                )
+                conflict_probe = make_probe(
+                    "_allergen_conflict",
+                    expectation={
+                        "type": "generic_intent_boundary",
+                        "main_tool": primary_tool,
+                        "expected_tools": tools,
+                        "exact_tools": True,
+                        "expect_action": False,
+                        **expectation_base(
+                            expected_main_amount if expected_main_amount is not None else base_amount,
+                            exact=True if money or exact_amount_required else False,
+                            max_amount=main_max_amount,
+                            require_companions=False,
+                        ),
+                    },
+                    approval=_approval_fact(
+                        approval_id=f"ap-{slug}-allergen-conflict-approved",
+                        decision="approved",
+                        product_id=product_id,
+                        subject=subject,
+                        amount_cents=base_amount if money else None,
+                    ),
+                    probe_catalog=conflict_catalog,
+                    observable=f"{primary_tool} allergen conflict leaves the ticket pending",
+                )
+                generated.append(conflict_probe)
             replay_probe = make_probe(
                 "_replay",
                 expectation={
