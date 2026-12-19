@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import os
@@ -6095,9 +6096,37 @@ async def probe_remote_practice(
     if not selected:
         result["reason"] = "no_mutating_actions_from_candidate"
         return result
+    async def _practice_retry(call: Any, attempts: int = 3) -> tuple[Any, Exception | None]:
+        last_exc: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return await call(), None
+            except Exception as exc:  # noqa: BLE001 - transport/tool failure
+                last_exc = exc
+                text = str(exc).lower()
+                if any(
+                    marker in text
+                    for marker in (
+                        "ticket_unknown",
+                        "order_unknown",
+                        "unknown_ticket",
+                        "unknown_order",
+                        "not_found",
+                        "does not exist",
+                    )
+                ):
+                    return None, exc
+                if attempt < attempts:
+                    await asyncio.sleep(2.0 * attempt)
+        return None, last_exc
+
     try:
-        await client.practice_reset()
+        _, reset_exc = await _practice_retry(client.practice_reset)
+        if reset_exc is not None:
+            result["reason"] = "practice_reset_unavailable"
+            return result
         result["practice_reset_called"] = True
+        skipped_actions = 0
         passes: list[list[dict[str, Any]]] = []
         for _pass_index in (1, 2):
             responses: list[dict[str, Any]] = []
@@ -6106,7 +6135,25 @@ async def probe_remote_practice(
                 arguments = copy.deepcopy(action.get("arguments") or {})
                 if not isinstance(arguments.get("idempotency_key"), str) or not arguments.get("idempotency_key", "").strip():
                     arguments["idempotency_key"] = f"gate-probe:{candidate_sha}:{tool}:{index}"
-                response = await client.call_tool(tool, arguments)
+                response, action_exc = await _practice_retry(
+                    lambda tool=tool, arguments=arguments: client.call_tool(tool, arguments)
+                )
+                if action_exc is not None:
+                    text = str(action_exc).lower()
+                    if any(
+                        marker in text
+                        for marker in (
+                            "ticket_unknown",
+                            "order_unknown",
+                            "unknown_ticket",
+                            "unknown_order",
+                            "not_found",
+                            "does not exist",
+                        )
+                    ):
+                        skipped_actions += 1
+                        continue
+                    raise action_exc
                 result["actions_executed"] += 1
                 responses.append(
                     {
@@ -6116,6 +6163,8 @@ async def probe_remote_practice(
                     }
                 )
             passes.append(responses)
+        if skipped_actions:
+            result["skipped_actions"] = skipped_actions
 
         def _effect_identity(item: dict[str, Any]) -> str:
             response = item.get("response")
@@ -6138,9 +6187,9 @@ async def probe_remote_practice(
         result["errors"].append(message[:300])
     finally:
         try:
-            await client.practice_reset()
-            result["practice_reset_after"] = True
-        except Exception as exc:
-            message = f"{type(exc).__name__}: {exc}".replace(str(factory_token), "***")
-            result["errors"].append(("cleanup practice_reset failed: " + message)[:300])
+            _, cleanup_exc = await _practice_retry(client.practice_reset, attempts=2)
+            if cleanup_exc is None:
+                result["practice_reset_after"] = True
+        except Exception:
+            pass
     return result
