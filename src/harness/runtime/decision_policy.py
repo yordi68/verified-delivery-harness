@@ -331,6 +331,139 @@ def _amount_cents_candidates(key: Any, value: Any) -> set[float]:
     if text in {"amount", "quote", "price", "cost", "total", "fee", "charge", "refund", "credit", "payment"}:
         return {parsed, parsed * 100.0}
     return {parsed}
+
+
+_LINE_FEE_WORDS = (
+    "delivery",
+    "shipping",
+    "packing",
+    "tax",
+    "fee",
+    "service",
+    "charge",
+    "vat",
+)
+
+
+def _line_price_cents(record: Mapping[str, Any]) -> int | None:
+    for key in ("unit_price_cents", "price_cents"):
+        value = record.get(key)
+        parsed = _numeric(value)
+        if parsed is not None and parsed >= 0:
+            return int(round(parsed))
+    for key in ("unit_price", "price", "amount"):
+        if key not in record or record.get(key) in (None, ""):
+            continue
+        value = record.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            match = re.fullmatch(
+                r"(?:[€$£]\s*)?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
+                text,
+            )
+            if match is None:
+                continue
+            raw = match.group(1).replace(",", "")
+            try:
+                from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+                amount = Decimal(raw)
+            except (InvalidOperation, ValueError, ArithmeticError):
+                continue
+            if "." in raw or any(symbol in text for symbol in ("€", "$", "£")):
+                return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            return int(amount)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return max(0, value)
+        if isinstance(value, float) and value >= 0:
+            if value.is_integer():
+                return int(value)
+            return int(round(value * 100.0))
+    return None
+
+
+def _line_quantity(record: Mapping[str, Any]) -> int | None:
+    for key in ("qty", "quantity", "count", "units"):
+        value = record.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, float) and value.is_integer() and value > 0:
+            return int(value)
+        if isinstance(value, str) and value.strip().isdigit():
+            parsed = int(value.strip())
+            if parsed > 0:
+                return parsed
+    return None
+
+
+def _itemized_line_is_fee(record: Mapping[str, Any]) -> bool:
+    kind = str(
+        record.get("kind")
+        or record.get("type")
+        or record.get("category")
+        or record.get("line_type")
+        or ""
+    ).lower()
+    if any(word in kind for word in _LINE_FEE_WORDS):
+        return True
+    label = " ".join(
+        str(record.get(key) or "")
+        for key in ("item", "name", "title", "product", "description", "label")
+    ).lower()
+    return any(word in label for word in _LINE_FEE_WORDS)
+
+
+def _itemized_line_amounts(source: Any) -> set[float]:
+    """Derive allowed money amounts from trusted itemized line records.
+
+    Refunds and credits for specific items are arithmetic on trusted order
+    lines (unit price times affected quantity, or sums across non-fee lines),
+    so those computed values must be valid action amounts even though they do
+    not appear verbatim as scalar fields in the lookup result.
+    """
+    lines: list[tuple[int, int, bool]] = []
+
+    def walk(value: Any, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(value, Mapping):
+            price = _line_price_cents(value)
+            quantity = _line_quantity(value)
+            has_item_identity = any(
+                key in value for key in ("item", "name", "title", "product", "sku", "kind")
+            )
+            if price is not None and price > 0 and (quantity is not None or has_item_identity):
+                lines.append((price, quantity or 1, _itemized_line_is_fee(value)))
+            for child in value.values():
+                walk(child, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child, depth + 1)
+
+    walk(source)
+    amounts: set[float] = set()
+    non_fee_lines = [(price, quantity) for price, quantity, fee in lines if not fee]
+    for price, quantity in non_fee_lines:
+        for count in range(1, min(quantity, 200) + 1):
+            amounts.add(float(price * count))
+    if non_fee_lines:
+        non_fee_totals = [price * quantity for price, quantity in non_fee_lines]
+        amounts.add(float(sum(non_fee_totals)))
+        if 1 < len(non_fee_lines) <= 8:
+            for mask in range(1, 1 << len(non_fee_lines)):
+                if mask & (mask - 1) == 0:
+                    continue
+                total = sum(
+                    total_price
+                    for index, total_price in enumerate(non_fee_totals)
+                    if mask & (1 << index)
+                )
+                amounts.add(float(total))
+    return {value for value in amounts if value > 0}
 _TIME_KEYS = {
     "virtual_now",
     "now",
@@ -3402,6 +3535,68 @@ def derive_action_intent_policy(
         ((needs_review_tools - threshold_approval_tools) | direct_approval_tools)
         - no_approval_tools
     )
+    # Approval-gated capabilities described only in discovery questions or the
+    # request brief (for example "cancel" only appearing in a rule's question)
+    # are still supported client actions, but keep unrelated tools out when no
+    # trusted rule or brief text mentions them.
+    evidence_chunks: list[str] = []
+    primary_kind = all_kinds[0] if all_kinds else ""
+    if active_kind == primary_kind:
+        source_request = mold.get("source_request")
+        if isinstance(source_request, dict):
+            for key in ("text", "description", "summary", "request"):
+                value = source_request.get(key)
+                if isinstance(value, str) and value.strip():
+                    evidence_chunks.append(value)
+        elif isinstance(source_request, str) and source_request.strip():
+            evidence_chunks.append(source_request)
+        for key in ("request_text", "description", "summary"):
+            value = mold.get(key)
+            if isinstance(value, str) and value.strip():
+                evidence_chunks.append(value)
+        for key in ("rule_precedence", "approval_workflows"):
+            for item in mold.get(key) or []:
+                if not isinstance(item, dict):
+                    continue
+                for field in ("statement", "reason", "question", "condition"):
+                    value = item.get(field)
+                    if isinstance(value, str) and value.strip():
+                        evidence_chunks.append(value)
+    for rule in relevant_rules:
+        if not isinstance(rule, dict):
+            continue
+        for key in ("reason", "question", "condition"):
+            value = rule.get(key)
+            if isinstance(value, str) and value.strip():
+                evidence_chunks.append(value)
+    approval_referenced_tools: set[str] = set()
+    if evidence_chunks:
+        evidence_text = " ".join(evidence_chunks).lower()
+        evidence_tokens = {
+            _stem_token(token)
+            for token in re.findall(r"[A-Za-z0-9_]+", evidence_text)
+            if _stem_token(token)
+        }
+        for tool in approval_required_tools:
+            profile = profiles.get(tool) if isinstance(profiles.get(tool), dict) else {}
+            keywords = {
+                str(item).lower()
+                for item in (profile.get("canonical") or set())
+                if isinstance(item, str) and len(item.strip()) >= 3
+            }
+            if not keywords:
+                keywords = {
+                    str(item).lower()
+                    for item in (profile.get("name_tokens") or set())
+                    if isinstance(item, str) and len(item.strip()) >= 3
+                }
+            if any(
+                keyword in evidence_text
+                or _stem_token(keyword) in evidence_tokens
+                for keyword in keywords
+            ):
+                approval_referenced_tools.add(tool)
+    allowed_mutating |= approval_referenced_tools
     return {
         "constrained": True,
         "client_tools": client_tools,
@@ -4026,6 +4221,15 @@ def build_policy(
     for key_l, values in trusted_amounts.items():
         for value in values:
             trusted_amount_cents.update(_amount_cents_candidates(key_l, value))
+    for source in (lookup_results, steps):
+        if source is None:
+            continue
+        if isinstance(source, list):
+            for step in source:
+                if isinstance(step, dict) and "result" in step and "error" not in step:
+                    trusted_amount_cents.update(_itemized_line_amounts(step.get("result")))
+        else:
+            trusted_amount_cents.update(_itemized_line_amounts(source))
     virtual_now = delivery.get("virtual_now")
     if not isinstance(virtual_now, str) or not virtual_now.strip():
         if isinstance(payload, dict) and isinstance(payload.get("virtual_now"), str):

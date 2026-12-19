@@ -1664,6 +1664,161 @@ def test_generic_webhook_uses_non_threaded_runtime_and_short_budget(tmp_path, mo
     assert captured[-1]["delivery_budget_seconds"] == 8.0
 
 
+def test_generic_normalize_lookup_result_flattens_nested_itemized_records():
+    raw = {
+        "order": {
+            "id": "order-1",
+            "customer": "cust-1",
+            "lines": [
+                {"item": "widget", "kind": "product", "price": "12.50", "qty": 4},
+                {"item": "delivery and packing", "kind": "fee", "price": "9.00", "qty": 1},
+            ],
+            "total": 5900,
+        }
+    }
+    normalized = generic_handler._normalize_lookup_result(raw)
+    assert normalized["id"] == "order-1"
+    assert normalized["customer"] == "cust-1"
+    assert normalized["lines"][0]["name"] == "widget"
+    assert normalized["lines"][0]["unit_price_cents"] == 1250
+    assert normalized["lines"][0]["quantity"] == 4
+    assert normalized["order"]["id"] == "order-1"
+    assert raw["order"]["lines"][0].get("name") is None
+    ticket = {
+        "text": "The widget was damaged. No photo sorry.",
+        "ticket": {
+            "id": "ticket-1",
+            "kind": "message",
+            "order_id": "order-1",
+            "customer": "cust-1",
+        },
+    }
+    normalized_ticket = generic_handler._normalize_lookup_result(ticket)
+    assert normalized_ticket["kind"] == "message"
+    assert normalized_ticket["order_id"] == "order-1"
+    assert normalized_ticket["customer"] == "cust-1"
+    assert normalized_ticket["text"].startswith("The widget")
+
+
+def test_generic_itemized_amounts_allow_derived_refund_values():
+    from harness.runtime.decision_policy import _itemized_line_amounts
+
+    lookup = {
+        "order": {
+            "lines": [
+                {"item": "widget", "kind": "product", "price": "12.50", "qty": 4},
+                {"item": "delivery and packing", "kind": "fee", "price": "9.00", "qty": 1},
+            ]
+        }
+    }
+    amounts = _itemized_line_amounts(lookup)
+    assert {1250.0, 2500.0, 3750.0, 5000.0} <= amounts
+    assert 900.0 not in amounts
+    two_lines = {
+        "lines": [
+            {"name": "widget", "kind": "product", "unit_price_cents": 1400, "quantity": 1},
+            {"name": "gadget", "kind": "product", "unit_price_cents": 900, "quantity": 2},
+        ]
+    }
+    two_amounts = _itemized_line_amounts(two_lines)
+    assert {1400.0, 1800.0, 3200.0} <= two_amounts
+
+
+def test_derive_policy_allows_approval_gated_tools_referenced_in_discovery_questions():
+    from harness.runtime.decision_policy import derive_action_intent_policy
+
+    mold = {
+        "product_id": "box-desk",
+        "delivery_types": [
+            {"kind": "ticket.created", "description": "Customer ticket created event"},
+            {"kind": "schedule.report", "description": "Scheduled report event"},
+        ],
+        "request_text": "Customers ask to skip, cancel or swap a subscription box.",
+        "rules": [
+            {
+                "id": "R1",
+                "statement": "Pause a subscription until the requested week.",
+                "reason": "When a customer asks to skip, pause or cancel a subscription, what rules apply?",
+            },
+            {
+                "id": "R2",
+                "statement": "Never swap a meal that contains a declared allergen.",
+                "reason": "How should meal swaps handle allergens?",
+            },
+            {
+                "id": "R3",
+                "statement": "File the weekly packing report.",
+            },
+        ],
+        "service_contracts": [
+            {
+                "name": "subscription_pause",
+                "description": "Pause a subscription until a week (needs review).",
+                "input_schema": {
+                    "type": "object",
+                    "required": ["subscription_id", "until_week", "idempotency_key"],
+                    "properties": {
+                        "subscription_id": {"type": "string"},
+                        "until_week": {"type": "string"},
+                        "idempotency_key": {"type": "string"},
+                    },
+                },
+            },
+            {
+                "name": "subscription_cancel",
+                "description": "Cancel a subscription (needs review).",
+                "input_schema": {
+                    "type": "object",
+                    "required": ["subscription_id", "idempotency_key"],
+                    "properties": {
+                        "subscription_id": {"type": "string"},
+                        "idempotency_key": {"type": "string"},
+                    },
+                },
+            },
+            {
+                "name": "subscription_swap",
+                "description": "Swap a meal in a subscription box (needs review).",
+                "input_schema": {
+                    "type": "object",
+                    "required": ["subscription_id", "meal", "idempotency_key"],
+                    "properties": {
+                        "subscription_id": {"type": "string"},
+                        "meal": {"type": "string"},
+                        "idempotency_key": {"type": "string"},
+                    },
+                },
+            },
+            {
+                "name": "kitchen_file_report",
+                "description": "File the weekly packing report.",
+                "input_schema": {
+                    "type": "object",
+                    "required": ["week", "idempotency_key"],
+                    "properties": {
+                        "week": {"type": "string"},
+                        "idempotency_key": {"type": "string"},
+                    },
+                },
+            },
+        ],
+    }
+    ticket_policy = derive_action_intent_policy(
+        mold, {"kind": "ticket.created"}, product_id="box-desk"
+    )
+    assert {"subscription_pause", "subscription_cancel", "subscription_swap"} <= set(
+        ticket_policy["allowed_mutating_tools"]
+    )
+    assert {"subscription_cancel", "subscription_swap"} <= set(
+        ticket_policy["approval_required_tools"]
+    )
+    report_policy = derive_action_intent_policy(
+        mold, {"kind": "schedule.report"}, product_id="box-desk"
+    )
+    assert "subscription_cancel" not in report_policy["allowed_mutating_tools"]
+    assert "subscription_swap" not in report_policy["allowed_mutating_tools"]
+
+
 def test_generic_error_details_redacts_and_bounds():
     from harness.redaction import clear_secrets, register_secret
 

@@ -23,6 +23,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -64,8 +65,23 @@ def _world_webhook_url(product_id: str, world: Any) -> str:
             value = callback.get(key)
             if isinstance(value, str) and value.strip():
                 raw_candidates.append(value.strip())
+    mcp_host = ""
+    mcp_url = world.get("mcp_url")
+    if isinstance(mcp_url, str) and mcp_url.strip():
+        try:
+            mcp_host = (urlsplit(mcp_url.strip()).hostname or "").lower()
+        except ValueError:
+            mcp_host = ""
     for raw in raw_candidates:
         candidate = raw.replace("{product_id}", product_id).rstrip("/")
+        if "/api/hooks/runs/" in candidate:
+            continue
+        try:
+            candidate_host = (urlsplit(candidate).hostname or "").lower()
+        except ValueError:
+            candidate_host = ""
+        if mcp_host and candidate_host == mcp_host:
+            continue
         suffix = f"/hooks/{product_id}"
         if candidate.endswith(suffix):
             webhook = candidate

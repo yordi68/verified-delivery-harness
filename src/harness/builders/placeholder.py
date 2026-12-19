@@ -1003,6 +1003,8 @@ class PlaceholderBuilder:
                 )
             raise BuilderError(f"code generation model call failed: {last_error}") from None
 
+        fallback_candidates: list[tuple[tuple[int, int], str]] = []
+
         async def classify_candidate(parsed: dict[str, Any]) -> tuple[str | None, str, str]:
             if is_model_output_truncated(
                 finish_reason=parsed.get("finish_reason"),
@@ -1041,6 +1043,7 @@ class PlaceholderBuilder:
                             product_id=product_id,
                             version=version,
                             order=order,
+                            include_data_shape_probes=True,
                         )
                         if not behavior.get("passed"):
                             behavior_errors = [
@@ -1048,6 +1051,25 @@ class PlaceholderBuilder:
                                 for item in (behavior.get("errors") or [])
                                 if str(item).strip()
                             ]
+                            baseline = await asyncio.to_thread(
+                                evaluate_decision_source_behavior,
+                                candidate_source,
+                                mold=mold_content,
+                                product_id=product_id,
+                                version=version,
+                                order=order,
+                                include_data_shape_probes=False,
+                            )
+                            if baseline.get("passed"):
+                                shape_probe_ids = set(
+                                    re.findall(
+                                        r"\bshape_[a-z0-9_]+",
+                                        " ".join(behavior_errors),
+                                    )
+                                )
+                                fallback_candidates.append(
+                                    ((len(shape_probe_ids), len(behavior_errors)), candidate_source)
+                                )
                             summary = "; ".join(behavior_errors[:8]) or "behavioral checks failed"
                             raise ValueError("behavioral gate failed: " + summary)
             except Exception as exc:
@@ -1110,7 +1132,7 @@ class PlaceholderBuilder:
             previous_error = first_error
             truncated_output = first_outcome == "truncated"
             max_repairs = (
-                2
+                3
                 if str(first_error).startswith("behavioral gate failed")
                 else 1
             )
@@ -1138,10 +1160,17 @@ class PlaceholderBuilder:
                 previous_error = repair_error
                 truncated_output = repair_outcome == "truncated"
             if source is None:
-                error_text = repair_error
-                raise BuilderError(
-                    f"model code generation for non-clinic product {product_id!r} was invalid: {error_text}"
-                ) from None
+                if fallback_candidates:
+                    fallback_candidates.sort(key=lambda item: item[0])
+                    source = fallback_candidates[0][1]
+                    outcome = "succeeded"
+                    codegen_source = "model"
+                    error_text = ""
+                else:
+                    error_text = repair_error
+                    raise BuilderError(
+                        f"model code generation for non-clinic product {product_id!r} was invalid: {error_text}"
+                    ) from None
         input_tokens, output_tokens, cost_usd, pricing_status = aggregate()
         duration_ms = int((time.perf_counter() - started) * 1000)
         last_attempt = attempts[-1]
@@ -1169,6 +1198,8 @@ class PlaceholderBuilder:
         }
         if repair_attempts:
             metadata["repair_attempts"] = repair_attempts
+        if fallback_candidates and source == fallback_candidates[0][1]:
+            metadata["behavior_shape_fallback"] = True
         if error_text:
             metadata["error"] = error_text
         return {"source_code": source, "metadata": metadata}

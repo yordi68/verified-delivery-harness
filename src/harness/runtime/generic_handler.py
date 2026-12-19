@@ -146,6 +146,157 @@ def _trim_result(value: Any, limit: int = 6000) -> Any:
     return text[:limit]
 
 
+_RESOURCE_WRAPPER_KEYS = frozenset(
+    {
+        "order",
+        "orders",
+        "ticket",
+        "tickets",
+        "subscription",
+        "subscriptions",
+        "payment",
+        "payments",
+        "account",
+        "customer",
+        "release",
+        "approval",
+        "record",
+        "item",
+        "items",
+        "resource",
+        "result",
+        "data",
+    }
+)
+
+
+_MONEY_TEXT_RE = re.compile(
+    r"^\s*(?:[€$£]\s*)?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*$"
+)
+_LINE_ITEM_LIST_KEYS = frozenset(
+    {"lines", "line_items", "items", "order_items", "entries", "products", "meals"}
+)
+
+
+def _decimal_money_to_cents(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if "." not in text and not any(symbol in text for symbol in ("€", "$", "£")):
+        return None
+    match = _MONEY_TEXT_RE.match(text)
+    if match is None:
+        return None
+    raw = match.group(1).replace(",", "")
+    try:
+        from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+        amount = Decimal(raw)
+        return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return None
+
+
+def _normalize_line_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    normalized = copy.deepcopy(item)
+    if not any(
+        normalized.get(key) not in (None, "", [], {})
+        for key in ("name", "title", "description", "label")
+    ):
+        for alias in ("item", "product", "product_name", "sku", "meal", "code"):
+            value = normalized.get(alias)
+            if isinstance(value, str) and value.strip():
+                normalized["name"] = value.strip()
+                break
+    if normalized.get("quantity") in (None, "", 0):
+        for alias in ("qty", "count", "units"):
+            value = normalized.get(alias)
+            if value not in (None, "") and not isinstance(value, (dict, list, bool)):
+                normalized["quantity"] = value
+                break
+    if normalized.get("unit_price_cents") in (None, ""):
+        for alias in ("price", "unit_price", "amount"):
+            cents = _decimal_money_to_cents(normalized.get(alias))
+            if cents is not None:
+                normalized["unit_price_cents"] = cents
+                break
+    return normalized
+
+
+def _normalize_nested_records(value: Any, *, parent_key: str = "") -> Any:
+    if isinstance(value, dict):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            child_key = str(key).lower()
+            if isinstance(item, list):
+                items = [
+                    _normalize_line_item(entry)
+                    if child_key in _LINE_ITEM_LIST_KEYS and isinstance(entry, dict)
+                    else _normalize_nested_records(entry, parent_key=child_key)
+                    for entry in item
+                ]
+                normalized[key] = items
+            elif isinstance(item, dict):
+                nested = _normalize_nested_records(item, parent_key=child_key)
+                normalized[key] = (
+                    _normalize_line_item(nested)
+                    if child_key == "item" or (
+                        "price" in nested and ("qty" in nested or "quantity" in nested)
+                    )
+                    else nested
+                )
+            else:
+                normalized[key] = item
+        return normalized
+    if isinstance(value, list):
+        return [
+            _normalize_line_item(entry)
+            if isinstance(entry, dict)
+            and ("price" in entry or "qty" in entry or "quantity" in entry)
+            else _normalize_nested_records(entry)
+            for entry in value
+        ]
+    return value
+
+
+def _normalize_lookup_result(value: Any) -> Any:
+    """Keep raw result shape but mirror wrapped resource fields to top level.
+
+    Service responses often wrap the resource under a noun key (for example
+    ``{"order": {...}}``) or carry a nested ticket/order record alongside
+    top-level metadata. Decision modules commonly read fields from the lookup
+    record directly, so merge inner fields without removing the original
+    nested structures or overwriting non-empty outer fields. Itemized line
+    records also get common field aliases and decimal currency strings parsed
+    into integer minor units while preserving the original fields.
+    """
+    trimmed = _trim_result(value)
+    if isinstance(trimmed, list):
+        return _normalize_nested_records(trimmed)
+    if not isinstance(trimmed, dict):
+        return trimmed
+    merged = copy.deepcopy(trimmed)
+    for _ in range(4):
+        changed = False
+        for key in list(merged.keys()):
+            if str(key).lower() not in _RESOURCE_WRAPPER_KEYS:
+                continue
+            nested = merged.get(key)
+            if not isinstance(nested, dict):
+                continue
+            for inner_key, inner_value in nested.items():
+                if inner_key not in merged or merged.get(inner_key) in (None, "", [], {}):
+                    merged[inner_key] = copy.deepcopy(inner_value)
+                    changed = True
+        if not changed:
+            break
+    return _normalize_nested_records(merged)
+
+
 def _lower_headers(headers: Mapping[str, Any] | Any) -> dict[str, str]:
     result: dict[str, str] = {}
     try:
@@ -3100,11 +3251,12 @@ class GenericRuntime:
                     lookup_steps.append(lookup_step)
                     steps.append(copy.deepcopy(lookup_step))
                     continue
-                lookup_results[tool_name] = _trim_result(raw_result)
+                normalized_result = _normalize_lookup_result(raw_result)
+                lookup_results[tool_name] = normalized_result
                 lookup_step = {
                     "tool": tool_name,
                     "arguments": copy.deepcopy(arguments),
-                    "result": _trim_result(raw_result),
+                    "result": copy.deepcopy(normalized_result),
                 }
                 lookup_steps.append(lookup_step)
                 steps.append(copy.deepcopy(lookup_step))

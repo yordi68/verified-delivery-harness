@@ -584,6 +584,39 @@ def test_sanitized_fixture_mold_policy_and_probes_agree_without_kitchen_packing(
     assert all(probe.get("_mutating_tools") is not None for probe in bundle["probes"].values())
 
 
+def test_data_shape_probes_are_opt_in_and_cover_itemized_money_math():
+    mold = _pantry_mold()
+    default = build_behavioral_probes(mold, product_id="pantry-fixture", version="1.0.0")
+    assert all(not pid.startswith("shape_") for pid in default["probes"])
+    expanded = build_behavioral_probes(
+        mold,
+        product_id="pantry-fixture",
+        version="1.0.0",
+        include_data_shape_probes=True,
+    )
+    shape = {
+        pid: probe for pid, probe in expanded["probes"].items() if pid.startswith("shape_")
+    }
+    assert {
+        "shape_itemized_specific_fee_refund",
+        "shape_itemized_quantity_refund",
+        "shape_itemized_whole_box_fee_refund",
+        "shape_itemized_remaining_cap_refund",
+        "shape_itemized_credit_amount",
+        "shape_negative_photo_no_money",
+    } <= set(shape)
+    specific = shape["shape_itemized_specific_fee_refund"]
+    assert specific["expectation"]["exact_amount_cents"] == 1400
+    order_catalog = next(
+        value
+        for name, value in specific["lookup_catalog"].items()
+        if "order" in name and "search" not in name
+    )
+    order_record = order_catalog["default"]
+    assert order_record["lines"][0]["item"] == "widget"
+    assert order_record["order"]["lines"] == order_record["lines"]
+
+
 def test_multi_intent_candidate_passes_all_intent_probes(tmp_path):
     mold = _pantry_mold()
     source = _candidate_source()
