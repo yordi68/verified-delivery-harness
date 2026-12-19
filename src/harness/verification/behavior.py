@@ -2547,6 +2547,13 @@ def _generate_multi_intent_probes(
                 ticket_text = "Please cancel my subscription."
             elif "address" in tool_lower or primary_tool == "orders_update_address":
                 ticket_text = "Please change my delivery address to 42 Pantry Lane."
+            elif "credit" in tool_lower or "issue_credit" in tool_lower:
+                if "spoiled" in statement.lower():
+                    ticket_text = "My meal arrived spoiled. I have attached a photo of the spoiled item."
+                else:
+                    ticket_text = "I would like store credit for my order."
+            elif "refund" in tool_lower:
+                ticket_text = "My order is missing items and I would like a refund."
             else:
                 ticket_text = scenario_statement
             days_ahead = days_threshold if days_threshold is not None else None
