@@ -2429,9 +2429,14 @@ def _tool_span(
         stem = _stem_token(token)
         if not stem:
             continue
-        if stem not in profile.get("name_stems", set()):
+        matched_stems = [
+            candidate
+            for candidate in profile.get("name_stems", set())
+            if _tokens_match(token, candidate)
+        ]
+        if not matched_stems:
             continue
-        if tool_token_counts.get(stem, 0) == 1:
+        if any(tool_token_counts.get(candidate, 0) == 1 for candidate in matched_stems):
             return match.start(), match.end()
     return None
 

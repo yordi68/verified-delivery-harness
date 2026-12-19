@@ -2246,6 +2246,12 @@ def _ticket_companion_policy(policy: dict[str, Any]) -> dict[str, Any]:
         item for item in (policy.get("rule_actions") or []) if isinstance(item, dict)
     ]
     companion_kinds: dict[str, str] = {}
+    for raw_tool in policy.get("allowed_mutating_tools") or []:
+        if not isinstance(raw_tool, str) or not raw_tool:
+            continue
+        kind = _ticket_companion_tool_kind(raw_tool, profiles.get(raw_tool))
+        if kind and raw_tool not in companion_kinds:
+            companion_kinds[raw_tool] = kind
     for action in rule_actions:
         for raw_tool in action.get("tools") or []:
             if not isinstance(raw_tool, str) or not raw_tool:
@@ -2754,6 +2760,15 @@ def _generate_multi_intent_probes(
             if not escalation and not is_duplicate_merge and meta_companions:
                 allowed_companions = list(meta_companions)
                 required_companions = list(meta_companions)
+            if not escalation and not is_duplicate_merge:
+                for companion_tool, _companion_kind in companion_info.get("companion_kinds", {}).items():
+                    if (
+                        companion_tool in allowed_mutating
+                        and companion_tool not in tools
+                        and companion_tool not in forbidden_action_tools
+                        and companion_tool not in allowed_companions
+                    ):
+                        allowed_companions.append(companion_tool)
             constraint_rule_ids = [
                 str(item)
                 for item in (rule_action.get("constraint_rule_ids") or [])
