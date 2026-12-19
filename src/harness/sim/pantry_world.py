@@ -229,7 +229,7 @@ def _seed_tickets() -> dict[str, dict[str, Any]]:
         ticket("T-SPOILED", "ORD-SPOILED", "The vegetables in my box arrived spoiled and inedible.", customer="Finley Spoiled"),
         ticket("T-TRANSIENT", "ORD-TRANSIENT", "One item was missing from my box.", customer="Gray Retry"),
         ticket("T-DUP-1", "ORD-DUP", "My soup was missing from order ORD-DUP.", status="solved", reply_count=1, customer="Harper Duplicate"),
-        ticket("T-DUP-2", "ORD-DUP", "I am writing again about the same box: my soup arrived cold.", customer="Harper Duplicate"),
+        ticket("T-DUP-2", "ORD-DUP", "My soup arrived cold. This is a duplicate message again about the same box.", customer="Harper Duplicate"),
         ticket("T-ADDR", "ORD-ADDR", "Please change my delivery address to 9 New Avenue, Cork.", customer="Indigo Address"),
         ticket("T-PACKED-ADDR", "ORD-PACKED", "Please change my delivery address to 5 Other Street, Galway.", customer="Jordan Packed"),
         ticket("T-SKIP-EARLY", "ORD-SKIP-EARLY", "Please skip my box for week 2026-W12.", customer="Kitchen Early"),
