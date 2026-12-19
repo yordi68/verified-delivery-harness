@@ -107,6 +107,10 @@ _WORD_AMOUNT_RE = re.compile(
     r"\b(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:dollars?|usd)\b",
     re.IGNORECASE,
 )
+_PENCE_AMOUNT_RE = re.compile(
+    r"\b(\d{1,3}(?:,\d{3})*|\d+)\s*(?:pence|pennies|cents?)\b",
+    re.IGNORECASE,
+)
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|percent\b)", re.IGNORECASE)
 _FACT_KEYWORDS: tuple[str, ...] = (
     "refund", "refunds", "credit", "credits", "fee", "fees", "cap",
@@ -131,6 +135,12 @@ def structured_facts(statement: str) -> dict[str, Any]:
         if any(start <= match.start() < end for start, end in amount_matches):
             continue
         amounts.append(_decimal_to_cents(match.group(1)))
+        amount_matches.append((match.start(), match.end()))
+    for match in _PENCE_AMOUNT_RE.finditer(text):
+        if any(start <= match.start() < end for start, end in amount_matches):
+            continue
+        amounts.append(int(match.group(1).replace(",", "")))
+        amount_matches.append((match.start(), match.end()))
     amounts = list(dict.fromkeys(amounts))
 
     day_found: list[tuple[int, int]] = []
