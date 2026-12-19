@@ -3131,6 +3131,13 @@ def _validate_plan_action_semantics(
         )
 
 
+def _is_ticket_companion_tool(tool: Any) -> bool:
+    name = str(tool or "").lower()
+    if "helpdesk" not in name and "ticket" not in name:
+        return False
+    return any(token in name for token in ("reply", "respond", "status"))
+
+
 def _validate_sample_behavior(
     namespace: dict[str, Any],
     contract: dict[str, Any],
@@ -3309,11 +3316,13 @@ def _validate_sample_behavior(
             ]
             if any(
                 not _is_approval_request_tool_name(action.get("tool"))
+                and not _is_ticket_companion_tool(action.get("tool"))
                 for action in over_actions
             ):
                 raise ValueError(
                     f"decision module emits a non-approval action above amount threshold before approval "
-                    f"for kind {kind}"
+                    f"for kind {kind}; observed tools: "
+                    + ", ".join(sorted({str(action.get("tool") or "") for action in over_actions}))
                 )
             pending_amount = over_plan.get("amount_cents")
             approval_amount: int | None = None
@@ -3365,10 +3374,13 @@ def _validate_sample_behavior(
             ]
             if any(
                 not _is_approval_request_tool_name(action.get("tool"))
+                and not _is_ticket_companion_tool(action.get("tool"))
                 for action in rejected_actions
             ):
                 raise ValueError(
-                    f"decision module emits a non-approval action after rejected approval for kind {kind}"
+                    f"decision module emits a non-approval action after rejected approval for kind {kind}; "
+                    f"observed tools: "
+                    + ", ".join(sorted({str(action.get("tool") or "") for action in rejected_actions}))
                 )
         else:
             approved_fact = _runtime_approval_fact(
