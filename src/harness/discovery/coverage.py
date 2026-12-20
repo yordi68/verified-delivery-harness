@@ -1981,6 +1981,18 @@ _DOMAIN_ROLE_QUESTION_BANK: dict[str, tuple[tuple[str, str, str], ...]] = {
             "store credit, and which system records each?",
         ),
         (
+            "credit_review_scope",
+            "approvals",
+            "Do photo-backed store credits require approval? If some can be issued automatically, "
+            "what is the amount cap and which accounts or cases are exceptions?",
+        ),
+        (
+            "refund_confirmation",
+            "communications",
+            "When a card refund settles asynchronously, when should the customer be told and "
+            "when should the ticket be marked solved?",
+        ),
+        (
             "cents_rounding",
             "financial_rules",
             "Are refunds, credits, and order amounts calculated in integer cents (minor "

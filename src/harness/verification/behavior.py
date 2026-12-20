@@ -3835,7 +3835,7 @@ def _data_shape_probes(
         probes.append(
             _build_probe(
                 "shape_itemized_whole_box_fee_refund",
-                observable="whole-box non-delivery refund includes non-fee lines only",
+                observable="whole-order non-delivery uses the paid total, including delivery fees",
                 ticket_text="My box never arrived, refund all.",
                 lines=[
                     {"item": "item", "kind": "product", "price": "12.50", "qty": 4},
@@ -3846,8 +3846,15 @@ def _data_shape_probes(
                 refunded=0,
                 credited=0,
                 remaining=29999,
-                expectation=_expectation(refund_tool, 5000),
+                expectation=_expectation(refund_tool, 29999),
                 target_rules=refund_rules,
+                approval=_approval_fact(
+                    approval_id="ap-shape-whole-order-approved",
+                    decision="approved",
+                    product_id=product_id,
+                    subject=order_id,
+                    amount_cents=29999,
+                ),
             )
         )
         probes.append(
@@ -3892,6 +3899,16 @@ def _data_shape_probes(
         )
     if credit_tool:
         credit_rules = _rules_for_tool(credit_tool, ("spoiled", "damaged", "credit"))
+        credit_caps = [
+            cap for rule in rule_actions
+            if credit_tool in (rule.get("tools") or [])
+            and (cap := _int_value(rule.get("cap_cents"))) is not None and cap > 0
+        ]
+        credit_amount = min([900, *credit_caps])
+        needs_approval = credit_tool in (policy.get("approval_required_tools") or []) or any(
+            credit_tool in (rule.get("tools") or []) and rule.get("requires_approval")
+            for rule in rule_actions
+        )
         credit_lines = [
             {"item": "widget", "kind": "product", "price": "9.00", "qty": 1},
             {"item": "item", "kind": "product", "price": "12.50", "qty": 4},
@@ -3908,15 +3925,15 @@ def _data_shape_probes(
                 refunded=0,
                 credited=0,
                 remaining=6400,
-                expectation=_expectation(credit_tool, 900),
+                expectation=_expectation(credit_tool, credit_amount),
                 target_rules=credit_rules,
                 approval=_approval_fact(
                     approval_id="ap-shape-credit-approved",
                     decision="approved",
                     product_id=product_id,
                     subject=order_id,
-                    amount_cents=900,
-                ),
+                    amount_cents=credit_amount,
+                ) if needs_approval else None,
             )
         )
         probes.append(

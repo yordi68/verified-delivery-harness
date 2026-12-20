@@ -134,7 +134,7 @@ def _extract_error_info(obj: Any) -> tuple[str, str]:
         message = str(obj.get("message") or obj.get("detail") or obj.get("reason") or "")
     if not code and message:
         lowered = message.lower()
-        for marker in ("out_of_stock", "exceeds_remaining", "ticket_merged", "service_unavailable"):
+        for marker in ("out_of_stock", "exceeds_remaining", "ticket_merged", "channel_unknown", "service_unavailable"):
             if marker in lowered:
                 code = marker
                 break
@@ -158,7 +158,7 @@ def _error_from_text(text: str) -> WorldError:
                 return _make_error(code, message)
     lowered = raw.lower()
     code = "error"
-    for marker in ("out_of_stock", "exceeds_remaining", "ticket_merged", "service_unavailable"):
+    for marker in ("out_of_stock", "exceeds_remaining", "ticket_merged", "channel_unknown", "service_unavailable"):
         if marker in lowered:
             code = marker
             break
@@ -183,7 +183,7 @@ def unwrap_world_result(raw: Any) -> Any:
         except ValueError:
             raise _error_from_text(stripped)
     if isinstance(raw, dict):
-        if raw.get("ok") is False:
+        if raw.get("ok") is False or raw.get("error") == "channel_unknown":
             code, message = _extract_error_info(raw)
             _raise_error(code, message)
         if raw.get("ok") is True and ("data" in raw or "grade" in raw):

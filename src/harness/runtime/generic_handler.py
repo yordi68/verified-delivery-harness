@@ -899,6 +899,39 @@ class GenericRuntime:
             return _run_coro(result)
         return result
 
+    def _call_action_tool(
+        self,
+        tools: Any,
+        schema: dict[str, Any],
+        name: str,
+        arguments: dict[str, Any],
+        identity: str,
+        step_index: int,
+        deadline: float,
+    ) -> tuple[Any, dict[str, Any]]:
+        try:
+            result = self._call_tool(tools, name, arguments, max(0.05, deadline - self._clock() - 0.5))
+            return result, arguments
+        except WorldBusinessError as exc:
+            channel = arguments.get("channel")
+            if (
+                exc.code != "channel_unknown"
+                or not is_approval_request_tool(name)
+                or not isinstance(channel, str)
+                or re.fullmatch(r"#[A-Za-z0-9_-]+", channel) is None
+                or deadline - self._clock() <= 0.5
+            ):
+                raise
+            # Some services take a bare channel name instead of its display label.
+            # Only try the spelling of the same destination after explicit rejection.
+            alias_arguments = {**arguments, "channel": channel[1:]}
+            key = action_key(self.product_id, identity, step_index, name, alias_arguments)
+            alias_arguments = prepare_tool_arguments(schema, alias_arguments, key)
+            result = self._call_tool(
+                tools, name, alias_arguments, max(0.05, deadline - self._clock() - 0.5)
+            )
+            return result, alias_arguments
+
     def _get_gateway(
         self,
         state: AppState,
@@ -1188,6 +1221,30 @@ class GenericRuntime:
                 pass
         return response
 
+    def _delivery_key(
+        self, state: AppState | None, run_id: str, request_id: str, kind: Any, payload: Any
+    ) -> str:
+        prefix = f"generic:delivery:{self.product_id}:{run_id}:"
+        request_key = prefix + request_id
+        if kind != "ticket.created" or not isinstance(payload, dict):
+            return request_key
+        ticket = payload.get("ticket")
+        ticket_id = payload.get("ticket_id") or (ticket.get("id") if isinstance(ticket, dict) else None)
+        if not isinstance(ticket_id, (str, int)) or isinstance(ticket_id, bool):
+            return request_key
+        ticket_id = str(ticket_id).strip()
+        if not ticket_id:
+            return request_key
+        identity = canonical_delivery_identity({"ticket_id": ticket_id}, kind)
+        ticket_key = f"{prefix}subject:{identity}"
+        if state is not None and state.get_effect(ticket_key) is None:
+            # Keep processing by the original key when upgrading existing deliveries.
+            for legacy_id in (request_id, ticket_id):
+                legacy_key = prefix + legacy_id
+                if state.get_effect(legacy_key) is not None:
+                    return legacy_key
+        return ticket_key
+
     def _delivery_key_candidate(self, state: AppState | None, request: Any) -> str | None:
         if not isinstance(request, dict):
             return None
@@ -1222,7 +1279,7 @@ class GenericRuntime:
                         run_id = str(pctx.get("run_id") or self.run_id or "")
                 except Exception:
                     pass
-            return f"generic:delivery:{self.product_id}:{run_id}:{request_id}"
+            return self._delivery_key(state, run_id, request_id, request.get("kind"), payload)
         except Exception:
             return None
 
@@ -1370,7 +1427,7 @@ class GenericRuntime:
                 run_id=run_id,
                 origin_order_id=origin_order_id,
             )
-        delivery_key = f"generic:delivery:{self.product_id}:{run_id}:{request_id}"
+        delivery_key = self._delivery_key(state, run_id, request_id, kind, payload)
         stale_seconds = max(45.0, self.delivery_budget_seconds + 35.0)
         if run_id and state.is_run_stopped(run_id):
             return {
@@ -2984,6 +3041,8 @@ class GenericRuntime:
                 if isinstance(response, dict) and "result" in response
                 else response
             )
+            if isinstance(response, dict) and isinstance(response.get("arguments"), dict):
+                prepared = response["arguments"]
             steps.append(
                 {
                     "tool": tool_name,
@@ -3038,8 +3097,8 @@ class GenericRuntime:
                 "schedule": True,
             }
         try:
-            raw_result = self._call_tool(
-                tools, tool_name, prepared, max(0.05, remaining - 0.5)
+            raw_result, prepared = self._call_action_tool(
+                tools, tool_schema, tool_name, prepared, identity, step_index, deadline
             )
         except Exception as exc:
             error = _error_details(exc)
@@ -3082,7 +3141,7 @@ class GenericRuntime:
             }
         try:
             state.complete_effect(
-                key, status="done", response={"ok": True, "result": raw_result}
+                key, status="done", response={"ok": True, "result": raw_result, "arguments": prepared}
             )
         except Exception:
             pass

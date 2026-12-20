@@ -2209,6 +2209,17 @@ def _rule_required_lookups(
 def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, Any]:
     structured = rule.get("structured_facts") if isinstance(rule.get("structured_facts"), dict) else {}
     condition = rule.get("condition") if isinstance(rule.get("condition"), dict) else {}
+    approval_exemption = re.search(
+        r"\b(?:without|with no|no need for)\s+(?:any\s+)?approval\b", rule_text, re.IGNORECASE,
+    )
+    cap_without_approval = (
+        _rule_cap_cents(rule_text) is not None
+        and approval_exemption is not None
+        and not re.search(r"\b(?:never|must not|do not|cannot)\b", rule_text, re.IGNORECASE)
+        and not _APPROVAL_RULE_TEXT_RE.search(
+            rule_text[:approval_exemption.start()] + rule_text[approval_exemption.end():]
+        )
+    )
     limit: int | None = None
     for key in (
         "approval_limit_cents",
@@ -2287,7 +2298,7 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             re.IGNORECASE,
         )
     )
-    no_approval = bool(
+    no_approval = cap_without_approval or bool(
         re.search(
             r"\b(?:never|does\s+not|doesn't|do\s+not|don't|no\s+longer)\s+"
             r"(?:needs?|require[sd]?|requiring)?\s*(?:any\s+)?approval\b",
@@ -2295,6 +2306,8 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             re.IGNORECASE,
         )
     )
+    if cap_without_approval:
+        limit = None
     requires_approval = bool(
         limit is not None
         or days is not None
@@ -2325,7 +2338,9 @@ def _tool_needs_review(profile: dict[str, Any]) -> bool:
 
 _PENCE_VALUE_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d+)\s*(?:pence|pennies|cents?)\b", re.IGNORECASE)
 _CAP_VALUE_RE = re.compile(
-    r"\b(?:capped\s+at|capped\s+to|cap(?:ped)?\s+(?:of|at)?|up\s+to|no\s+more\s+than|maximum(?:\s+of)?|max(?:imum)?\s+of)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:pence|pennies|cents?)\b",
+    r"\b(?:capped\s+at|capped\s+to|cap(?:ped)?\s+(?:of|at)?|up\s+to|no\s+more\s+than|maximum(?:\s+of)?|max(?:imum)?\s+of)\s*"
+    r"(?:(?P<currency>[€£$])\s*(?P<major>[\d,]+(?:\.\d{1,2})?)(?![\d.])|"
+    r"(?P<minor>[\d,]+(?:\.\d+)?)\s*(?:pence|pennies|cents?)\b)",
     re.IGNORECASE,
 )
 _THRESHOLD_VALUE_RE = re.compile(
@@ -2350,7 +2365,14 @@ def _rule_cap_cents(text: str) -> int | None:
     match = _CAP_VALUE_RE.search(str(text or ""))
     if match is None:
         return None
-    return _parse_int_text(match.group(1))
+    if match.group("currency"):
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            return int(Decimal(match.group("major").replace(",", "")) * 100)
+        except InvalidOperation:
+            return None
+    return _parse_int_text(match.group("minor"))
 
 
 def _statement_pence_values(text: str) -> list[int]:
@@ -3532,8 +3554,8 @@ def derive_action_intent_policy(
         tool for tool in mutating_tools if _tool_needs_review(profiles[tool])
     }
     approval_required_tools = (
-        ((needs_review_tools - threshold_approval_tools) | direct_approval_tools)
-        - no_approval_tools
+        (needs_review_tools - threshold_approval_tools - no_approval_tools)
+        | direct_approval_tools
     )
     # Approval-gated capabilities described only in discovery questions or the
     # request brief (for example "cancel" only appearing in a rule's question)
@@ -4587,13 +4609,17 @@ def validate_tool_call(
         if trusted_cents
         else set()
     )
-    if trusted_cents and tool_rules_caps:
-        cap_value = float(min(tool_rules_caps))
-        allowed_cents = {
-            min(float(base), cap_value)
-            for base in trusted_cents
-            if float(base) >= 0
-        }
+    if tool_rules_caps:
+        cap_value = min(tool_rules_caps)
+        if (plan_value is not None and amounts and plan_value > cap_value) or any(
+            cents > cap_value for _, _, cents in amounts
+        ):
+            return {
+                "code": "amount_mismatch",
+                "message": "Proposed amount exceeds the product policy cap; no action was taken.",
+            }
+        if trusted_cents:
+            allowed_cents = {min(base, cap_value) for base in trusted_cents}
 
     def matches_expected(key_text: str, parsed: float, cents: float, expected: set[float] | set[int]) -> bool:
         if not expected:
