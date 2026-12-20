@@ -31,6 +31,15 @@ CLIENT_INFO = mcp_types.Implementation(name="forge-harness", version="0.1.0")
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 
+WORLD_RETRY_BASE_DELAY_SECONDS = 2.0
+WORLD_RETRY_MAX_DELAY_SECONDS = 20.0
+
+
+def world_retry_delay(attempt: int) -> float:
+    """Return the wait after a failed 1-based attempt: 2, 4, 8, 16, 20, 20 ... s."""
+    exponent = max(0, int(attempt) - 1)
+    return min(WORLD_RETRY_MAX_DELAY_SECONDS, WORLD_RETRY_BASE_DELAY_SECONDS * (2**exponent))
+
 
 class WorldClientError(RuntimeError):
     pass

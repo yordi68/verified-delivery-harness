@@ -1,0 +1,20 @@
+{
+  "run_id": "01a29101-0d7e-70ab-8e47-6f5ca2d81062",
+  "product_id": "larkspur-pantry",
+  "source": "VPS SQLite effects table, selected synthetic delivery IDs and allowlisted metadata fields",
+  "refund_effects": [
+    {
+      "delivery_id": "LK-4",
+      "status": "done",
+      "amount_minor_units": 1250,
+      "accepted_by_service": 1,
+      "status_at_service_response": "pending"
+    }
+  ],
+  "action_effect_counts": [
+    {
+      "delivery_id": "LK-4",
+      "effect_count": 3
+    }
+  ]
+}

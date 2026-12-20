@@ -18,18 +18,18 @@
       "halden-change-1"
     ],
     "all_attempts": {
-      "count": 1,
+      "count": 2,
       "failed_model_calls": 0,
-      "failed_stage_runs": 0,
-      "model_calls": 0,
+      "failed_stage_runs": 1,
+      "model_calls": 4,
       "model_known_cost_usd": "0.000000",
       "model_unknown_cost_calls": 0,
-      "stage_duration_ms": 41976,
+      "stage_duration_ms": 352364,
       "stage_input_tokens": 0,
       "stage_known_cost_usd": "0.000000",
       "stage_output_tokens": 0,
-      "stage_runs": 4,
-      "stage_unknown_cost_rows": 4
+      "stage_runs": 6,
+      "stage_unknown_cost_rows": 6
     },
     "orders": [
       {
@@ -66,23 +66,48 @@
         "stage_runs": 4,
         "stage_unknown_cost_rows": 4,
         "state": "live"
+      },
+      {
+        "accepted": false,
+        "commit_shas": [],
+        "failed_model_calls": 0,
+        "failed_stage_runs": 1,
+        "live_evidence": [],
+        "model_calls": 4,
+        "model_known_cost_usd": "0.000000",
+        "model_unknown_cost_calls": 0,
+        "order_id": "larkspur-change-1",
+        "product_id": "larkspur-pantry",
+        "release_statuses": [],
+        "release_versions": [],
+        "retry_attempt_order_ids": [],
+        "run_id": "01a29101-0d7e-70ab-8e47-6f5ca2d81062",
+        "stage_duration_ms": 310388,
+        "stage_input_tokens": 0,
+        "stage_known_cost_usd": "0.000000",
+        "stage_output_tokens": 0,
+        "stage_runs": 2,
+        "stage_unknown_cost_rows": 2,
+        "state": "failed"
       }
     ],
     "unaccepted": {
-      "count": 0,
+      "count": 1,
       "failed_model_calls": 0,
-      "failed_stage_runs": 0,
-      "model_calls": 0,
+      "failed_stage_runs": 1,
+      "model_calls": 4,
       "model_known_cost_usd": "0.000000",
       "model_unknown_cost_calls": 0,
-      "stage_duration_ms": 0,
+      "stage_duration_ms": 310388,
       "stage_input_tokens": 0,
       "stage_known_cost_usd": "0.000000",
       "stage_output_tokens": 0,
-      "stage_runs": 0,
-      "stage_unknown_cost_rows": 0
+      "stage_runs": 2,
+      "stage_unknown_cost_rows": 2
     },
-    "unaccepted_orders": []
+    "unaccepted_orders": [
+      "larkspur-change-1"
+    ]
   },
   "definitions": {
     "accepted_change": "order.kind='change' with live evidence on a linked release: switched_live_at, release status active/superseded, product active_release_id/active_version, or order state live with matching release_version; failed stage_runs and model_calls with the same order_id (or candidate commit when order_id is absent) are included; earlier failed change orders for the same product/run are attributed to the next accepted change order and included in its totals via retry_attempt_order_ids",
@@ -123,39 +148,65 @@
         "rejected": 0,
         "run_id": "01a27f21-7430-7346-a429-fdc7fc8520d6",
         "unique_served_requests": 47
+      },
+      "01a29101-0d7e-70ab-8e47-6f5ca2d81062": {
+        "avg_delivery_latency_ms": "9175.0",
+        "avg_live_model_latency_ms": "0.0",
+        "deferred": 29,
+        "delivery_duration_ms_total": 2853437,
+        "delivery_latency_samples": 311,
+        "duplicate_delivery_rows_ignored": 0,
+        "fully_allocated_known_cost_per_unique_served_request_usd": "0.000000",
+        "fully_allocated_known_cost_usd": "0.000000",
+        "fully_allocated_model_calls": 8,
+        "fully_allocated_unknown_cost_calls": 0,
+        "handled": 280,
+        "live_known_cost_per_unique_served_request_usd": "0.000000",
+        "live_known_cost_usd": "0.000000",
+        "live_model_calls": 0,
+        "live_model_latency_samples": 0,
+        "live_unknown_cost_calls": 0,
+        "max_delivery_latency_ms": 39883,
+        "products": [
+          "larkspur-pantry"
+        ],
+        "rejected": 2,
+        "run_id": "01a29101-0d7e-70ab-8e47-6f5ca2d81062",
+        "unique_served_requests": 311
       }
     },
     "totals": {
-      "avg_delivery_latency_ms": "13086.7",
+      "avg_delivery_latency_ms": "9688.6",
       "avg_live_model_latency_ms": "0.0",
-      "deferred": 6,
-      "delivery_duration_ms_total": 615073,
-      "delivery_latency_samples": 47,
+      "deferred": 35,
+      "delivery_duration_ms_total": 3468510,
+      "delivery_latency_samples": 358,
       "duplicate_delivery_rows_ignored": 0,
       "fully_allocated_known_cost_per_unique_served_request_usd": "0.000000",
       "fully_allocated_known_cost_usd": "0.000000",
-      "fully_allocated_model_calls": 0,
+      "fully_allocated_model_calls": 8,
       "fully_allocated_unknown_cost_calls": 0,
-      "handled": 41,
+      "handled": 321,
       "live_known_cost_per_unique_served_request_usd": "0.000000",
       "live_known_cost_usd": "0.000000",
       "live_model_calls": 0,
       "live_model_latency_samples": 0,
       "live_unknown_cost_calls": 0,
-      "max_delivery_latency_ms": 38455,
-      "rejected": 0,
+      "max_delivery_latency_ms": 39883,
+      "rejected": 2,
       "run_ids": [
-        "01a27f21-7430-7346-a429-fdc7fc8520d6"
+        "01a27f21-7430-7346-a429-fdc7fc8520d6",
+        "01a29101-0d7e-70ab-8e47-6f5ca2d81062"
       ],
-      "unique_served_requests": 47
+      "unique_served_requests": 358
     }
   },
   "model_calls": {
-    "avg_latency_ms": "0.0",
-    "count": 0,
-    "input_tokens": 0,
+    "avg_latency_ms": "49082.5",
+    "count": 8,
+    "input_tokens": 352424,
     "known_cost_usd": "0.000000",
-    "output_tokens": 0,
+    "output_tokens": 70180,
     "unknown_cost_calls": 0
   },
   "schema": "forge-accounting-v1",
@@ -170,70 +221,72 @@
   "stage": {
     "by_stage": {
       "build": {
-        "avg_duration_ms": "3033.5",
-        "count": 2,
-        "duration_ms": 6067,
-        "duration_samples": 2,
-        "input_tokens": 0,
+        "avg_duration_ms": "117771.0",
+        "count": 4,
+        "duration_ms": 471084,
+        "duration_samples": 4,
+        "input_tokens": 172026,
         "known_cost_usd": "0.000000",
         "outcomes": {
-          "succeeded": 2
+          "failed": 1,
+          "succeeded": 3
         },
-        "output_tokens": 0,
-        "unknown_cost_rows": 2
+        "output_tokens": 34024,
+        "unknown_cost_rows": 3
       },
       "deploy": {
-        "avg_duration_ms": "5229.0",
-        "count": 2,
-        "duration_ms": 10458,
-        "duration_samples": 2,
+        "avg_duration_ms": "4210.3",
+        "count": 3,
+        "duration_ms": 12631,
+        "duration_samples": 3,
         "input_tokens": 0,
         "known_cost_usd": "0.000000",
         "outcomes": {
-          "succeeded": 2
+          "succeeded": 3
         },
         "output_tokens": 0,
-        "unknown_cost_rows": 2
+        "unknown_cost_rows": 3
       },
       "discover": {
-        "avg_duration_ms": "61070.0",
-        "count": 2,
-        "duration_ms": 122140,
-        "duration_samples": 2,
+        "avg_duration_ms": "41957.2",
+        "count": 4,
+        "duration_ms": 167829,
+        "duration_samples": 4,
         "input_tokens": 0,
         "known_cost_usd": "0.000000",
         "outcomes": {
-          "succeeded": 2
+          "succeeded": 4
         },
         "output_tokens": 0,
-        "unknown_cost_rows": 2
+        "unknown_cost_rows": 4
       },
       "test": {
-        "avg_duration_ms": "4216.5",
-        "count": 2,
-        "duration_ms": 8433,
-        "duration_samples": 2,
+        "avg_duration_ms": "15008.7",
+        "count": 3,
+        "duration_ms": 45026,
+        "duration_samples": 3,
         "input_tokens": 0,
         "known_cost_usd": "0.000000",
         "outcomes": {
-          "succeeded": 2
+          "succeeded": 3
         },
         "output_tokens": 0,
-        "unknown_cost_rows": 2
+        "unknown_cost_rows": 3
       }
     },
     "totals": {
-      "avg_duration_ms": "18387.2",
-      "count": 8,
-      "duration_ms": 147098,
-      "duration_samples": 8,
-      "input_tokens": 0,
+      "avg_duration_ms": "49755.0",
+      "count": 14,
+      "duration_ms": 696570,
+      "duration_samples": 14,
+      "input_tokens": 172026,
       "known_cost_usd": "0.000000",
       "outcomes": {
-        "succeeded": 8
+        "failed": 1,
+        "succeeded": 13
       },
-      "output_tokens": 0,
-      "unknown_cost_rows": 8
+      "output_tokens": 34024,
+      "unknown_cost_rows": 13
     }
   }
 }

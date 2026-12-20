@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -126,7 +127,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
     # not known here.
     mcp_server.streamable_http_app(
         streamable_http_path="/mcp",
-        stateless_http=False,
+        stateless_http=os.environ.get("HARNESS_MCP_STATELESS", "").strip().lower()
+        in {"1", "true", "yes"},
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     mcp_asgi = StreamableHTTPASGIApp(mcp_server.session_manager)

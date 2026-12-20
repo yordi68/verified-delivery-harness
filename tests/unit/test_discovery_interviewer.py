@@ -18,7 +18,7 @@ from harness.discovery.interviewer import DiscoveryEngine
 from harness.discovery.mold import build_initial_mold, validate_mold_traceability
 from harness.discovery.requirements import general_defaults
 from harness.evidence.ledger import EvidenceLedger
-from harness.integrations.world import WorldToolError
+from harness.integrations.world import WorldClientError, WorldToolError, world_retry_delay
 from harness.storage.database import Database
 
 HOLIDAY_CHANGE_TEXT = (
@@ -933,6 +933,18 @@ async def test_new_product_discovery_without_world_defaults_every_category(
     assert mold["source_request"]["source"]["event"] == "client_request"
 
 
+def test_world_retry_delay_grows_and_is_capped():
+    assert [world_retry_delay(attempt) for attempt in range(1, 8)] == [
+        2.0,
+        4.0,
+        8.0,
+        16.0,
+        20.0,
+        20.0,
+        20.0,
+    ]
+
+
 async def test_new_product_discovery_redacts_client_failure_and_brief_failure(
     settings: Settings, db: Database, evidence: EvidenceLedger
 ):
@@ -953,23 +965,54 @@ async def test_new_product_discovery_redacts_client_failure_and_brief_failure(
     row = await db.get_mold("scheduling-desk", "1.0.0")
     assert row is not None and validate_mold_traceability(row["content"]) == []
 
-    # Persistent world_brief failure also falls back to client_request + defaults.
+    # Persistent world_brief failure fails discovery before an empty mold can be built.
     fake = FakeWorld(
         fail_brief=RuntimeError(f"brief endpoint down for {token}"),
     )
     engine2 = _engine(settings, db, evidence, client=fake)
     order2 = _order(order_id="order-brieffail", product_id="scheduling-desk-2")
-    details2 = await engine2.discover(order2)
-    assert details2["warnings"]
-    assert token not in " ".join(details2["warnings"])
-    assert "[REDACTED]" in " ".join(details2["warnings"])
-    assert details2["questions_asked"] == 0
+    with pytest.raises(WorldClientError) as excinfo:
+        await engine2.discover(order2)
+    message = str(excinfo.value)
+    assert "world unavailable during discovery" in message
+    assert token not in message
+    assert "[REDACTED]" in message
     assert fake.calls == []
-    row2 = await db.get_mold("scheduling-desk-2", "1.0.0")
-    assert row2 is not None and validate_mold_traceability(row2["content"]) == []
-    records = _conversation_records(settings, "run-1", "order-brieffail")
-    assert [record["event"] for record in records] == ["client_request"]
-    assert row2["content"]["discovery"]["warnings"]
+    assert await db.get_mold("scheduling-desk-2", "1.0.0") is None
+
+
+async def test_new_product_discovery_retries_transient_world_failure_with_growing_waits(
+    settings: Settings, db: Database, evidence: EvidenceLedger
+):
+    class FlakyWorld(FakeWorld):
+        def __init__(self, fail_attempts: int) -> None:
+            super().__init__()
+            self.fail_attempts = fail_attempts
+            self.brief_attempts = 0
+
+        async def world_brief(self) -> Any:
+            self.brief_attempts += 1
+            if self.brief_attempts <= self.fail_attempts:
+                raise RuntimeError("503 Service Unavailable")
+            return await super().world_brief()
+
+    fake = FlakyWorld(fail_attempts=4)
+    resilient = settings.model_copy(update={"world_retries": 6})
+    engine = _engine(resilient, db, evidence, client=fake)
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    engine._retry_sleep = record_sleep  # type: ignore[method-assign]
+    details = await engine.discover(_order(order_id="order-flaky"))
+
+    assert fake.brief_attempts == 5
+    assert delays == [2.0, 4.0, 8.0, 16.0]
+    assert details["questions_asked"] > 0
+    assert not any("world unavailable" in warning for warning in details["warnings"])
+    row = await db.get_mold("scheduling-desk", "1.0.0")
+    assert row is not None and validate_mold_traceability(row["content"]) == []
 
 
 async def test_new_product_discovery_stops_at_world_budget_exhaustion(

@@ -764,8 +764,100 @@ def _push_git(
         raise GitRemoteError(f"git push to {display} failed: {message[:300]}") from None
     if proc.returncode != 0:
         output = (proc.stderr or proc.stdout or "").strip()
-        message = _redact(output, secrets)
-        raise GitRemoteError(f"git push to {display} failed: {message[:500]}")
+        lowered = output.lower()
+        if any(
+            marker in lowered
+            for marker in (
+                "non-fast-forward",
+                "fetch first",
+                "updates were rejected",
+                "failed to push some refs",
+            )
+        ):
+            fetched = subprocess.run(
+                ["git", "-C", str(repo_path), "fetch", "--no-tags", push_target, "main"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=60,
+                env=env,
+            )
+            old_sha = ""
+            if fetched.returncode == 0:
+                rev = subprocess.run(
+                    ["git", "-C", str(repo_path), "rev-parse", "FETCH_HEAD"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=15,
+                    env=env,
+                )
+                if rev.returncode == 0:
+                    old_sha = rev.stdout.strip().lower()
+            archived = False
+            if old_sha:
+                archive_ref = f"refs/heads/archive-before-{old_sha[:12]}"
+                archive = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo_path),
+                        "push",
+                        push_target,
+                        f"{old_sha}:{archive_ref}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=60,
+                    env=env,
+                )
+                archived = archive.returncode == 0
+            if archived and old_sha:
+                forced = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(repo_path),
+                        "push",
+                        "--porcelain",
+                        f"--force-with-lease=refs/heads/main:{old_sha}",
+                        push_target,
+                        "HEAD:refs/heads/main",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=60,
+                    env=env,
+                )
+                if forced.returncode == 0:
+                    proc = forced
+                else:
+                    message = _redact(
+                        (forced.stderr or forced.stdout or "").strip(), secrets
+                    )
+                    raise GitRemoteError(
+                        f"git push to {display} failed after archiving remote history: "
+                        f"{message[:500]}"
+                    )
+            else:
+                message = _redact(output, secrets)
+                raise GitRemoteError(
+                    f"git push to {display} failed; could not preserve existing remote history: "
+                    f"{message[:500]}"
+                )
+        else:
+            message = _redact(output, secrets)
+            raise GitRemoteError(f"git push to {display} failed: {message[:500]}")
     try:
         head_proc = subprocess.run(
             ["git", "-C", str(repo_path), "rev-parse", "HEAD"],

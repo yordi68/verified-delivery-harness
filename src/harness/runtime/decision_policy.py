@@ -159,6 +159,143 @@ _MONEY_MARKERS = (
     "payout",
 )
 _SUBJECT_KEYS = {"subject", "email", "resource", "reference", "recipient"}
+_IDENTIFIER_KEY_SUFFIXES = (
+    "_id",
+    "_ref",
+    "_reference",
+    "_number",
+    "_no",
+    "_code",
+    "_identifier",
+)
+_IDENTIFIER_KEY_EXACT = frozenset({"id", "ref", "reference", "number", "no", "identifier"})
+_IDENTIFIER_KEY_SKIP = frozenset(
+    {
+        "idempotency_key",
+        "idempotencykey",
+        "delivery_id",
+        "event_id",
+        "approval_id",
+        "trace_id",
+        "correlation_id",
+        "message_id",
+        "dedupe_key",
+    }
+)
+
+
+def is_identifier_key(key: Any, *, include_subject_keys: bool = True) -> bool:
+    text = str(key or "").strip().lower()
+    if not text or text in _IDENTIFIER_KEY_SKIP:
+        return False
+    if include_subject_keys and text in _SUBJECT_KEYS:
+        return True
+    if any(
+        marker in text
+        for marker in (
+            "idempotency",
+            "dedupe",
+            "trace",
+            "correlation",
+            "password",
+            "secret",
+            "token",
+        )
+    ):
+        return False
+    if text.endswith("_code") and any(
+        marker in text
+        for marker in (
+            "status",
+            "error",
+            "reason",
+            "decline",
+            "currency",
+            "country",
+            "postal",
+            "dial",
+        )
+    ):
+        return False
+    return text in _IDENTIFIER_KEY_EXACT or text.endswith(_IDENTIFIER_KEY_SUFFIXES)
+
+
+def _declared_identifier_keys(mold_content: dict[str, Any] | None) -> tuple[set[str], bool]:
+    keys: set[str] = {"request_id"}
+    has_contract_identifiers = False
+    entries = mold_content.get("service_contracts") if isinstance(mold_content, dict) else None
+    if not isinstance(entries, list):
+        return keys, False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        schema: Any = None
+        for key in ("input_schema", "inputSchema", "schema"):
+            if key not in entry:
+                continue
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip().startswith("{"):
+                try:
+                    schema = json.loads(value)
+                except (TypeError, ValueError):
+                    schema = None
+            elif isinstance(value, dict):
+                schema = value
+            break
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(properties, dict):
+            continue
+        for name in properties:
+            text = str(name).strip().lower()
+            if text and is_identifier_key(text):
+                keys.add(text)
+                has_contract_identifiers = True
+    return keys, has_contract_identifiers
+
+
+def _subject_identifier_links(
+    sources: list[Any],
+    *,
+    declared_keys: set[str],
+    restrict_to_declared: bool,
+) -> dict[str, set[str]]:
+    links: dict[str, set[str]] = {}
+
+    def allowed_key(name: str) -> bool:
+        lowered = name.strip().lower()
+        if lowered == "request_id":
+            return True
+        if restrict_to_declared:
+            return lowered in declared_keys
+        return is_identifier_key(lowered, include_subject_keys=False)
+
+    def visit(node: Any, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            values: set[str] = set()
+            for key, value in node.items():
+                if not allowed_key(str(key)):
+                    continue
+                if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                    text = str(value).strip()
+                    if text and "{{" not in text:
+                        values.add(text)
+            for value in values:
+                links.setdefault(value, set()).update(values - {value})
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    visit(value, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    visit(item, depth + 1)
+
+    for source in sources:
+        visit(source)
+    return links
+
+
 _AMOUNT_KEYS = {
     "amount_cents",
     "amount",
@@ -194,6 +331,139 @@ def _amount_cents_candidates(key: Any, value: Any) -> set[float]:
     if text in {"amount", "quote", "price", "cost", "total", "fee", "charge", "refund", "credit", "payment"}:
         return {parsed, parsed * 100.0}
     return {parsed}
+
+
+_LINE_FEE_WORDS = (
+    "delivery",
+    "shipping",
+    "packing",
+    "tax",
+    "fee",
+    "service",
+    "charge",
+    "vat",
+)
+
+
+def _line_price_cents(record: Mapping[str, Any]) -> int | None:
+    for key in ("unit_price_cents", "price_cents"):
+        value = record.get(key)
+        parsed = _numeric(value)
+        if parsed is not None and parsed >= 0:
+            return int(round(parsed))
+    for key in ("unit_price", "price", "amount"):
+        if key not in record or record.get(key) in (None, ""):
+            continue
+        value = record.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            match = re.fullmatch(
+                r"(?:[€$£]\s*)?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)",
+                text,
+            )
+            if match is None:
+                continue
+            raw = match.group(1).replace(",", "")
+            try:
+                from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+                amount = Decimal(raw)
+            except (InvalidOperation, ValueError, ArithmeticError):
+                continue
+            if "." in raw or any(symbol in text for symbol in ("€", "$", "£")):
+                return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            return int(amount)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            return max(0, value)
+        if isinstance(value, float) and value >= 0:
+            if value.is_integer():
+                return int(value)
+            return int(round(value * 100.0))
+    return None
+
+
+def _line_quantity(record: Mapping[str, Any]) -> int | None:
+    for key in ("qty", "quantity", "count", "units"):
+        value = record.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, float) and value.is_integer() and value > 0:
+            return int(value)
+        if isinstance(value, str) and value.strip().isdigit():
+            parsed = int(value.strip())
+            if parsed > 0:
+                return parsed
+    return None
+
+
+def _itemized_line_is_fee(record: Mapping[str, Any]) -> bool:
+    kind = str(
+        record.get("kind")
+        or record.get("type")
+        or record.get("category")
+        or record.get("line_type")
+        or ""
+    ).lower()
+    if any(word in kind for word in _LINE_FEE_WORDS):
+        return True
+    label = " ".join(
+        str(record.get(key) or "")
+        for key in ("item", "name", "title", "product", "description", "label")
+    ).lower()
+    return any(word in label for word in _LINE_FEE_WORDS)
+
+
+def _itemized_line_amounts(source: Any) -> set[float]:
+    """Derive allowed money amounts from trusted itemized line records.
+
+    Refunds and credits for specific items are arithmetic on trusted order
+    lines (unit price times affected quantity, or sums across non-fee lines),
+    so those computed values must be valid action amounts even though they do
+    not appear verbatim as scalar fields in the lookup result.
+    """
+    lines: list[tuple[int, int, bool]] = []
+
+    def walk(value: Any, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(value, Mapping):
+            price = _line_price_cents(value)
+            quantity = _line_quantity(value)
+            has_item_identity = any(
+                key in value for key in ("item", "name", "title", "product", "sku", "kind")
+            )
+            if price is not None and price > 0 and (quantity is not None or has_item_identity):
+                lines.append((price, quantity or 1, _itemized_line_is_fee(value)))
+            for child in value.values():
+                walk(child, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child, depth + 1)
+
+    walk(source)
+    amounts: set[float] = set()
+    non_fee_lines = [(price, quantity) for price, quantity, fee in lines if not fee]
+    for price, quantity in non_fee_lines:
+        for count in range(1, min(quantity, 200) + 1):
+            amounts.add(float(price * count))
+    if non_fee_lines:
+        non_fee_totals = [price * quantity for price, quantity in non_fee_lines]
+        amounts.add(float(sum(non_fee_totals)))
+        if 1 < len(non_fee_lines) <= 8:
+            for mask in range(1, 1 << len(non_fee_lines)):
+                if mask & (mask - 1) == 0:
+                    continue
+                total = sum(
+                    total_price
+                    for index, total_price in enumerate(non_fee_totals)
+                    if mask & (1 << index)
+                )
+                amounts.add(float(total))
+    return {value for value in amounts if value > 0}
 _TIME_KEYS = {
     "virtual_now",
     "now",
@@ -1939,6 +2209,17 @@ def _rule_required_lookups(
 def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, Any]:
     structured = rule.get("structured_facts") if isinstance(rule.get("structured_facts"), dict) else {}
     condition = rule.get("condition") if isinstance(rule.get("condition"), dict) else {}
+    approval_exemption = re.search(
+        r"\b(?:without|with no|no need for)\s+(?:any\s+)?approval\b", rule_text, re.IGNORECASE,
+    )
+    cap_without_approval = (
+        _rule_cap_cents(rule_text) is not None
+        and approval_exemption is not None
+        and not re.search(r"\b(?:never|must not|do not|cannot)\b", rule_text, re.IGNORECASE)
+        and not _APPROVAL_RULE_TEXT_RE.search(
+            rule_text[:approval_exemption.start()] + rule_text[approval_exemption.end():]
+        )
+    )
     limit: int | None = None
     for key in (
         "approval_limit_cents",
@@ -1967,8 +2248,22 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             except ValueError:
                 continue
             if amount > 0:
-                limit = int(round(amount * 100)) if ("$" in match.group(0) or "." in match.group(1)) else int(round(amount))
+                limit = int(round(amount * 100)) if any(symbol in match.group(0) for symbol in ("$", "€", "£")) or "." in match.group(1) else int(round(amount))
                 break
+    if limit is None and (
+        _rule_looks_approval(rule) or re.search(r"\bapprov", rule_text, re.IGNORECASE)
+    ):
+        currency_match = re.search(
+            r"(?:€|£|\$)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)",
+            rule_text,
+        )
+        if currency_match is not None:
+            try:
+                amount = float(currency_match.group(1).replace(",", ""))
+            except ValueError:
+                amount = 0.0
+            if amount > 0:
+                limit = int(round(amount * 100))
     days: int | None = None
     for key in ("approval_days", "window_days", "days"):
         value = structured.get(key)
@@ -2003,7 +2298,7 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             re.IGNORECASE,
         )
     )
-    no_approval = bool(
+    no_approval = cap_without_approval or bool(
         re.search(
             r"\b(?:never|does\s+not|doesn't|do\s+not|don't|no\s+longer)\s+"
             r"(?:needs?|require[sd]?|requiring)?\s*(?:any\s+)?approval\b",
@@ -2011,6 +2306,8 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
             re.IGNORECASE,
         )
     )
+    if cap_without_approval:
+        limit = None
     requires_approval = bool(
         limit is not None
         or days is not None
@@ -2023,6 +2320,13 @@ def _approval_rule_details(rule: dict[str, Any], rule_text: str) -> dict[str, An
         "limit_cents": limit,
         "days": days,
         "channel": channel,
+        "inclusive": bool(
+            re.search(
+                r"\b(?:or\s+more|or\s+higher|or\s+greater|at\s+least|and\s+above|inclusive)\b",
+                rule_text,
+                re.IGNORECASE,
+            )
+        ),
         "rejectable": bool(re.search(r"\b(?:approv|reject|deny|decline)\w*\b", rule_text, re.IGNORECASE)),
     }
 
@@ -2034,7 +2338,9 @@ def _tool_needs_review(profile: dict[str, Any]) -> bool:
 
 _PENCE_VALUE_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})+|\d+)\s*(?:pence|pennies|cents?)\b", re.IGNORECASE)
 _CAP_VALUE_RE = re.compile(
-    r"\b(?:capped\s+at|capped\s+to|cap(?:ped)?\s+(?:of|at)?|up\s+to|no\s+more\s+than|maximum(?:\s+of)?|max(?:imum)?\s+of)\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:pence|pennies|cents?)\b",
+    r"\b(?:capped\s+at|capped\s+to|cap(?:ped)?\s+(?:of|at)?|up\s+to|no\s+more\s+than|maximum(?:\s+of)?|max(?:imum)?\s+of)\s*"
+    r"(?:(?P<currency>[€£$])\s*(?P<major>[\d,]+(?:\.\d{1,2})?)(?![\d.])|"
+    r"(?P<minor>[\d,]+(?:\.\d+)?)\s*(?:pence|pennies|cents?)\b)",
     re.IGNORECASE,
 )
 _THRESHOLD_VALUE_RE = re.compile(
@@ -2059,7 +2365,14 @@ def _rule_cap_cents(text: str) -> int | None:
     match = _CAP_VALUE_RE.search(str(text or ""))
     if match is None:
         return None
-    return _parse_int_text(match.group(1))
+    if match.group("currency"):
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            return int(Decimal(match.group("major").replace(",", "")) * 100)
+        except InvalidOperation:
+            return None
+    return _parse_int_text(match.group("minor"))
 
 
 def _statement_pence_values(text: str) -> list[int]:
@@ -2136,7 +2449,7 @@ def _statement_is_actionable(
             return True
         if first_token in {
             "give", "issue", "grant", "use", "call", "check", "file", "reply",
-            "merge", "set", "send", "notify", "cancel", "skip", "pause", "swap",
+            "merge", "set", "send", "sign", "notify", "cancel", "skip", "pause", "swap",
             "update", "change", "dispatch", "book", "schedule", "apply", "process",
             "complete", "create", "mark", "record", "route", "assign", "escalate",
             "waitlist", "open", "close", "solve", "delete", "remove", "charge",
@@ -2145,10 +2458,17 @@ def _statement_is_actionable(
         }:
             return True
     if re.search(
-        r"(?:^|[,;.!?]\s+)(?:merge|reply|set|send|file|use|call|give|issue|grant|refund|credit|"
+        r"(?:^|[,;.!?]\s+)(?:merge|reply|set|send|sign|file|use|call|give|issue|grant|refund|credit|"
         r"cancel|skip|pause|swap|update|change|dispatch|book|schedule|notify|confirm|remind|"
         r"check|verify|apply|process|complete|create|mark|record|route|assign|escalate|waitlist|"
         r"open|close|solve|charge|pay|approve|reject|waive)\b",
+        lower,
+    ):
+        return True
+    if re.search(
+        r"\b(?:are|is|include|includes|handle|handles|cover|covers)\b(?:\W+\w+){0,4}\W+"
+        r"(?:skips?|pauses?|cancels?|cancellations?|swaps?|changes?|refunds?|credits?|"
+        r"replies|merges?|address\s+changes?)\b",
         lower,
     ):
         return True
@@ -2285,9 +2605,14 @@ def _tool_span(
         stem = _stem_token(token)
         if not stem:
             continue
-        if stem not in profile.get("name_stems", set()):
+        matched_stems = [
+            candidate
+            for candidate in profile.get("name_stems", set())
+            if _tokens_match(token, candidate)
+        ]
+        if not matched_stems:
             continue
-        if tool_token_counts.get(stem, 0) == 1:
+        if any(tool_token_counts.get(candidate, 0) == 1 for candidate in matched_stems):
             return match.start(), match.end()
     return None
 
@@ -3085,10 +3410,26 @@ def derive_action_intent_policy(
                     for lookup in required_lookups:
                         if lookup not in bucket:
                             bucket.append(lookup)
+                conditional_office = bool(
+                    re.search(
+                        r"\b(?:office\s+customers?|customer\s+ids?\s+starting|"
+                        r"on\s+an?\s+office\s+order|for\s+office\s+orders?)\b",
+                        statement_text,
+                        re.IGNORECASE,
+                    )
+                )
+                if (
+                    conditional_office
+                    and approval_details["requires_approval"]
+                    and approval_details["limit_cents"] is None
+                    and approval_details["days"] is None
+                ):
+                    approval_details = dict(approval_details)
+                    approval_details["requires_approval"] = False
                 if approval_details["requires_approval"]:
                     if approval_details["limit_cents"] is not None or approval_details["days"] is not None:
                         threshold_approval_tools.add(tool)
-                    else:
+                    elif not conditional_office:
                         direct_approval_tools.add(tool)
                     if rule_id:
                         approval_rules.append(
@@ -3121,6 +3462,7 @@ def derive_action_intent_policy(
                 "requires_approval": bool(approval_details["requires_approval"]),
                 "approval_limit_cents": approval_details.get("limit_cents"),
                 "approval_days": approval_details.get("days"),
+                "approval_inclusive": bool(approval_details.get("inclusive")),
                 "approval_channel": approval_details.get("channel") or "",
                 "category": str(rule.get("category") or ""),
                 "triggers": list(triggers),
@@ -3188,6 +3530,18 @@ def derive_action_intent_policy(
                     if rule_id and rule_id not in existing["rule_ids"]:
                         existing["rule_ids"].append(rule_id)
                     existing["conditional"] = bool(existing.get("conditional")) and conditional
+    if any(
+        tool in allowed_mutating
+        and any(
+            token in tool.lower()
+            or token in str(profiles.get(tool, {}).get("description") or "").lower()
+            for token in ("ticket", "helpdesk", "hdesk")
+        )
+        for tool in mutating_tools
+    ):
+        for tool in mutating_tools:
+            if _ticket_companion_role(tool, profiles.get(tool)):
+                allowed_mutating.add(tool)
     _attach_constraints(
         non_positive_infos,
         positive_pairs,
@@ -3200,9 +3554,71 @@ def derive_action_intent_policy(
         tool for tool in mutating_tools if _tool_needs_review(profiles[tool])
     }
     approval_required_tools = (
-        ((needs_review_tools - threshold_approval_tools) | direct_approval_tools)
-        - no_approval_tools
+        (needs_review_tools - threshold_approval_tools - no_approval_tools)
+        | direct_approval_tools
     )
+    # Approval-gated capabilities described only in discovery questions or the
+    # request brief (for example "cancel" only appearing in a rule's question)
+    # are still supported client actions, but keep unrelated tools out when no
+    # trusted rule or brief text mentions them.
+    evidence_chunks: list[str] = []
+    primary_kind = all_kinds[0] if all_kinds else ""
+    if active_kind == primary_kind:
+        source_request = mold.get("source_request")
+        if isinstance(source_request, dict):
+            for key in ("text", "description", "summary", "request"):
+                value = source_request.get(key)
+                if isinstance(value, str) and value.strip():
+                    evidence_chunks.append(value)
+        elif isinstance(source_request, str) and source_request.strip():
+            evidence_chunks.append(source_request)
+        for key in ("request_text", "description", "summary"):
+            value = mold.get(key)
+            if isinstance(value, str) and value.strip():
+                evidence_chunks.append(value)
+        for key in ("rule_precedence", "approval_workflows"):
+            for item in mold.get(key) or []:
+                if not isinstance(item, dict):
+                    continue
+                for field in ("statement", "reason", "question", "condition"):
+                    value = item.get(field)
+                    if isinstance(value, str) and value.strip():
+                        evidence_chunks.append(value)
+    for rule in relevant_rules:
+        if not isinstance(rule, dict):
+            continue
+        for key in ("reason", "question", "condition"):
+            value = rule.get(key)
+            if isinstance(value, str) and value.strip():
+                evidence_chunks.append(value)
+    approval_referenced_tools: set[str] = set()
+    if evidence_chunks:
+        evidence_text = " ".join(evidence_chunks).lower()
+        evidence_tokens = {
+            _stem_token(token)
+            for token in re.findall(r"[A-Za-z0-9_]+", evidence_text)
+            if _stem_token(token)
+        }
+        for tool in approval_required_tools:
+            profile = profiles.get(tool) if isinstance(profiles.get(tool), dict) else {}
+            keywords = {
+                str(item).lower()
+                for item in (profile.get("canonical") or set())
+                if isinstance(item, str) and len(item.strip()) >= 3
+            }
+            if not keywords:
+                keywords = {
+                    str(item).lower()
+                    for item in (profile.get("name_tokens") or set())
+                    if isinstance(item, str) and len(item.strip()) >= 3
+                }
+            if any(
+                keyword in evidence_text
+                or _stem_token(keyword) in evidence_tokens
+                for keyword in keywords
+            ):
+                approval_referenced_tools.add(tool)
+    allowed_mutating |= approval_referenced_tools
     return {
         "constrained": True,
         "client_tools": client_tools,
@@ -3233,7 +3649,10 @@ def _action_identifier_pairs(arguments: Any) -> list[tuple[str, str]]:
         lowered = str(key).strip().lower()
         if lowered in _PLAN_IDENTIFIER_SKIP:
             continue
-        if not (lowered == "id" or lowered.endswith("_id") or lowered in _SUBJECT_KEYS):
+        if not (
+            lowered in _SUBJECT_KEYS
+            or is_identifier_key(lowered, include_subject_keys=False)
+        ):
             continue
         if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
             continue
@@ -3712,9 +4131,13 @@ def _narrow_active_tools(
             for tool in link.get("tools") or []:
                 if isinstance(tool, str) and tool:
                     meta_tools.add(tool)
+    profiles = intent.get("profiles") if isinstance(intent.get("profiles"), dict) else {}
+    for tool in allowed:
+        if _ticket_companion_role(tool, profiles.get(tool)):
+            meta_tools.add(tool)
     if not any_trigger:
         return None
-    if not matched and not meta_tools:
+    if not matched:
         return None
     active = [
         tool
@@ -3766,6 +4189,25 @@ def build_policy(
     trusted_ids, all_trusted_values = trusted_identifiers(
         delivery, lookup_results=lookup_results, steps=steps
     )
+    declared_identifier_keys, has_contract_identifiers = _declared_identifier_keys(mold_content)
+    subject_sources: list[Any] = []
+    if isinstance(delivery, dict):
+        subject_sources.append(delivery.get("payload"))
+    if isinstance(lookup_results, dict):
+        subject_sources.append(lookup_results)
+    if isinstance(steps, list):
+        subject_sources.append(
+            [
+                step.get("result")
+                for step in steps
+                if isinstance(step, dict) and "result" in step and "error" not in step
+            ]
+        )
+    subject_links = _subject_identifier_links(
+        subject_sources,
+        declared_keys=declared_identifier_keys,
+        restrict_to_declared=has_contract_identifiers,
+    )
     payload_amounts: dict[str, float] = {}
     trusted_amounts: dict[str, set[float]] = {}
 
@@ -3801,6 +4243,15 @@ def build_policy(
     for key_l, values in trusted_amounts.items():
         for value in values:
             trusted_amount_cents.update(_amount_cents_candidates(key_l, value))
+    for source in (lookup_results, steps):
+        if source is None:
+            continue
+        if isinstance(source, list):
+            for step in source:
+                if isinstance(step, dict) and "result" in step and "error" not in step:
+                    trusted_amount_cents.update(_itemized_line_amounts(step.get("result")))
+        else:
+            trusted_amount_cents.update(_itemized_line_amounts(source))
     virtual_now = delivery.get("virtual_now")
     if not isinstance(virtual_now, str) or not virtual_now.strip():
         if isinstance(payload, dict) and isinstance(payload.get("virtual_now"), str):
@@ -3855,6 +4306,7 @@ def build_policy(
         "approval": copy.deepcopy(approval) if isinstance(approval, dict) else None,
         "trusted_ids": trusted_ids,
         "all_trusted_values": all_trusted_values,
+        "subject_links": subject_links,
         "payload_amounts": payload_amounts,
         "trusted_amount_cents": sorted(trusted_amount_cents),
         "mold": extract_mold_policy(mold_content),
@@ -3866,7 +4318,10 @@ def build_policy(
     }
 
 
-def _approval_valid(policy: dict[str, Any]) -> tuple[bool, str, str]:
+def _approval_valid(
+    policy: dict[str, Any],
+    action_subject_values: list[str] | None = None,
+) -> tuple[bool, str, str]:
     approval = policy.get("approval")
     if not isinstance(approval, dict):
         return False, "approval_required", "Approval is required before this action; no action was taken."
@@ -3879,14 +4334,38 @@ def _approval_valid(policy: dict[str, Any]) -> tuple[bool, str, str]:
     if not approval_id:
         return False, "approval_mismatch", "Approval identifier is missing; no action was taken."
     subject = approval.get("subject")
-    if isinstance(subject, (str, int, float)) and not isinstance(subject, bool):
-        subject_text = str(subject).strip()
-        if subject_text and policy.get("all_trusted_values"):
-            if subject_text not in policy["all_trusted_values"]:
+    if subject is None:
+        return False, "approval_mismatch", "Approval subject is missing; no action was taken."
+    if isinstance(subject, bool) or not isinstance(subject, (str, int, float)):
+        return False, "approval_mismatch", "Approval subject is ambiguous or invalid; no action was taken."
+    subject_text = str(subject).strip()
+    if not subject_text:
+        return False, "approval_mismatch", "Approval subject is missing; no action was taken."
+    if policy.get("all_trusted_values"):
+        if subject_text not in policy["all_trusted_values"]:
+            return (
+                False,
+                "approval_subject_mismatch",
+                "Approval subject does not match trusted delivery facts; no action was taken.",
+            )
+    if action_subject_values:
+        normalized = {
+            str(item).strip()
+            for item in action_subject_values
+            if str(item).strip()
+        }
+        if normalized and subject_text not in normalized:
+            links = policy.get("subject_links") if isinstance(policy.get("subject_links"), dict) else {}
+            linked_subjects: set[str] = set()
+            for action_value in normalized:
+                linked = links.get(action_value)
+                if isinstance(linked, (set, list, tuple)):
+                    linked_subjects.update(str(item) for item in linked)
+            if subject_text not in linked_subjects:
                 return (
                     False,
                     "approval_subject_mismatch",
-                    "Approval subject does not match trusted delivery facts; no action was taken.",
+                    "Approval subject does not match the action subject; no action was taken.",
                 )
     return True, "", ""
 
@@ -3969,11 +4448,25 @@ def validate_tool_call(
                 }
     trusted_ids = policy.get("trusted_ids") or {}
     all_trusted = policy.get("all_trusted_values") or set()
+    action_subject_values: list[str] = []
     for key, value in args.items():
         key_text = str(key)
         if key_text in {"idempotency_key", "idempotencyKey"}:
             continue
-        is_subject = key_text.endswith("_id") or key_text in _SUBJECT_KEYS
+        if not is_identifier_key(key_text):
+            continue
+        if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
+            continue
+        if allow_placeholders and _is_planned_action_placeholder(value, plan_tools):
+            continue
+        value_text = str(value).strip()
+        if value_text:
+            action_subject_values.append(value_text)
+    for key, value in args.items():
+        key_text = str(key)
+        if key_text in {"idempotency_key", "idempotencyKey"}:
+            continue
+        is_subject = is_identifier_key(key_text)
         if not is_subject:
             continue
         if isinstance(value, bool) or value is None or isinstance(value, (dict, list)):
@@ -4009,7 +4502,9 @@ def validate_tool_call(
         if isinstance(tool, str) and tool.strip()
     }
     if name in approval_required_tools and not defer_approval:
-        valid_approval, approval_code, approval_message = _approval_valid(policy)
+        valid_approval, approval_code, approval_message = _approval_valid(
+            policy, action_subject_values
+        )
         if not valid_approval:
             return {"code": approval_code, "message": approval_message}
     existing_approval = policy.get("approval")
@@ -4114,13 +4609,17 @@ def validate_tool_call(
         if trusted_cents
         else set()
     )
-    if trusted_cents and tool_rules_caps:
-        cap_value = float(min(tool_rules_caps))
-        allowed_cents = {
-            min(float(base), cap_value)
-            for base in trusted_cents
-            if float(base) >= 0
-        }
+    if tool_rules_caps:
+        cap_value = min(tool_rules_caps)
+        if (plan_value is not None and amounts and plan_value > cap_value) or any(
+            cents > cap_value for _, _, cents in amounts
+        ):
+            return {
+                "code": "amount_mismatch",
+                "message": "Proposed amount exceeds the product policy cap; no action was taken.",
+            }
+        if trusted_cents:
+            allowed_cents = {min(base, cap_value) for base in trusted_cents}
 
     def matches_expected(key_text: str, parsed: float, cents: float, expected: set[float] | set[int]) -> bool:
         if not expected:
@@ -4179,6 +4678,11 @@ def validate_tool_call(
                             "code": "amount_not_allowed",
                             "message": "Proposed fee amount is not allowed by product policy; no action was taken.",
                         }
+    if not money_tool and amounts and tool_rules_limits:
+        for _key_text, _parsed, cents in amounts:
+            if cents > float(min(tool_rules_limits)):
+                requires_approval = True
+                break
     if amounts:
         if plan_value is not None:
             for key_text, parsed, cents in amounts:
@@ -4195,7 +4699,7 @@ def validate_tool_call(
                         "message": "Proposed amount does not match trusted delivery facts; no action was taken.",
                     }
     if not defer_approval and (requires_approval or policy.get("requires_approval")):
-        valid, code, message = _approval_valid(policy)
+        valid, code, message = _approval_valid(policy, action_subject_values)
         if not valid:
             return {"code": code, "message": message}
         approval = policy.get("approval") or {}

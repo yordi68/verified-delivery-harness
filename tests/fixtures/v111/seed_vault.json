@@ -1,0 +1,230 @@
+{
+  "schema": "forge-v19-benchmark-scenario-v1",
+  "id": "seed_vault",
+  "label": "Synthetic seed vault loan desk",
+  "synthetic": true,
+  "submission_evidence": false,
+  "fictional_tools": true,
+  "description": "Unfamiliar synthetic domain with fictional vault_* tools and approval-gated seed accession loans that require curator approval above $120.",
+  "fake_profile": "generic_approval_action",
+  "provenance": {
+    "type": "new_unfamiliar_synthetic",
+    "source": "benchmark_v19_seed_vault",
+    "notes": "All tools, client, records and requirements are fictional."
+  },
+  "initial": {
+    "version": "1.0.0",
+    "order": {
+      "order_id": "order-v19-bench-seed-vault-v1",
+      "run_id": "run-v19-bench-seed-vault",
+      "product_id": "seed-vault-desk",
+      "kind": "new_product",
+      "client_name": "Synthetic Seed Vault",
+      "request_text": "Build a seed vault desk that issues curator-approved seed accession loans for botanical collections."
+    },
+    "mold": {
+      "product_id": "seed-vault-desk",
+      "version": "1.0.0",
+      "client_name": "Synthetic Seed Vault",
+      "kind": "new_product",
+      "request_text": "Build a seed vault desk that issues curator-approved seed accession loans for botanical collections.",
+      "delivery_types": [
+        {
+          "kind": "seedloan.requested",
+          "description": "A seed loan request with accession_id, loan_cents and request_id."
+        }
+      ],
+      "rules": [
+        {
+          "id": "V1",
+          "name": "Curator approval",
+          "category": "approvals",
+          "statement": "Issue seed loans only with curator approval when the amount is above $120.",
+          "structured_facts": {
+            "approval_limit_cents": 12000
+          }
+        },
+        {
+          "id": "V2",
+          "name": "Single issuance",
+          "category": "duplicate_events",
+          "statement": "Issue the seed loan exactly once after approval with a stable idempotency key."
+        }
+      ],
+      "service_contracts": [
+        {
+          "name": "vault_lookup_accession",
+          "description": "Look up a seed accession record.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accession_id"
+            ],
+            "properties": {
+              "accession_id": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "vault_request_approval",
+          "description": "Request curator approval for a seed loan.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accession_id",
+              "loan_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "accession_id": {
+                "type": "string"
+              },
+              "loan_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "vault_issue_loan",
+          "description": "Issue a seed accession loan exactly once.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accession_id",
+              "loan_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "accession_id": {
+                "type": "string"
+              },
+              "loan_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "change": {
+    "version": "2.0.0",
+    "change_summary": "The curator approval limit for seed loans changes from $120 to $150. Everything else stays the same.",
+    "order": {
+      "order_id": "order-v19-bench-seed-vault-change",
+      "run_id": "run-v19-bench-seed-vault",
+      "product_id": "seed-vault-desk",
+      "kind": "change",
+      "client_name": "Synthetic Seed Vault",
+      "request_text": "The curator approval limit for seed loans changes from $120 to $150. Everything else stays the same."
+    },
+    "mold": {
+      "product_id": "seed-vault-desk",
+      "version": "2.0.0",
+      "client_name": "Synthetic Seed Vault",
+      "kind": "change",
+      "request_text": "Build a seed vault desk that issues curator-approved seed accession loans for botanical collections.",
+      "delivery_types": [
+        {
+          "kind": "seedloan.requested",
+          "description": "A seed loan request with accession_id, loan_cents and request_id."
+        }
+      ],
+      "rules": [
+        {
+          "id": "V1",
+          "name": "Curator approval",
+          "category": "approvals",
+          "statement": "Issue seed loans only with curator approval when the amount is above $150.",
+          "structured_facts": {
+            "approval_limit_cents": 15000
+          }
+        },
+        {
+          "id": "V2",
+          "name": "Single issuance",
+          "category": "duplicate_events",
+          "statement": "Issue the seed loan exactly once after approval with a stable idempotency key."
+        }
+      ],
+      "service_contracts": [
+        {
+          "name": "vault_lookup_accession",
+          "description": "Look up a seed accession record.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accession_id"
+            ],
+            "properties": {
+              "accession_id": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "vault_request_approval",
+          "description": "Request curator approval for a seed loan.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accession_id",
+              "loan_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "accession_id": {
+                "type": "string"
+              },
+              "loan_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "name": "vault_issue_loan",
+          "description": "Issue a seed accession loan exactly once.",
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accession_id",
+              "loan_cents",
+              "idempotency_key"
+            ],
+            "properties": {
+              "accession_id": {
+                "type": "string"
+              },
+              "loan_cents": {
+                "type": "integer"
+              },
+              "idempotency_key": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

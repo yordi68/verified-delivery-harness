@@ -33,6 +33,7 @@ from harness.runtime.decision_policy import (
     evaluate_decision,
     extract_mold_policy,
     is_approval_request_tool,
+    is_identifier_key,
     is_read_only_tool,
     load_decision_module,
     release_bound_version,
@@ -143,6 +144,157 @@ def _trim_result(value: Any, limit: int = 6000) -> Any:
     if len(text) <= limit:
         return value
     return text[:limit]
+
+
+_RESOURCE_WRAPPER_KEYS = frozenset(
+    {
+        "order",
+        "orders",
+        "ticket",
+        "tickets",
+        "subscription",
+        "subscriptions",
+        "payment",
+        "payments",
+        "account",
+        "customer",
+        "release",
+        "approval",
+        "record",
+        "item",
+        "items",
+        "resource",
+        "result",
+        "data",
+    }
+)
+
+
+_MONEY_TEXT_RE = re.compile(
+    r"^\s*(?:[€$£]\s*)?(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)\s*$"
+)
+_LINE_ITEM_LIST_KEYS = frozenset(
+    {"lines", "line_items", "items", "order_items", "entries", "products", "meals"}
+)
+
+
+def _decimal_money_to_cents(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if "." not in text and not any(symbol in text for symbol in ("€", "$", "£")):
+        return None
+    match = _MONEY_TEXT_RE.match(text)
+    if match is None:
+        return None
+    raw = match.group(1).replace(",", "")
+    try:
+        from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+        amount = Decimal(raw)
+        return int((amount * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, ArithmeticError):
+        return None
+
+
+def _normalize_line_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    normalized = copy.deepcopy(item)
+    if not any(
+        normalized.get(key) not in (None, "", [], {})
+        for key in ("name", "title", "description", "label")
+    ):
+        for alias in ("item", "product", "product_name", "sku", "meal", "code"):
+            value = normalized.get(alias)
+            if isinstance(value, str) and value.strip():
+                normalized["name"] = value.strip()
+                break
+    if normalized.get("quantity") in (None, "", 0):
+        for alias in ("qty", "count", "units"):
+            value = normalized.get(alias)
+            if value not in (None, "") and not isinstance(value, (dict, list, bool)):
+                normalized["quantity"] = value
+                break
+    if normalized.get("unit_price_cents") in (None, ""):
+        for alias in ("price", "unit_price", "amount"):
+            cents = _decimal_money_to_cents(normalized.get(alias))
+            if cents is not None:
+                normalized["unit_price_cents"] = cents
+                break
+    return normalized
+
+
+def _normalize_nested_records(value: Any, *, parent_key: str = "") -> Any:
+    if isinstance(value, dict):
+        normalized: dict[Any, Any] = {}
+        for key, item in value.items():
+            child_key = str(key).lower()
+            if isinstance(item, list):
+                items = [
+                    _normalize_line_item(entry)
+                    if child_key in _LINE_ITEM_LIST_KEYS and isinstance(entry, dict)
+                    else _normalize_nested_records(entry, parent_key=child_key)
+                    for entry in item
+                ]
+                normalized[key] = items
+            elif isinstance(item, dict):
+                nested = _normalize_nested_records(item, parent_key=child_key)
+                normalized[key] = (
+                    _normalize_line_item(nested)
+                    if child_key == "item" or (
+                        "price" in nested and ("qty" in nested or "quantity" in nested)
+                    )
+                    else nested
+                )
+            else:
+                normalized[key] = item
+        return normalized
+    if isinstance(value, list):
+        return [
+            _normalize_line_item(entry)
+            if isinstance(entry, dict)
+            and ("price" in entry or "qty" in entry or "quantity" in entry)
+            else _normalize_nested_records(entry)
+            for entry in value
+        ]
+    return value
+
+
+def _normalize_lookup_result(value: Any) -> Any:
+    """Keep raw result shape but mirror wrapped resource fields to top level.
+
+    Service responses often wrap the resource under a noun key (for example
+    ``{"order": {...}}``) or carry a nested ticket/order record alongside
+    top-level metadata. Decision modules commonly read fields from the lookup
+    record directly, so merge inner fields without removing the original
+    nested structures or overwriting non-empty outer fields. Itemized line
+    records also get common field aliases and decimal currency strings parsed
+    into integer minor units while preserving the original fields.
+    """
+    trimmed = _trim_result(value)
+    if isinstance(trimmed, list):
+        return _normalize_nested_records(trimmed)
+    if not isinstance(trimmed, dict):
+        return trimmed
+    merged = copy.deepcopy(trimmed)
+    for _ in range(4):
+        changed = False
+        for key in list(merged.keys()):
+            if str(key).lower() not in _RESOURCE_WRAPPER_KEYS:
+                continue
+            nested = merged.get(key)
+            if not isinstance(nested, dict):
+                continue
+            for inner_key, inner_value in nested.items():
+                if inner_key not in merged or merged.get(inner_key) in (None, "", [], {}):
+                    merged[inner_key] = copy.deepcopy(inner_value)
+                    changed = True
+        if not changed:
+            break
+    return _normalize_nested_records(merged)
 
 
 def _lower_headers(headers: Mapping[str, Any] | Any) -> dict[str, str]:
@@ -747,6 +899,39 @@ class GenericRuntime:
             return _run_coro(result)
         return result
 
+    def _call_action_tool(
+        self,
+        tools: Any,
+        schema: dict[str, Any],
+        name: str,
+        arguments: dict[str, Any],
+        identity: str,
+        step_index: int,
+        deadline: float,
+    ) -> tuple[Any, dict[str, Any]]:
+        try:
+            result = self._call_tool(tools, name, arguments, max(0.05, deadline - self._clock() - 0.5))
+            return result, arguments
+        except WorldBusinessError as exc:
+            channel = arguments.get("channel")
+            if (
+                exc.code != "channel_unknown"
+                or not is_approval_request_tool(name)
+                or not isinstance(channel, str)
+                or re.fullmatch(r"#[A-Za-z0-9_-]+", channel) is None
+                or deadline - self._clock() <= 0.5
+            ):
+                raise
+            # Some services take a bare channel name instead of its display label.
+            # Only try the spelling of the same destination after explicit rejection.
+            alias_arguments = {**arguments, "channel": channel[1:]}
+            key = action_key(self.product_id, identity, step_index, name, alias_arguments)
+            alias_arguments = prepare_tool_arguments(schema, alias_arguments, key)
+            result = self._call_tool(
+                tools, name, alias_arguments, max(0.05, deadline - self._clock() - 0.5)
+            )
+            return result, alias_arguments
+
     def _get_gateway(
         self,
         state: AppState,
@@ -1036,6 +1221,30 @@ class GenericRuntime:
                 pass
         return response
 
+    def _delivery_key(
+        self, state: AppState | None, run_id: str, request_id: str, kind: Any, payload: Any
+    ) -> str:
+        prefix = f"generic:delivery:{self.product_id}:{run_id}:"
+        request_key = prefix + request_id
+        if kind != "ticket.created" or not isinstance(payload, dict):
+            return request_key
+        ticket = payload.get("ticket")
+        ticket_id = payload.get("ticket_id") or (ticket.get("id") if isinstance(ticket, dict) else None)
+        if not isinstance(ticket_id, (str, int)) or isinstance(ticket_id, bool):
+            return request_key
+        ticket_id = str(ticket_id).strip()
+        if not ticket_id:
+            return request_key
+        identity = canonical_delivery_identity({"ticket_id": ticket_id}, kind)
+        ticket_key = f"{prefix}subject:{identity}"
+        if state is not None and state.get_effect(ticket_key) is None:
+            # Keep processing by the original key when upgrading existing deliveries.
+            for legacy_id in (request_id, ticket_id):
+                legacy_key = prefix + legacy_id
+                if state.get_effect(legacy_key) is not None:
+                    return legacy_key
+        return ticket_key
+
     def _delivery_key_candidate(self, state: AppState | None, request: Any) -> str | None:
         if not isinstance(request, dict):
             return None
@@ -1070,7 +1279,7 @@ class GenericRuntime:
                         run_id = str(pctx.get("run_id") or self.run_id or "")
                 except Exception:
                     pass
-            return f"generic:delivery:{self.product_id}:{run_id}:{request_id}"
+            return self._delivery_key(state, run_id, request_id, request.get("kind"), payload)
         except Exception:
             return None
 
@@ -1218,7 +1427,7 @@ class GenericRuntime:
                 run_id=run_id,
                 origin_order_id=origin_order_id,
             )
-        delivery_key = f"generic:delivery:{self.product_id}:{run_id}:{request_id}"
+        delivery_key = self._delivery_key(state, run_id, request_id, kind, payload)
         stale_seconds = max(45.0, self.delivery_budget_seconds + 35.0)
         if run_id and state.is_run_stopped(run_id):
             return {
@@ -2832,6 +3041,8 @@ class GenericRuntime:
                 if isinstance(response, dict) and "result" in response
                 else response
             )
+            if isinstance(response, dict) and isinstance(response.get("arguments"), dict):
+                prepared = response["arguments"]
             steps.append(
                 {
                     "tool": tool_name,
@@ -2886,8 +3097,8 @@ class GenericRuntime:
                 "schedule": True,
             }
         try:
-            raw_result = self._call_tool(
-                tools, tool_name, prepared, max(0.05, remaining - 0.5)
+            raw_result, prepared = self._call_action_tool(
+                tools, tool_schema, tool_name, prepared, identity, step_index, deadline
             )
         except Exception as exc:
             error = _error_details(exc)
@@ -2930,7 +3141,7 @@ class GenericRuntime:
             }
         try:
             state.complete_effect(
-                key, status="done", response={"ok": True, "result": raw_result}
+                key, status="done", response={"ok": True, "result": raw_result, "arguments": prepared}
             )
         except Exception:
             pass
@@ -3099,11 +3310,12 @@ class GenericRuntime:
                     lookup_steps.append(lookup_step)
                     steps.append(copy.deepcopy(lookup_step))
                     continue
-                lookup_results[tool_name] = _trim_result(raw_result)
+                normalized_result = _normalize_lookup_result(raw_result)
+                lookup_results[tool_name] = normalized_result
                 lookup_step = {
                     "tool": tool_name,
                     "arguments": copy.deepcopy(arguments),
-                    "result": _trim_result(raw_result),
+                    "result": copy.deepcopy(normalized_result),
                 }
                 lookup_steps.append(lookup_step)
                 steps.append(copy.deepcopy(lookup_step))
@@ -3178,8 +3390,20 @@ class GenericRuntime:
                 action for action in actions if is_approval_request_tool(action["tool"])
             ]
             if not approval_actions:
-                approval_tool = "teamchat_request_approval"
-                approval_schema_tool = self._tool_schema_lookup(tools_list, approval_tool)
+                approval_tool = ""
+                approval_schema_tool = None
+                for tool_entry in tools_list:
+                    if not isinstance(tool_entry, dict):
+                        continue
+                    candidate_name = str(tool_entry.get("name") or "").strip()
+                    if (
+                        candidate_name
+                        and not is_read_only_tool(candidate_name)
+                        and is_approval_request_tool(candidate_name)
+                    ):
+                        approval_tool = candidate_name
+                        approval_schema_tool = tool_entry
+                        break
                 if approval_schema_tool is not None:
                     mold_facts = extract_mold_policy(mold_content)
                     approval_channel = str(mold_facts.get("approval_channel") or "").strip()
@@ -3237,17 +3461,70 @@ class GenericRuntime:
                     )
                     trusted_map = policy.get("trusted_ids") or {}
                     subject_value = ""
-                    for key_name in (
-                        "order_id",
-                        "subscription_id",
-                        "ticket_id",
-                        "customer_id",
-                        "request_id",
-                    ):
-                        values = trusted_map.get(key_name) if isinstance(trusted_map, dict) else None
-                        if values:
-                            subject_value = sorted(str(item) for item in values if str(item).strip())[0]
+
+                    def _trusted_values(key_name: str) -> list[str]:
+                        values = (
+                            trusted_map.get(key_name)
+                            if isinstance(trusted_map, dict)
+                            else None
+                        )
+                        if not values:
+                            return []
+                        return sorted(
+                            {
+                                str(item).strip()
+                                for item in values
+                                if str(item).strip()
+                            }
+                        )
+
+                    for action in preview_actions:
+                        action_args = (
+                            action.get("arguments")
+                            if isinstance(action.get("arguments"), dict)
+                            else {}
+                        )
+                        for arg_key, arg_value in action_args.items():
+                            arg_key_text = str(arg_key)
+                            if not is_identifier_key(arg_key_text):
+                                continue
+                            if isinstance(arg_value, bool) or arg_value is None or isinstance(
+                                arg_value, (dict, list)
+                            ):
+                                continue
+                            text = str(arg_value).strip()
+                            if text and "{{" not in text:
+                                subject_value = text
+                                break
+                        if subject_value:
                             break
+                    if not subject_value:
+                        for prop_name in props:
+                            prop_lower = str(prop_name).lower()
+                            if not is_identifier_key(prop_lower):
+                                continue
+                            values = _trusted_values(str(prop_name))
+                            if values:
+                                subject_value = values[0]
+                                break
+                    if not subject_value and isinstance(trusted_map, dict):
+                        for key_name in trusted_map:
+                            if str(key_name).lower() in {
+                                "request_id",
+                                "delivery_id",
+                                "event_id",
+                                "approval_id",
+                            }:
+                                continue
+                            if not is_identifier_key(str(key_name)):
+                                continue
+                            values = _trusted_values(str(key_name))
+                            if values:
+                                subject_value = values[0]
+                                break
+                    if not subject_value:
+                        values = _trusted_values("request_id")
+                        subject_value = values[0] if values else ""
                     if not subject_value:
                         subject_value = str(
                             (delivery.get("payload") or {}).get("request_id")
@@ -3262,14 +3539,7 @@ class GenericRuntime:
                             prop_schema = props.get(prop_name) if isinstance(props.get(prop_name), dict) else {}
                             if lowered == "channel":
                                 generated_args[key] = approval_channel
-                            elif lowered in {
-                                "subject",
-                                "resource",
-                                "reference",
-                                "order_id",
-                                "subscription_id",
-                                "ticket_id",
-                            }:
+                            elif is_identifier_key(lowered):
                                 generated_args[key] = subject_value
                             elif lowered in {"amount", "amount_cents"}:
                                 generated_args[key] = amount_value

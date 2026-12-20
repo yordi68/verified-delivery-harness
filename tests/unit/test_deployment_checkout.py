@@ -346,6 +346,26 @@ async def test_release_to_public_dict_uses_world_inbound_url_base(settings: Sett
         world={"inbound_url": "https://sandbox.simhours.test/inbound/token"},
     )
     assert explicit["webhook_url"] == "https://override.example.test/hooks/refund-desk"
+    run_hook = manager.release_to_public_dict(
+        release,
+        public_url="https://forge.yautomations.com",
+        world={
+            "inbound_url": "https://simhours.test/api/hooks/runs/run-123",
+            "mcp_url": "https://simhours.test/api/mcp",
+        },
+    )
+    assert run_hook["webhook_url"] == "https://forge.yautomations.com/hooks/refund-desk"
+    same_host_callback = manager.release_to_public_dict(
+        release,
+        public_url="https://forge.yautomations.com",
+        world={
+            "callback": {"base_url": "https://simhours.test/api"},
+            "mcp_url": "https://simhours.test/api/mcp",
+        },
+    )
+    assert same_host_callback["webhook_url"] == (
+        "https://forge.yautomations.com/hooks/refund-desk"
+    )
 
 async def test_spawn_fails_closed_for_discovered_mold_without_checkout(
     db: Database, settings: Settings, monkeypatch

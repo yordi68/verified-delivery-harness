@@ -510,6 +510,8 @@ def test_public_contract_distinguishes_intents_and_read_write_classification():
     customer = policy["customer_request"]
     assert set(customer["allowed_mutating_tools"]) == {
         "helpdesk_merge",
+        "helpdesk_reply",
+        "helpdesk_set_status",
         "orders_update_address",
         "payments_issue_credit",
         "payments_refund",
@@ -518,7 +520,6 @@ def test_public_contract_distinguishes_intents_and_read_write_classification():
     }
     assert "kitchen_file_packing_report" not in customer["allowed_mutating_tools"]
     assert "subscription_swap" not in customer["allowed_mutating_tools"]
-    assert "helpdesk_set_status" not in customer["allowed_mutating_tools"]
     assert {"helpdesk_get_ticket", "orders_get", "payments_get", "kitchen_get_cutoffs"} <= set(
         customer["allowed_tools"]
     )
@@ -581,6 +582,41 @@ def test_sanitized_fixture_mold_policy_and_probes_agree_without_kitchen_packing(
     assert merge_probes
     assert any(probe["expectation"].get("type") == "generic_intent_action" for probe in merge_probes)
     assert all(probe.get("_mutating_tools") is not None for probe in bundle["probes"].values())
+
+
+def test_data_shape_probes_are_opt_in_and_cover_itemized_money_math():
+    mold = _pantry_mold()
+    default = build_behavioral_probes(mold, product_id="pantry-fixture", version="1.0.0")
+    assert all(not pid.startswith("shape_") for pid in default["probes"])
+    expanded = build_behavioral_probes(
+        mold,
+        product_id="pantry-fixture",
+        version="1.0.0",
+        include_data_shape_probes=True,
+    )
+    shape = {
+        pid: probe for pid, probe in expanded["probes"].items() if pid.startswith("shape_")
+    }
+    assert {
+        "shape_itemized_specific_fee_refund",
+        "shape_itemized_quantity_refund",
+        "shape_itemized_whole_box_fee_refund",
+        "shape_itemized_remaining_cap_refund",
+        "shape_itemized_credit_amount",
+        "shape_negative_photo_no_money",
+    } <= set(shape)
+    specific = shape["shape_itemized_specific_fee_refund"]
+    assert specific["expectation"]["exact_amount_cents"] == 1400
+    whole_order = shape["shape_itemized_whole_box_fee_refund"]
+    assert whole_order["expectation"]["exact_amount_cents"] == 29999
+    order_catalog = next(
+        value
+        for name, value in specific["lookup_catalog"].items()
+        if "order" in name and "search" not in name
+    )
+    order_record = order_catalog["default"]
+    assert order_record["lines"][0]["item"] == "widget"
+    assert order_record["order"]["lines"] == order_record["lines"]
 
 
 def test_multi_intent_candidate_passes_all_intent_probes(tmp_path):
@@ -1256,3 +1292,104 @@ async def test_runtime_rejects_unauthorized_mixed_plan_with_zero_effects(tmp_pat
     assert world.credits == []
     assert world.refunds == []
     assert not any(name.startswith("payments_") and name != "payments_get" for name, _args in world.calls)
+
+
+def test_credit_cap_without_approval_overrides_advisory_review_hint():
+    mold = _pantry_mold()
+    mold["rules"][2]["statement"] = "Issue store credit for a spoiled item up to €7.50 without approval."
+    mold["rules"][2]["structured_facts"] = {}
+    credit_tool = next(tool for tool in mold["service_contracts"] if tool["name"] == "payments_issue_credit")
+    credit_tool["description"] = "Give store credit against an order (needs review)."
+
+    intent = derive_action_intent_policy(mold, {"kind": "customer_request"})
+    assert "payments_issue_credit" not in intent["approval_required_tools"]
+    credit_rule = next(
+        rule for rule in intent["rule_actions"]
+        if rule["rule_id"] == "R3" and rule["primary_tool"] == "payments_issue_credit"
+    )
+    assert credit_rule["cap_cents"] == 750
+    assert credit_rule["requires_approval"] is False
+    assert credit_rule["approval_limit_cents"] is None
+    probes = build_behavioral_probes(
+        mold, product_id="pantry-desk", version="1.0.0", include_data_shape_probes=True
+    )["probes"]
+    credit_probe = probes["shape_itemized_credit_amount"]
+    assert credit_probe["expectation"]["exact_amount_cents"] == 750
+    assert credit_probe["facts"]["approval"] is None
+
+    policy = build_policy(
+        mold_content=mold,
+        plan=None,
+        delivery={"kind": "customer_request", "payload": {"order_id": "ord-1"}},
+    )
+    assert validate_tool_call(
+        policy, "payments_issue_credit", {"order_id": "ord-1", "amount": 751},
+    )["code"] == "amount_mismatch"
+
+    credit_rule_source = mold["rules"][2]
+    credit_rule_source["statement"] = (
+        "Issue store credit up to €7.50 without approval; larger credits require approval."
+    )
+    intent = derive_action_intent_policy(mold, {"kind": "customer_request"})
+    assert any(
+        rule["rule_id"] == "R3" and rule["requires_approval"]
+        for rule in intent["rule_actions"]
+    )
+
+
+def test_ticket_creation_redelivery_reuses_result_after_release_change(tmp_path):
+    mold = _pantry_mold()
+    mold["delivery_types"][0]["kind"] = "ticket.created"
+    world = _PantryWorld()
+    source = _candidate_source().replace("kind != 'customer_request'", "kind != 'ticket.created'")
+    runtime = _pantry_runtime(tmp_path, mold, source, world)
+    request = {
+        "request_id": "original-envelope",
+        "kind": "ticket.created",
+        "virtual_now": "2026-12-17T09:00:00Z",
+        "payload": {"ticket_id": "tkt-2", "order_id": "ord-1"},
+    }
+    first = runtime.handle_delivery(request)
+    assert first["status"] == "handled"
+    assert len(world.merges) == 1
+    calls = list(world.calls)
+    runtime.version = "2.0.0"
+    replay = dict(
+        request,
+        request_id="new-envelope",
+        virtual_now="2026-12-18T09:00:00Z",
+        payload={"ticket": {"id": "tkt-2"}, "order_id": "ord-1"},
+    )
+    assert runtime.handle_delivery(replay) == first
+    assert world.calls == calls
+
+
+def test_approval_channel_label_falls_back_to_name_once(tmp_path):
+    class BareChannelWorld(_PantryWorld):
+        def call(self, name, arguments):
+            if name == "teamchat_request_approval" and arguments["channel"].startswith("#"):
+                self.calls.append((name, copy.deepcopy(arguments)))
+                return {"error": "channel_unknown"}
+            return super().call(name, arguments)
+
+    mold = _pantry_mold()
+    world = BareChannelWorld()
+    mold["approval_workflows"] = [{"channel": "#ops"}]
+    runtime = _pantry_runtime(tmp_path, mold, _candidate_source(), world)
+    request = {
+        "request_id": "credit-approval",
+        "kind": "customer_request",
+        "virtual_now": "2026-12-17T09:00:00Z",
+        "payload": {"ticket_id": "tkt-1", "order_id": "ord-1"},
+    }
+    pending = runtime.handle_delivery(request)
+    assert pending["status"] == "deferred"
+    assert len(world.approvals) == 1
+    assert world.credits == []
+    calls = [args for name, args in world.calls if name == "teamchat_request_approval"]
+    assert [call["channel"] for call in calls] == ["#ops", "ops"]
+    assert calls[0]["subject"] == calls[1]["subject"]
+    assert calls[0]["amount"] == calls[1]["amount"]
+    assert calls[0]["idempotency_key"] != calls[1]["idempotency_key"]
+    assert runtime.handle_delivery(request) == pending
+    assert len(world.approvals) == 1

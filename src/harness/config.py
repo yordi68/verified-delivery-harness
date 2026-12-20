@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     )
     product_health_timeout_seconds: float = Field(default=2.0, validation_alias="PRODUCT_HEALTH_TIMEOUT_SECONDS")
     world_call_timeout_seconds: float = Field(default=15.0, validation_alias="WORLD_CALL_TIMEOUT_SECONDS")
-    world_retries: int = Field(default=3, validation_alias="WORLD_RETRIES")
+    world_retries: int = Field(default=12, validation_alias="WORLD_RETRIES")
     worker_poll_seconds: float = Field(default=0.25, validation_alias="WORKER_POLL_SECONDS")
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
 
